@@ -94,7 +94,13 @@ internal class RepositorySellerTrustRemoteDataSource(
             .filter { it.categorySlug.isBlank() && it.categoryName.isBlank() }
             .map { it.id }
         val knownById = if (missingCategoryIds.isNotEmpty()) {
-            runCatching { forumRepository.resolveKnownTopics(missingCategoryIds) }.getOrDefault(emptyMap())
+            try {
+                forumRepository.resolveKnownTopics(missingCategoryIds)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                emptyMap()
+            }
         } else {
             emptyMap()
         }
@@ -248,7 +254,13 @@ internal class HttpSellerTrustRemoteDataSource(
         val rows = response.resolvedDiscussions
         val repo = forumRepository
         val knownById = if (rows.isNotEmpty() && repo != null) {
-            runCatching { repo.resolveKnownTopics(rows.map { it.postId }) }.getOrDefault(emptyMap())
+            try {
+                repo.resolveKnownTopics(rows.map { it.postId })
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                emptyMap()
+            }
         } else {
             emptyMap()
         }

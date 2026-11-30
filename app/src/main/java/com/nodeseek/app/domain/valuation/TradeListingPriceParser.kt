@@ -175,10 +175,10 @@ object TradeListingPriceParser {
     // Note: "push 120r" (transfer method + CNY ask) must NOT be scrubbed; require explicit "费/费用" for CNY
     // or a foreign currency immediately after "push" (e.g. "push $8", "push费 30r", "过户费 20元").
     private val FEE_OR_BALANCE_PREFIX_REGEX = Regex(
-        """(?i)(?:(?:(?:push|过户|转移|改邮|中介|初装|设置|安装|手续)\s*费用?|(?:带|含|送|账号|账户|自带)?\s*余额|持仓日均|日均|优惠券?|立减|再减)\s*(?:约|大概|为)?\s*[:：]?\s*(?:(?:us\$|hk\$|s\$|c\$|a\$|nt\$|r\$|\$|€|£|¥|￥|₽|₺)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港[币元]|日元|新币|加元|澳元|元|块|(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|cny|rmb|r|u)(?![a-z0-9]))?)|push\s*[:：]?\s*(?:(?:us\$|hk\$|s\$|c\$|a\$|nt\$|r\$|\$|€|£|₽|₺)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港[币元]|(?:usd|eur|gbp|hkd)(?![a-z0-9]))))""",
+        """(?i)(?:(?:(?:push|过户|转移|改邮|中介|初装|设置|安装|手续)\s*费用?|(?:带|含|送|账号|账户|自带)?\s*余额|持仓日均|日均|优惠券?|立减|再减)\s*(?:约|大概|为)?\s*[:：]?\s*(?:(?:us\$|hk\$|s\$|ca\$|c\$|au\$|a\$|nt\$|r\$|\$|€|£|¥|￥|₩|₽|₺)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港[币元]|日元|円|新币|加[元币]|澳[元币]|新?台币|韩[元币]|瑞士法郎|瑞郎|卢布|土耳其里拉|里拉|雷亚尔|元|块|(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|twd|krw|chf|rub|try|brl|cny|rmb|r|u)(?![a-z0-9]))?)|push\s*[:：]?\s*(?:(?:us\$|hk\$|s\$|ca\$|c\$|au\$|a\$|nt\$|r\$|\$|€|£|₩|₽|₺)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港[币元]|韩[元币]|(?:usd|eur|gbp|hkd|krw)(?![a-z0-9]))))""",
     )
     private val FEE_OR_BALANCE_SUFFIX_REGEX = Regex(
-        """(?i)(?<![a-z0-9.])(?:(?:us\$|hk\$|s\$|c\$|a\$|nt\$|r\$|\$|€|£|¥|￥|₽|₺)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港[币元]|日元|新币|加元|澳元|元|块|(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|cny|rmb|r|u)(?![a-z0-9])))\s*(?:(?:push|过户|转移|中介|初装|设置|手续)\s*费用?|余额)""",
+        """(?i)(?<![a-z0-9.])(?:(?:us\$|hk\$|s\$|ca\$|c\$|au\$|a\$|nt\$|r\$|\$|€|£|¥|￥|₩|₽|₺)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港[币元]|日元|円|新币|加[元币]|澳[元币]|新?台币|韩[元币]|瑞士法郎|瑞郎|卢布|土耳其里拉|里拉|雷亚尔|元|块|(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|twd|krw|chf|rub|try|brl|cny|rmb|r|u)(?![a-z0-9])))\s*(?:(?:push|过户|转移|中介|初装|设置|手续)\s*费用?|余额)""",
     )
     private val PRICE_CUT_DELTA_REGEX = Regex(
         """(?i)(?:自刀|降价|砍价?|小刀|大刀|再降|直降)\s*\d{1,5}(?:\.\d{1,2})?\s*(?:元|块|(?:cny|rmb|r)(?![a-z0-9]))?(?!\s*(?:出|转))""",
@@ -239,7 +239,7 @@ object TradeListingPriceParser {
         """(?i)(?:(?:小|微|略|轻|稍)(?:折|亏)(出)?\s*[-－:：]?\s*[¥￥]?\s*(\d{1,5}(?:\.\d{1,2})?)\s*(?:元|块|(?:cny|rmb|r)(?![a-z0-9]))?(?:\s*(?:出|转))?(?![%折])|(?<![立满再])减\s*[-－]?\s*[¥￥]?\s*(\d{1,5}(?:\.\d{1,2})?)\s*(?:元|块|(?:cny|rmb|r)(?![a-z0-9]))?\s*(?:出(?![现口发来错品席身生版差站墙狱])|收(?![费入益藏到录])|转(?![发换移入出])|包\s*push|带原[油邮]|原[油邮]))""",
     )
     private val SCRUB_SPREAD_FOR_ASK_REGEX = Regex(
-        """(?:(?:(?:小|微|略|轻|稍)溢价?|溢价|加价)\s*[+＋:：]?\s*[¥￥]?\s*\d{1,5}(?:\.\d{1,2})?\s*(?:元|块|r|R|cny|CNY|¥|￥)?|(?:剩余价值|净残值|剩价|残值|原价)\s*[+＋\-－加减]\s*[¥￥]?\s*\d{1,5}(?:\.\d{1,2})?\s*(?:元|块|r|R|cny|CNY|¥|￥)?|(?:(?:小|微|略|轻|稍)(?:折价?|亏本?)|折价|亏本?|让利|血?亏了?|倒贴)\s*[-－:：]?\s*[¥￥]?\s*\d{1,5}(?:\.\d{1,2})?\s*(?:元|块|r|R|cny|CNY|¥|￥)?(?:\s*出)?|(?:(?<![A-Za-z0-9\-])[+\-＋－]|(?:(?<!新)加|(?<![立满再])减)\s*)\d{1,5}(?:\.\d{1,2})?\s*(?:元|块|r|R|cny|CNY|¥|￥)?\s*(?:出(?![现口发来错品席身生版差站墙狱])|收(?![费入益藏到录])|转(?![发换移入出])|包\s*push|带原[油邮]|原[油邮]))""",
+        """(?:(?:(?:小|微|略|轻|稍)?(?:溢价|加价)(?:出)?\s*[:：]?\s*[-－]\s*[¥￥]?\s*\d{1,5}(?:\.\d{1,2})?|负溢价(?:出)?\s*[-－:：]?\s*[¥￥]?\s*\d{1,5}(?:\.\d{1,2})?)\s*(?:元|块|r|R|cny|CNY|¥|￥)?(?:\s*出)?|(?:(?:小|微|略|轻|稍)溢价?|溢价|加价)\s*[+＋:：]?\s*[¥￥]?\s*\d{1,5}(?:\.\d{1,2})?\s*(?:元|块|r|R|cny|CNY|¥|￥)?|(?:剩余价值|净残值|剩价|残值|原价)\s*[+＋\-－加减]\s*[¥￥]?\s*\d{1,5}(?:\.\d{1,2})?\s*(?:元|块|r|R|cny|CNY|¥|￥)?|(?:(?:小|微|略|轻|稍)(?:折价?|亏本?)|折价|亏本?|让利|血?亏了?|倒贴)\s*[-－:：]?\s*[¥￥]?\s*\d{1,5}(?:\.\d{1,2})?\s*(?:元|块|r|R|cny|CNY|¥|￥)?(?:\s*出)?|(?:(?<![A-Za-z0-9\-])[+\-＋－]|(?:(?<!新)加|(?<![立满再])减)\s*)\d{1,5}(?:\.\d{1,2})?\s*(?:元|块|r|R|cny|CNY|¥|￥)?\s*(?:出(?![现口发来错品席身生版差站墙狱])|收(?![费入益藏到录])|转(?![发换移入出])|包\s*push|带原[油邮]|原[油邮]))""",
         RegexOption.IGNORE_CASE,
     )
     private val SCRUB_SMALL_AFTER_WORD_CHU_REGEX = Regex(
@@ -248,13 +248,13 @@ object TradeListingPriceParser {
 
     // Renewal regexes
     private const val CURRENCY_PREFIX_GROUP =
-        """(us\$|hk\$|s\$|c\$|a\$|nt\$|r\$|\$|€|£|¥|￥|₽|₺|chf)"""
+        """(us\$|hk\$|s\$|ca\$|c\$|au\$|a\$|nt\$|r\$|\$|€|£|¥|￥|₩|₽|₺|(?<![a-z])(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|twd|krw|chf|rub|brl|try|cny|rmb)(?=\s*\d))"""
     private const val FOREIGN_CURRENCY_PREFIX_GROUP =
-        """(us\$|hk\$|s\$|c\$|a\$|nt\$|r\$|\$|€|£|₽|₺|chf)"""
+        """(us\$|hk\$|s\$|ca\$|c\$|au\$|a\$|nt\$|r\$|\$|€|£|₩|₽|₺|(?<![a-z])(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|twd|krw|chf|rub|brl)(?=\s*\d))"""
     private const val CURRENCY_SUFFIX_GROUP =
-        """(美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港币|港元|港刀|日元|円|新币|新加坡元|加元|加币|澳元|澳币|新台币|台币|瑞郎|卢布|里拉|元|块|(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|twd|chf|rub|try|brl|cny|rmb|r|u)(?![a-z0-9]))"""
+        """(美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港币|港元|港刀|日元|円|新币|新加坡元|加元|加币|澳元|澳币|新台币|台币|韩元|韩币|瑞士法郎|瑞郎|卢布|土耳其里拉|里拉|雷亚尔|元|块|(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|twd|krw|chf|rub|try|brl|cny|rmb|r|u)(?![a-z0-9]))"""
     private const val FOREIGN_CURRENCY_SUFFIX_GROUP =
-        """(美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港币|港元|港刀|日元|円|新币|新加坡元|加元|加币|澳元|澳币|新台币|台币|瑞郎|卢布|里拉|(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|twd|chf|rub|try|brl)(?![a-z0-9]))"""
+        """(美刀|美元|美金|刀|欧元|欧(?![洲盟])|英镑|镑|港币|港元|港刀|日元|円|新币|新加坡元|加元|加币|澳元|澳币|新台币|台币|韩元|韩币|瑞士法郎|瑞郎|卢布|土耳其里拉|里拉|雷亚尔|(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|twd|krw|chf|rub|try|brl)(?![a-z0-9]))"""
     // ASCII cycle tokens guard against trailing letters only (so "$36.9/yr300r" and "€5/mo80r" match),
     // and CJK cycle tokens allow directly glued prices (so "4刀/月75r" and "9.9刀/年120r" match).
     private const val SLASH_CYCLE_GROUP =
@@ -262,37 +262,43 @@ object TradeListingPriceParser {
     private const val WORD_CYCLE_GROUP =
         """(三年付|3年付|两年付|二年付|2年付|半年付|一年付|1年付|年付|季付|月付|每三年|每两年|每半年|每年|每季|每月|按年|按季|按月|triennial|biennial|semiannual|semi-annual|annually|annual|yearly|quarterly|monthly)"""
 
-    // R1a: Prefix symbol + amount + cycle (e.g. $36.9/yr, €5/月, ¥99/年, $36.9 年付)
+    // R1a: Prefix symbol + amount + cycle (e.g. $36.9/yr, €5/月, ¥99/年, ₩5000/月, USD 36.9/yr)
     private val RENEWAL_PREFIX_WITH_CYCLE_REGEX = Regex(
-        """(?i)$CURRENCY_PREFIX_GROUP\s*(\d{1,5}(?:\.\d{1,2})?)\s*(?:/\s*$SLASH_CYCLE_GROUP|\s*$WORD_CYCLE_GROUP)""",
+        """(?i)$CURRENCY_PREFIX_GROUP\s*(\d{1,7}(?:\.\d{1,2})?)\s*(?:/\s*$SLASH_CYCLE_GROUP|\s*$WORD_CYCLE_GROUP)""",
     )
-    // R1b: Amount + suffix currency + cycle (e.g. 36.9刀/年, 36.9刀年付, 99元/年, 10u/月, 4刀/月75r)
+    // R1b: Amount + suffix currency + cycle (e.g. 36.9刀/年, 36.9刀年付, 99元/年, 10u/月, 5000韩元/月)
     private val RENEWAL_SUFFIX_WITH_CYCLE_REGEX = Regex(
-        """(?i)(?<![0-9.])(\d{1,5}(?:\.\d{1,2})?)\s*$CURRENCY_SUFFIX_GROUP\s*(?:/\s*$SLASH_CYCLE_GROUP|\s*$WORD_CYCLE_GROUP)""",
+        """(?i)(?<![0-9.])(\d{1,7}(?:\.\d{1,2})?)\s*$CURRENCY_SUFFIX_GROUP\s*(?:/\s*$SLASH_CYCLE_GROUP|\s*$WORD_CYCLE_GROUP)""",
     )
-    // R1c: Cycle prefix + currency + amount (e.g. 年付$36.9, 年付 36.9刀, 三年付25刀, 月付¥15)
-    // Suffix variant restricts to foreign currencies so "三年付 330r" / "半年付 180r" is kept as a CNY ask price
-    // (CNY renewals with cycles like "99元/年" or "¥59.9/年" are handled by R1a/R1b).
+    // R1c: Cycle prefix + currency + amount (e.g. 年付$36.9, 年付 36.9刀, 三年付25刀, 月付¥15, 年付99元)
+    // Plain spaced "三年付 330r" / "三年付 380元" without another ask/spread remains a CNY ask price,
+    // while glued/colon-delimited "年付99元" / "年付:99元" or spaced "年付 99元 明盘 60" parses as CNY renewal.
     private val RENEWAL_CYCLE_FIRST_PREFIX_CUR_REGEX = Regex(
-        """(?i)$WORD_CYCLE_GROUP\s*[:：]?\s*$CURRENCY_PREFIX_GROUP\s*(\d{1,5}(?:\.\d{1,2})?)""",
+        """(?i)$WORD_CYCLE_GROUP\s*[:：]?\s*$CURRENCY_PREFIX_GROUP\s*(\d{1,7}(?:\.\d{1,2})?)""",
     )
     private val RENEWAL_CYCLE_FIRST_SUFFIX_CUR_REGEX = Regex(
-        """(?i)$WORD_CYCLE_GROUP\s*[:：]?\s*(\d{1,5}(?:\.\d{1,2})?)\s*$FOREIGN_CURRENCY_SUFFIX_GROUP""",
+        """(?i)$WORD_CYCLE_GROUP\s*[:：]?\s*(\d{1,7}(?:\.\d{1,2})?)\s*$FOREIGN_CURRENCY_SUFFIX_GROUP""",
+    )
+    private val RENEWAL_CYCLE_FIRST_CNY_TIGHT_REGEX = Regex(
+        """(?i)$WORD_CYCLE_GROUP(?:\s*[:：]\s*|(?=\d))(\d{1,5}(?:\.\d{1,2})?)\s*(元|块|(?:cny|rmb)(?![a-z0-9]))""",
+    )
+    private val RENEWAL_CYCLE_FIRST_CNY_SPACED_REGEX = Regex(
+        """(?i)$WORD_CYCLE_GROUP\s+(\d{1,5}(?:\.\d{1,2})?)\s*(元|块|(?:cny|rmb)(?![a-z0-9]))""",
     )
     // R1d: Labeled renewal (e.g. 续费：$36.9, 续费 99元, 续费价格: 36.9刀, 续费标准：36.90 USD)
     // Exclude "刚续费 400r" / "已续费 300r" / "未续费" / "可续费" where 续费 is a status verb, not a price label.
     private val RENEWAL_LABELED_PREFIX_CUR_REGEX = Regex(
-        """(?i)(?:(?<![刚已未可])续费(?:价格|金额|标准|费用|成本)?|循环续费|周期续费|recurring|renewal(?:\s*(?:price|amount|fee))?)\s*(?:为|是|约)?\s*[:：]?\s*$CURRENCY_PREFIX_GROUP\s*(\d{1,5}(?:\.\d{1,2})?)(?:\s*(?:/\s*$SLASH_CYCLE_GROUP|\s*$WORD_CYCLE_GROUP))?""",
+        """(?i)(?:(?<![刚已未可])续费(?:价格|金额|标准|费用|成本)?|循环续费|周期续费|recurring|renewal(?:\s*(?:price|amount|fee))?)\s*(?:为|是|约)?\s*[:：]?\s*$CURRENCY_PREFIX_GROUP\s*(\d{1,7}(?:\.\d{1,2})?)(?:\s*(?:/\s*$SLASH_CYCLE_GROUP|\s*$WORD_CYCLE_GROUP))?""",
     )
     private val RENEWAL_LABELED_SUFFIX_CUR_REGEX = Regex(
-        """(?i)(?:(?<![刚已未可])续费(?:价格|金额|标准|费用|成本)?|循环续费|周期续费|recurring|renewal(?:\s*(?:price|amount|fee))?)\s*(?:为|是|约)?\s*[:：]?\s*(\d{1,5}(?:\.\d{1,2})?)\s*$CURRENCY_SUFFIX_GROUP(?:\s*(?:/\s*$SLASH_CYCLE_GROUP|\s*$WORD_CYCLE_GROUP))?""",
+        """(?i)(?:(?<![刚已未可])续费(?:价格|金额|标准|费用|成本)?|循环续费|周期续费|recurring|renewal(?:\s*(?:price|amount|fee))?)\s*(?:为|是|约)?\s*[:：]?\s*(\d{1,7}(?:\.\d{1,2})?)\s*$CURRENCY_SUFFIX_GROUP(?:\s*(?:/\s*$SLASH_CYCLE_GROUP|\s*$WORD_CYCLE_GROUP))?""",
     )
-    // R2: Uncycled foreign currency (e.g. $36.9, 36.9刀, 24美元, €5, 10欧)
+    // R2: Uncycled foreign currency (e.g. $36.9, 36.9刀, 24美元, €5, 10欧, ₩5000)
     private val RENEWAL_FOREIGN_PREFIX_REGEX = Regex(
-        """(?i)$FOREIGN_CURRENCY_PREFIX_GROUP\s*(\d{1,5}(?:\.\d{1,2})?)(?![a-z0-9.])""",
+        """(?i)$FOREIGN_CURRENCY_PREFIX_GROUP\s*(\d{1,7}(?:\.\d{1,2})?)(?![a-z0-9.])""",
     )
     private val RENEWAL_FOREIGN_SUFFIX_REGEX = Regex(
-        """(?i)(?<![a-z0-9.])(\d{1,5}(?:\.\d{1,2})?)\s*$FOREIGN_CURRENCY_SUFFIX_GROUP""",
+        """(?i)(?<![a-z0-9.])(\d{1,7}(?:\.\d{1,2})?)\s*$FOREIGN_CURRENCY_SUFFIX_GROUP""",
     )
     // Standalone cycle keyword anywhere in text
     private val STANDALONE_CYCLE_REGEX = Regex(
@@ -335,7 +341,7 @@ object TradeListingPriceParser {
         """(?i)(?:^|[\s,，/|(\[【])(?:rs|vps|ax|ex|cx|cpx|cax|ccx|dc|as|ks|le|gen|tier|plan|lxc|kvm|ip|v|g|s|t|p|c|e|双|第)\s*[-_]?\s*$""",
     )
     private val BARE_FOLLOWING_UNIT_REGEX = Regex(
-        """(?i)^\s*(?:台|个|只|枚|套|款|版|年|月|天|日|号|周|核|口|折|分|级|楼|次|倍|刀|美元|美金|欧|英镑|港|日元|ip|gb|mb|tb|kb|g|m|t|c|h|u(?![a-z]))""",
+        """(?i)^\s*(?:台|个|只|枚|套|款|版|年|月|天|日|号|周|核|口|折|分|级|楼|次|倍|刀|美元|美金|欧|英镑|港|日元|円|新币|加元|加币|澳元|澳币|台币|韩元|韩币|卢布|里拉|雷亚尔|瑞郎|法郎|ip|gb|mb|tb|kb|g|m|t|c|h|(?:usd|eur|gbp|hkd|jpy|sgd|cad|aud|twd|krw|chf|rub|try|brl|u)(?![a-z]))""",
     )
 
     // Expiry regexes
@@ -1012,12 +1018,12 @@ object TradeListingPriceParser {
         val norm = normalizeWidth(rawText)
         val scrubbed = scrubNonRenewalNoise(norm)
 
-        // 1. Explicit prefix currency + amount + cycle ($36.9/yr, €5/月, ¥99/年)
+        // 1. Explicit prefix currency + amount + cycle ($36.9/yr, €5/月, ¥99/年, ₩5000/月, USD 36.9/yr)
         RENEWAL_PREFIX_WITH_CYCLE_REGEX.find(scrubbed)?.let { m ->
             val currency = parseCurrencyToken(m.groupValues[1])
             val amount = m.groupValues[2].toBigDecimalOrNull()
             val cycle = parseCycleToken(m.groupValues[3].ifBlank { m.groupValues[4] })
-            if (currency != null && amount != null && amount > BigDecimal.ZERO && amount <= MAX_REASONABLE_PRICE_CNY && cycle != null) {
+            if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency) && cycle != null) {
                 return ParsedRenewalInfo(
                     amount = amount.setScale(2, RoundingMode.HALF_UP),
                     currency = currency,
@@ -1028,12 +1034,12 @@ object TradeListingPriceParser {
             }
         }
 
-        // 2. Explicit amount + suffix currency + cycle (36.9刀/年, 36.9刀年付, 99元/年, 10u/月)
+        // 2. Explicit amount + suffix currency + cycle (36.9刀/年, 36.9刀年付, 99元/年, 10u/月, 5000韩元/月)
         RENEWAL_SUFFIX_WITH_CYCLE_REGEX.find(scrubbed)?.let { m ->
             val amount = m.groupValues[1].toBigDecimalOrNull()
             val currency = parseCurrencyToken(m.groupValues[2])
             val cycle = parseCycleToken(m.groupValues[3].ifBlank { m.groupValues[4] })
-            if (currency != null && amount != null && amount > BigDecimal.ZERO && amount <= MAX_REASONABLE_PRICE_CNY && cycle != null) {
+            if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency) && cycle != null) {
                 return ParsedRenewalInfo(
                     amount = amount.setScale(2, RoundingMode.HALF_UP),
                     currency = currency,
@@ -1049,7 +1055,7 @@ object TradeListingPriceParser {
             val cycle = parseCycleToken(m.groupValues[1])
             val currency = parseCurrencyToken(m.groupValues[2])
             val amount = m.groupValues[3].toBigDecimalOrNull()
-            if (currency != null && amount != null && amount > BigDecimal.ZERO && amount <= MAX_REASONABLE_PRICE_CNY && cycle != null) {
+            if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency) && cycle != null) {
                 return ParsedRenewalInfo(
                     amount = amount.setScale(2, RoundingMode.HALF_UP),
                     currency = currency,
@@ -1063,7 +1069,7 @@ object TradeListingPriceParser {
             val cycle = parseCycleToken(m.groupValues[1])
             val amount = m.groupValues[2].toBigDecimalOrNull()
             val currency = parseCurrencyToken(m.groupValues[3])
-            if (currency != null && amount != null && amount > BigDecimal.ZERO && amount <= MAX_REASONABLE_PRICE_CNY && cycle != null) {
+            if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency) && cycle != null) {
                 return ParsedRenewalInfo(
                     amount = amount.setScale(2, RoundingMode.HALF_UP),
                     currency = currency,
@@ -1073,6 +1079,37 @@ object TradeListingPriceParser {
                 )
             }
         }
+        RENEWAL_CYCLE_FIRST_CNY_TIGHT_REGEX.find(scrubbed)?.let { m ->
+            val cycle = parseCycleToken(m.groupValues[1])
+            val amount = m.groupValues[2].toBigDecimalOrNull()
+            val currency = parseCurrencyToken(m.groupValues[3])
+            if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency) && cycle != null) {
+                return ParsedRenewalInfo(
+                    amount = amount.setScale(2, RoundingMode.HALF_UP),
+                    currency = currency,
+                    cycle = cycle,
+                    matchedExpression = m.value.trim(),
+                    cycleExplicit = true,
+                )
+            }
+        }
+        RENEWAL_CYCLE_FIRST_CNY_SPACED_REGEX.find(scrubbed)?.let { m ->
+            val remainder = scrubbed.removeRange(m.range)
+            if (hasOtherAskOrSpreadSignal(remainder)) {
+                val cycle = parseCycleToken(m.groupValues[1])
+                val amount = m.groupValues[2].toBigDecimalOrNull()
+                val currency = parseCurrencyToken(m.groupValues[3])
+                if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency) && cycle != null) {
+                    return ParsedRenewalInfo(
+                        amount = amount.setScale(2, RoundingMode.HALF_UP),
+                        currency = currency,
+                        cycle = cycle,
+                        matchedExpression = m.value.trim(),
+                        cycleExplicit = true,
+                    )
+                }
+            }
+        }
 
         // 4. Labeled renewal (续费：$36.9, 续费 36.9刀, 续费：99元)
         RENEWAL_LABELED_PREFIX_CUR_REGEX.find(scrubbed)?.let { m ->
@@ -1080,7 +1117,7 @@ object TradeListingPriceParser {
             val amount = m.groupValues[2].toBigDecimalOrNull()
             val inlineCycle = parseCycleToken(m.groupValues[3].ifBlank { m.groupValues[4] })
             val cycle = inlineCycle ?: findStandaloneCycle(scrubbed)
-            if (currency != null && amount != null && amount > BigDecimal.ZERO && amount <= MAX_REASONABLE_PRICE_CNY) {
+            if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency)) {
                 return ParsedRenewalInfo(
                     amount = amount.setScale(2, RoundingMode.HALF_UP),
                     currency = currency,
@@ -1095,7 +1132,7 @@ object TradeListingPriceParser {
             val currency = parseCurrencyToken(m.groupValues[2])
             val inlineCycle = parseCycleToken(m.groupValues[3].ifBlank { m.groupValues[4] })
             val cycle = inlineCycle ?: findStandaloneCycle(scrubbed)
-            if (currency != null && amount != null && amount > BigDecimal.ZERO && amount <= MAX_REASONABLE_PRICE_CNY) {
+            if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency)) {
                 return ParsedRenewalInfo(
                     amount = amount.setScale(2, RoundingMode.HALF_UP),
                     currency = currency,
@@ -1117,7 +1154,7 @@ object TradeListingPriceParser {
         RENEWAL_FOREIGN_PREFIX_REGEX.find(withoutForeignAsks)?.let { m ->
             val currency = parseCurrencyToken(m.groupValues[1])
             val amount = m.groupValues[2].toBigDecimalOrNull()
-            if (currency != null && amount != null && amount > BigDecimal.ZERO && amount <= MAX_REASONABLE_PRICE_CNY) {
+            if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency)) {
                 return ParsedRenewalInfo(
                     amount = amount.setScale(2, RoundingMode.HALF_UP),
                     currency = currency,
@@ -1130,7 +1167,7 @@ object TradeListingPriceParser {
         RENEWAL_FOREIGN_SUFFIX_REGEX.find(withoutForeignAsks)?.let { m ->
             val amount = m.groupValues[1].toBigDecimalOrNull()
             val currency = parseCurrencyToken(m.groupValues[2])
-            if (currency != null && amount != null && amount > BigDecimal.ZERO && amount <= MAX_REASONABLE_PRICE_CNY) {
+            if (currency != null && amount != null && isReasonableRenewalAmount(amount, currency)) {
                 return ParsedRenewalInfo(
                     amount = amount.setScale(2, RoundingMode.HALF_UP),
                     currency = currency,
@@ -1528,23 +1565,48 @@ object TradeListingPriceParser {
         .replace(FEE_OR_BALANCE_SUFFIX_REGEX, " ")
         .replace(PRICE_CUT_DELTA_REGEX, " ")
 
-    private fun scrubNonAskAll(norm: String): String = scrubNonAskCommon(norm)
-        .replace(RENEWAL_PREFIX_WITH_CYCLE_REGEX, " ")
-        .replace(RENEWAL_SUFFIX_WITH_CYCLE_REGEX, " ")
-        .replace(RENEWAL_CYCLE_FIRST_PREFIX_CUR_REGEX, " ")
-        .replace(RENEWAL_CYCLE_FIRST_SUFFIX_CUR_REGEX, " ")
-        .replace(RENEWAL_LABELED_PREFIX_CUR_REGEX, " ")
-        .replace(RENEWAL_LABELED_SUFFIX_CUR_REGEX, " ")
-        .replace(RENEWAL_FOREIGN_PREFIX_REGEX, " ")
-        .replace(RENEWAL_FOREIGN_SUFFIX_REGEX, " ")
-        .replace(SCRUB_SMALL_AFTER_WORD_CHU_REGEX) { m ->
-            val amount = m.groupValues[1].toBigDecimalOrNull()
-            if (amount != null && amount <= MAX_DIRECT_AFTER_CHU_SPREAD) " " else m.value
+    private fun scrubNonAskAll(norm: String): String {
+        val base = scrubNonAskCommon(norm)
+            .replace(RENEWAL_PREFIX_WITH_CYCLE_REGEX, " ")
+            .replace(RENEWAL_SUFFIX_WITH_CYCLE_REGEX, " ")
+            .replace(RENEWAL_CYCLE_FIRST_PREFIX_CUR_REGEX, " ")
+            .replace(RENEWAL_CYCLE_FIRST_SUFFIX_CUR_REGEX, " ")
+            .replace(RENEWAL_CYCLE_FIRST_CNY_TIGHT_REGEX, " ")
+        val afterSpacedCnyCycle = RENEWAL_CYCLE_FIRST_CNY_SPACED_REGEX.replace(base) { m ->
+            val remainder = base.removeRange(m.range)
+            if (hasOtherAskOrSpreadSignal(remainder)) " " else m.value
         }
-        .replace(STATED_RESIDUAL_WITH_SPREAD_REGEX, " ")
-        .replace(SCRUB_SPREAD_FOR_ASK_REGEX, " ")
-        .replace(STATED_RESIDUAL_REGEX, " ")
-        .replace(STATED_ORIG_PRICE_SCRUB_REGEX, " ")
+        return afterSpacedCnyCycle
+            .replace(RENEWAL_LABELED_PREFIX_CUR_REGEX, " ")
+            .replace(RENEWAL_LABELED_SUFFIX_CUR_REGEX, " ")
+            .replace(RENEWAL_FOREIGN_PREFIX_REGEX, " ")
+            .replace(RENEWAL_FOREIGN_SUFFIX_REGEX, " ")
+            .replace(SCRUB_SMALL_AFTER_WORD_CHU_REGEX) { m ->
+                val amount = m.groupValues[1].toBigDecimalOrNull()
+                if (amount != null && amount <= MAX_DIRECT_AFTER_CHU_SPREAD) " " else m.value
+            }
+            .replace(STATED_RESIDUAL_WITH_SPREAD_REGEX, " ")
+            .replace(SCRUB_SPREAD_FOR_ASK_REGEX, " ")
+            .replace(STATED_RESIDUAL_REGEX, " ")
+            .replace(STATED_ORIG_PRICE_SCRUB_REGEX, " ")
+    }
+
+    private fun isReasonableRenewalAmount(amount: BigDecimal, currency: ValuationCurrency): Boolean {
+        if (amount <= BigDecimal.ZERO) return false
+        val approxCny = amount.multiply(currency.defaultCnyRate)
+        return approxCny <= MAX_REASONABLE_PRICE_CNY
+    }
+
+    private fun hasOtherAskOrSpreadSignal(remainder: String): Boolean {
+        if (remainder.isBlank()) return false
+        return ASK_LABELED_CNY_REGEX.containsMatchIn(remainder) ||
+            ASK_CNY_SYMBOL_REGEX.containsMatchIn(remainder) ||
+            ASK_CNY_SUFFIX_REGEX.containsMatchIn(remainder) ||
+            ASK_NUMBER_WITH_VERB_REGEX.containsMatchIn(remainder) ||
+            SCRUB_SPREAD_FOR_ASK_REGEX.containsMatchIn(remainder) ||
+            EXPLICIT_PAR_BUY_REGEX.containsMatchIn(remainder) ||
+            TradeMarketPremiumAnalyzer.extractSpread(remainder) != null
+    }
 
     private fun detectIntent(rawTitle: String, cleanedBody: String?): TradeListingIntent {
         val titleIntent = detectIntentSingle(rawTitle)
@@ -1605,13 +1667,14 @@ object TradeListingPriceParser {
         "¥", "￥", "cny", "rmb", "元", "块", "r" -> ValuationCurrency.CNY
         "jpy", "日元", "円" -> ValuationCurrency.JPY
         "s$", "sgd", "新币", "新加坡元" -> ValuationCurrency.SGD
-        "c$", "cad", "加元", "加币" -> ValuationCurrency.CAD
-        "a$", "aud", "澳元", "澳币" -> ValuationCurrency.AUD
+        "c$", "ca$", "cad", "加元", "加币" -> ValuationCurrency.CAD
+        "a$", "au$", "aud", "澳元", "澳币" -> ValuationCurrency.AUD
         "nt$", "twd", "台币", "新台币" -> ValuationCurrency.TWD
-        "chf", "瑞郎" -> ValuationCurrency.CHF
+        "₩", "krw", "韩元", "韩币" -> ValuationCurrency.KRW
+        "chf", "瑞郎", "瑞士法郎" -> ValuationCurrency.CHF
         "₽", "rub", "卢布" -> ValuationCurrency.RUB
-        "₺", "try", "里拉" -> ValuationCurrency.TRY
-        "r$", "brl" -> ValuationCurrency.BRL
+        "₺", "try", "里拉", "土耳其里拉" -> ValuationCurrency.TRY
+        "r$", "brl", "雷亚尔" -> ValuationCurrency.BRL
         else -> ValuationCurrency.fromCode(raw)
     }
 

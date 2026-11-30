@@ -413,7 +413,7 @@ object TrustRiskEvaluator {
      * without falsely matching `bobby`, `my_bob`, or `bob123`.
      */
     fun referencesTargetUsername(text: String, targetUsername: String): Boolean {
-        val cleanTarget = targetUsername.trim()
+        val cleanTarget = targetUsername.trim().removePrefix("@").trim()
         if (cleanTarget.isEmpty() || text.isBlank()) return false
 
         val firstAscii = isAsciiIdentifierChar(cleanTarget.first())
@@ -519,7 +519,7 @@ object TrustRiskEvaluator {
         targetUid: Long,
         targetUsername: String,
     ): List<ExposureHitTopic> {
-        val cleanTarget = targetUsername.trim()
+        val cleanTarget = targetUsername.trim().removePrefix("@").trim()
         if (cleanTarget.isEmpty() || candidates.isEmpty()) return emptyList()
 
         val deduplicated = LinkedHashMap<Long, ExposureHitTopic>()

@@ -190,9 +190,8 @@ class JvmTlsCertificateInspector(
         rawHost: String,
         port: Int,
     ): Result<TlsCertificateInspectionResult> {
-        val cleanHost = VpsAssetRecord.normalizeDomainName(rawHost)
+        val (cleanHost, cleanPort) = VpsAssetRecord.parseHostAndPort(rawHost, fallbackPort = port)
             ?: return Result.failure(IllegalArgumentException("请输入有效的 HTTPS 主机名或域名"))
-        val cleanPort = port.coerceIn(1, 65535)
 
         return try {
             val peerChain = socketOps.fetchPeerCertificates(

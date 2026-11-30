@@ -445,8 +445,15 @@ internal fun AssetEditorBottomSheet(
                     FilledTonalButton(
                         onClick = {
                             val targetHost = tlsHost.ifBlank { domainName }
-                            val port = tlsPortText.toIntOrNull()?.coerceIn(1, 65535) ?: VpsAssetRecord.DEFAULT_TLS_PORT
-                            onCheckTlsCertificate(targetHost, port)
+                            val fallbackPort = tlsPortText.toIntOrNull()?.coerceIn(1, 65535) ?: VpsAssetRecord.DEFAULT_TLS_PORT
+                            val parsedTarget = VpsAssetRecord.parseHostAndPort(targetHost, fallbackPort = fallbackPort)
+                            if (parsedTarget != null) {
+                                tlsHost = parsedTarget.first
+                                tlsPortText = parsedTarget.second.toString()
+                                onCheckTlsCertificate(parsedTarget.first, parsedTarget.second)
+                            } else {
+                                onCheckTlsCertificate(targetHost, fallbackPort)
+                            }
                         },
                         enabled = !isCheckingTls && (tlsHost.isNotBlank() || domainName.isNotBlank()),
                         modifier = Modifier.fillMaxWidth(),
@@ -459,19 +466,25 @@ internal fun AssetEditorBottomSheet(
                             Text("检测 HTTPS 证书剩余天数")
                         }
                     }
+                    val tlsNowMillis = System.currentTimeMillis()
+                    val isStoredTlsExpired = tlsExpiresAtEpochMillis?.let { it < tlsNowMillis } == true
                     val tlsStatusText = tlsCheckResultMessage ?: tlsCheckError ?: tlsExpiresAtEpochMillis?.let { exp ->
                         val days = java.time.temporal.ChronoUnit.DAYS.between(
                             VpsValuationEngine.todayInShanghai(),
                             Instant.ofEpochMilli(exp).atZone(com.nodeseek.app.domain.valuation.VALUATION_ZONE_ID).toLocalDate(),
                         )
                         val issuerSuffix = if (tlsIssuer.isNotBlank()) " · $tlsIssuer" else ""
-                        if (days < 0L) "证书已过期 ${-days} 天$issuerSuffix" else "TLS 剩余 $days 天$issuerSuffix"
+                        when {
+                            exp < tlsNowMillis && days >= 0L -> "证书已于今日过期$issuerSuffix"
+                            days < 0L -> "证书已过期 ${-days} 天$issuerSuffix"
+                            else -> "TLS 剩余 $days 天$issuerSuffix"
+                        }
                     }
                     if (!tlsStatusText.isNullOrBlank()) {
                         Text(
                             text = tlsStatusText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (!tlsCheckError.isNullOrBlank()) {
+                            color = if (!tlsCheckError.isNullOrBlank() || isStoredTlsExpired) {
                                 MaterialTheme.colorScheme.error
                             } else {
                                 MaterialTheme.colorScheme.primary
@@ -1029,11 +1042,22 @@ internal fun AssetEditorBottomSheet(
                                         rdapSyncedAtEpochMillis = if (assetType == FleetAssetType.DOMAIN_CERT) rdapSyncedAtEpochMillis else null,
                                         rdapStatusTags = if (assetType == FleetAssetType.DOMAIN_CERT) rdapStatusTags else emptyList(),
                                         tlsHost = if (assetType == FleetAssetType.DOMAIN_CERT) {
-                                            VpsAssetRecord.normalizeDomainName(tlsHost) ?: normalizedDomain
+                                            VpsAssetRecord.parseHostAndPort(
+                                                tlsHost,
+                                                fallbackPort = tlsPortText.toIntOrNull()?.coerceIn(1, 65535)
+                                                    ?: VpsAssetRecord.DEFAULT_TLS_PORT,
+                                            )?.first ?: VpsAssetRecord.normalizeDomainName(tlsHost) ?: normalizedDomain
                                         } else {
                                             null
                                         },
-                                        tlsPort = tlsPortText.toIntOrNull()?.coerceIn(1, 65535) ?: VpsAssetRecord.DEFAULT_TLS_PORT,
+                                        tlsPort = if (assetType == FleetAssetType.DOMAIN_CERT) {
+                                            val fallbackPort = tlsPortText.toIntOrNull()?.coerceIn(1, 65535)
+                                                ?: VpsAssetRecord.DEFAULT_TLS_PORT
+                                            VpsAssetRecord.parseHostAndPort(tlsHost, fallbackPort = fallbackPort)?.second
+                                                ?: fallbackPort
+                                        } else {
+                                            tlsPortText.toIntOrNull()?.coerceIn(1, 65535) ?: VpsAssetRecord.DEFAULT_TLS_PORT
+                                        },
                                         tlsExpiresAtEpochMillis = if (assetType == FleetAssetType.DOMAIN_CERT) tlsExpiresAtEpochMillis else null,
                                         tlsIssuer = if (assetType == FleetAssetType.DOMAIN_CERT) tlsIssuer.trim() else "",
                                         tlsSubject = if (assetType == FleetAssetType.DOMAIN_CERT) tlsSubject.trim() else "",

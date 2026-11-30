@@ -968,9 +968,10 @@ internal fun AssetTicketCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val tlsDays = remember(asset.tlsExpiresAtEpochMillis) { asset.tlsDaysRemaining() }
+                    val tlsExpired = remember(asset.tlsExpiresAtEpochMillis) { asset.isTlsExpired() }
                     if (asset.isDomainAsset) {
                         val domainIconColor = when {
-                            !asset.tlsCheckError.isNullOrBlank() || (tlsDays != null && tlsDays < 0L) -> errorColor
+                            !asset.tlsCheckError.isNullOrBlank() || tlsExpired || (tlsDays != null && tlsDays < 0L) -> errorColor
                             tlsDays != null && tlsDays <= 14L -> goldColor
                             tlsDays != null -> primaryColor
                             else -> mutedColor
@@ -1010,7 +1011,7 @@ internal fun AssetTicketCard(
                                 MaterialTheme.colorScheme.primaryContainer,
                                 MaterialTheme.colorScheme.onPrimaryContainer,
                             )
-                            tlsDays != null && tlsDays < 0L -> Triple(
+                            tlsExpired || (tlsDays != null && tlsDays < 0L) -> Triple(
                                 "TLS 已过期",
                                 MaterialTheme.colorScheme.errorContainer,
                                 MaterialTheme.colorScheme.onErrorContainer,

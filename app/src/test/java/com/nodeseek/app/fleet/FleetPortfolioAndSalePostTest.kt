@@ -328,4 +328,40 @@ class FleetPortfolioAndSalePostTest {
         assertEquals("https://claw.cloud/order/1", draft.purchaseUrl)
         assertFalse(draft.notes.isBlank())
     }
+
+    @Test
+    fun `parseRestockPrefill detects TRY, BRL, and KRW currencies accurately`() {
+        val tryDraft = FleetPortfolioCalculator.parseRestockPrefill(
+            RestockAssetPrefill(
+                name = "Turkey VPS 2C 2G",
+                priceHint = "₺200/mo",
+                purchaseUrl = "https://example.tr/order",
+            ),
+        )
+        assertEquals(ValuationCurrency.TRY, tryDraft.currency)
+        assertEquals("200", tryDraft.renewalAmount)
+        assertEquals(BillingCyclePreset.MONTHLY, tryDraft.cyclePreset)
+
+        val brlDraft = FleetPortfolioCalculator.parseRestockPrefill(
+            RestockAssetPrefill(
+                name = "Brazil VPS 1C 1G",
+                priceHint = "R\$50/yr",
+                purchaseUrl = "https://example.br/order",
+            ),
+        )
+        assertEquals(ValuationCurrency.BRL, brlDraft.currency)
+        assertEquals("50", brlDraft.renewalAmount)
+        assertEquals(BillingCyclePreset.ANNUAL, brlDraft.cyclePreset)
+
+        val krwDraft = FleetPortfolioCalculator.parseRestockPrefill(
+            RestockAssetPrefill(
+                name = "Korea VPS 2C 4G",
+                priceHint = "₩5000/mo",
+                purchaseUrl = "https://example.kr/order",
+            ),
+        )
+        assertEquals(ValuationCurrency.KRW, krwDraft.currency)
+        assertEquals("5000", krwDraft.renewalAmount)
+        assertEquals(BillingCyclePreset.MONTHLY, krwDraft.cyclePreset)
+    }
 }

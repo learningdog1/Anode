@@ -74,6 +74,7 @@ data class CarpoolCalculationResult(
     val statusTag: String,
     val jumpPenaltyPercent: BigDecimal,
     val jumpExitPolicyNote: String,
+    val seatSplitMode: CarpoolSeatSplitMode = CarpoolSeatSplitMode.EQUAL_ALL_SEATS,
 ) {
     val isMicroShareRoundedToZero: Boolean
         get() = totalCycleCostCny > BigDecimal.ZERO &&
@@ -124,7 +125,7 @@ object CarpoolCalculator {
         if (input.totalCycleCost <= BigDecimal.ZERO) {
             errors += "总周期费用必须大于 0"
         }
-        if (input.fxRateToCny <= BigDecimal.ZERO) {
+        if (input.currency != ValuationCurrency.CNY && input.fxRateToCny <= BigDecimal.ZERO) {
             errors += "汇率必须大于 0"
         }
         val effectiveDays = if (input.billingCycle == CarpoolBillingCycle.CUSTOM_DAYS) {
@@ -216,6 +217,7 @@ object CarpoolCalculator {
                 statusTag = statusTag,
                 jumpPenaltyPercent = input.jumpPenaltyPercent.setScale(1, RoundingMode.HALF_UP),
                 jumpExitPolicyNote = input.jumpExitPolicyNote.trim().ifEmpty { "跳车按剩余天数折算" },
+                seatSplitMode = input.seatSplitMode,
             ),
         )
     }
@@ -353,7 +355,11 @@ object CarpoolMarkdownGenerator {
                 val seatCol = "#${slot.seatIndex}"
                 val memberCol = "${escapeTableCell(slot.memberLabel)} · ${slot.status.badge}"
                 val feeNote = buildString {
-                    append("¥${result.perPersonCycleCostCny.toPlainString()}/${result.billingCycle.label}")
+                    if (result.seatSplitMode == CarpoolSeatSplitMode.DRIVER_EXCLUDED && slot.seatIndex == 1) {
+                        append("车主免摊")
+                    } else {
+                        append("¥${result.perPersonCycleCostCny.toPlainString()}/${result.billingCycle.label}")
+                    }
                     val cleanNote = slot.note.trim()
                     if (cleanNote.isNotEmpty()) {
                         append(" · ")
@@ -389,7 +395,7 @@ object CarpoolStatusUpdater {
         """(?<![A-Za-z0-9=])(\d{1,2})\s*=\s*(\d{1,2})(?![A-Za-z0-9=])""",
     )
     private val BARE_FULL_TOKEN_REGEX = Regex(
-        """(?:已满车|车已满|满车)""",
+        """(?:已满车|车已满|已发车|满车)""",
     )
     private val MARKDOWN_STATUS_LINE_REGEX = Regex(
         """(?m)^(\*\*当前状态\*\*\s*[:：]\s*`)([^`]*)(`.*)$""",
@@ -400,6 +406,10 @@ object CarpoolStatusUpdater {
     private val QUOTE_STATUS_LINE_REGEX = Regex(
         """(?m)^>\s*🚗\s*\*\*车位状态更新\*\*\s*[:：]\s*`[^`]*`.*$""",
     )
+    private val MARKDOWN_SEAT_ROW_REGEX = Regex(
+        """(?m)^\|\s*#(\d{1,2})\s*\|\s*((?:\\.|[^|\r\n])+?)\s*\|\s*((?:\\.|[^|\r\n])*?)\s*\|\s*$""",
+    )
+    private val DEFAULT_PASSENGER_LABEL_REGEX = Regex("""^车友\s*#\d+$""")
 
     fun formatStatusTag(occupiedSeats: Int, totalSeats: Int): String {
         val safeTotal = totalSeats.coerceAtLeast(1)
@@ -462,34 +472,31 @@ object CarpoolStatusUpdater {
         BRACKETED_TOKEN_REGEX.find(trimmedTitle)?.let { match ->
             val hadChineseBracket = match.value.startsWith("【")
             val replacement = if (hadChineseBracket) "【$cleanTag】" else "[$cleanTag]"
-            val prefix = trimmedTitle.substring(0, match.range.first)
-            val suffix = trimmedTitle.substring(match.range.last + 1)
-                .replace(BRACKETED_TOKEN_REGEX, " ")
-                .replace(BARE_NM_TOKEN_REGEX, " ")
-                .replace(BARE_FULL_TOKEN_REGEX, " ")
+            val prefix = stripStatusTokens(trimmedTitle.substring(0, match.range.first))
+            val suffix = stripStatusTokens(trimmedTitle.substring(match.range.last + 1))
             return "$prefix$replacement$suffix".replace(Regex("""\s{2,}"""), " ").trim()
         }
 
         BARE_NM_TOKEN_REGEX.find(trimmedTitle)?.let { match ->
-            val prefix = trimmedTitle.substring(0, match.range.first)
-            val suffix = trimmedTitle.substring(match.range.last + 1)
-                .replace(BRACKETED_TOKEN_REGEX, " ")
-                .replace(BARE_NM_TOKEN_REGEX, " ")
-                .replace(BARE_FULL_TOKEN_REGEX, " ")
+            val prefix = stripStatusTokens(trimmedTitle.substring(0, match.range.first))
+            val suffix = stripStatusTokens(trimmedTitle.substring(match.range.last + 1))
             return "$prefix$cleanTag$suffix".replace(Regex("""\s{2,}"""), " ").trim()
         }
 
         BARE_FULL_TOKEN_REGEX.find(trimmedTitle)?.let { match ->
-            val prefix = trimmedTitle.substring(0, match.range.first)
-            val suffix = trimmedTitle.substring(match.range.last + 1)
-                .replace(BRACKETED_TOKEN_REGEX, " ")
-                .replace(BARE_NM_TOKEN_REGEX, " ")
-                .replace(BARE_FULL_TOKEN_REGEX, " ")
+            val prefix = stripStatusTokens(trimmedTitle.substring(0, match.range.first))
+            val suffix = stripStatusTokens(trimmedTitle.substring(match.range.last + 1))
             return "$prefix$cleanTag$suffix".replace(Regex("""\s{2,}"""), " ").trim()
         }
 
         return "[$cleanTag] $trimmedTitle".trim()
     }
+
+    private fun stripStatusTokens(segment: String): String =
+        segment
+            .replace(BRACKETED_TOKEN_REGEX, " ")
+            .replace(BARE_NM_TOKEN_REGEX, " ")
+            .replace(BARE_FULL_TOKEN_REGEX, " ")
 
     fun updateMarkdownStatus(
         markdown: String,
@@ -501,31 +508,20 @@ object CarpoolStatusUpdater {
         if (cleanTag.isEmpty()) return markdown
 
         var working = markdown
+        val parsedTag = parseStatusToken(cleanTag)
         val statusLineMatch = MARKDOWN_STATUS_LINE_REGEX.find(working)
         if (statusLineMatch != null) {
             val prefix = statusLineMatch.groupValues[1]
             var suffix = statusLineMatch.groupValues[3]
             val existingCountsMatch = MARKDOWN_STATUS_COUNTS_REGEX.find(suffix)
             val existingTotal = existingCountsMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
-            val parsedTag = parseStatusToken(cleanTag)
 
-            val resolvedTotal: Int?
-            val resolvedOccupied: Int?
-            if (occupiedSeats != null && totalSeats != null && totalSeats >= 1) {
-                resolvedTotal = totalSeats
-                resolvedOccupied = if (parsedTag?.isFull == true) totalSeats else occupiedSeats.coerceIn(0, totalSeats)
-            } else if (parsedTag?.isFull == true) {
-                val inferredTotal = totalSeats?.takeIf { it >= 1 } ?: existingTotal
-                resolvedTotal = inferredTotal
-                resolvedOccupied = inferredTotal
-            } else if (parsedTag?.occupiedSeats != null && parsedTag.remainingSeats != null) {
-                val tagTotal = (parsedTag.occupiedSeats + parsedTag.remainingSeats).coerceAtLeast(1)
-                resolvedTotal = totalSeats?.takeIf { it >= 1 } ?: tagTotal
-                resolvedOccupied = parsedTag.occupiedSeats.coerceIn(0, resolvedTotal)
-            } else {
-                resolvedTotal = null
-                resolvedOccupied = null
-            }
+            val (resolvedOccupied, resolvedTotal) = resolveSeatCounts(
+                parsedTag = parsedTag,
+                occupiedSeats = occupiedSeats,
+                totalSeats = totalSeats,
+                fallbackTotal = existingTotal,
+            )
 
             if (resolvedTotal != null && resolvedOccupied != null && resolvedTotal >= 1) {
                 val safeOccupied = resolvedOccupied.coerceIn(0, resolvedTotal)
@@ -538,7 +534,23 @@ object CarpoolStatusUpdater {
                 }
             }
             working = working.replaceRange(statusLineMatch.range, "$prefix$cleanTag$suffix")
+            if (resolvedOccupied != null) {
+                working = syncSeatTableRows(working, resolvedOccupied)
+            }
             return working
+        }
+
+        val maxTableSeat = MARKDOWN_SEAT_ROW_REGEX.findAll(working)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .maxOrNull()
+        val (resolvedOccupied, _) = resolveSeatCounts(
+            parsedTag = parsedTag,
+            occupiedSeats = occupiedSeats,
+            totalSeats = totalSeats,
+            fallbackTotal = maxTableSeat,
+        )
+        if (resolvedOccupied != null) {
+            working = syncSeatTableRows(working, resolvedOccupied)
         }
 
         val quoteLine = "> 🚗 **车位状态更新**：`$cleanTag`"
@@ -551,6 +563,77 @@ object CarpoolStatusUpdater {
             quoteLine
         } else {
             "$trimmed\n\n$quoteLine"
+        }
+    }
+
+    private fun resolveSeatCounts(
+        parsedTag: ParsedCarpoolStatus?,
+        occupiedSeats: Int?,
+        totalSeats: Int?,
+        fallbackTotal: Int?,
+    ): Pair<Int?, Int?> {
+        return if (occupiedSeats != null && totalSeats != null && totalSeats >= 1) {
+            val resolvedOccupied = if (parsedTag?.isFull == true) totalSeats else occupiedSeats.coerceIn(0, totalSeats)
+            resolvedOccupied to totalSeats
+        } else if (parsedTag?.isFull == true) {
+            val inferredTotal = totalSeats?.takeIf { it >= 1 } ?: fallbackTotal
+            inferredTotal to inferredTotal
+        } else if (parsedTag?.occupiedSeats != null && parsedTag.remainingSeats != null) {
+            val tagTotal = (parsedTag.occupiedSeats + parsedTag.remainingSeats).coerceAtLeast(1)
+            val resolvedTotal = totalSeats?.takeIf { it >= 1 } ?: tagTotal
+            parsedTag.occupiedSeats.coerceIn(0, resolvedTotal) to resolvedTotal
+        } else {
+            null to null
+        }
+    }
+
+    private fun syncSeatTableRows(markdown: String, occupiedSeats: Int): String {
+        val occupiedBadge = CarpoolSeatStatus.OCCUPIED.badge
+        val reservedBadge = CarpoolSeatStatus.RESERVED.badge
+        val openBadge = CarpoolSeatStatus.OPEN.badge
+        return MARKDOWN_SEAT_ROW_REGEX.replace(markdown) { match ->
+            val seatIdx = match.groupValues[1].toIntOrNull() ?: return@replace match.value
+            val memberCol = match.groupValues[2].trim()
+            val feeCol = match.groupValues[3].trim()
+            val currentBadge = when {
+                memberCol.contains(occupiedBadge) -> occupiedBadge
+                memberCol.contains(openBadge) -> openBadge
+                memberCol.contains(reservedBadge) -> reservedBadge
+                else -> return@replace match.value
+            }
+
+            val shouldBeOccupied = seatIdx <= occupiedSeats
+            if (shouldBeOccupied) {
+                if (currentBadge == occupiedBadge) return@replace match.value
+                val rawLabel = memberCol.substringBefore(" · $currentBadge").trim()
+                val updatedLabel = if (rawLabel == "虚位以待") "车友 #$seatIdx" else rawLabel
+                val updatedMember = if (memberCol.contains(" · $currentBadge")) {
+                    "$updatedLabel · $occupiedBadge"
+                } else {
+                    memberCol.replace(currentBadge, occupiedBadge)
+                }
+                val updatedFee = if (feeCol.endsWith(" · 欢迎私信/回帖上车")) {
+                    feeCol.removeSuffix(" · 欢迎私信/回帖上车") + " · 已确认上车"
+                } else {
+                    feeCol
+                }
+                "| #$seatIdx | $updatedMember | $updatedFee |"
+            } else {
+                if (currentBadge == openBadge) return@replace match.value
+                val rawLabel = memberCol.substringBefore(" · $currentBadge").trim()
+                val updatedLabel = if (DEFAULT_PASSENGER_LABEL_REGEX.matches(rawLabel)) "虚位以待" else rawLabel
+                val updatedMember = if (memberCol.contains(" · $currentBadge")) {
+                    "$updatedLabel · $openBadge"
+                } else {
+                    memberCol.replace(currentBadge, openBadge)
+                }
+                val updatedFee = if (feeCol.endsWith(" · 已确认上车")) {
+                    feeCol.removeSuffix(" · 已确认上车") + " · 欢迎私信/回帖上车"
+                } else {
+                    feeCol
+                }
+                "| #$seatIdx | $updatedMember | $updatedFee |"
+            }
         }
     }
 }

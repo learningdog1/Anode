@@ -761,4 +761,41 @@ class TradeClosureSupportTest {
         assertTrue(ipv6Result.sanitizedMarkdown.contains("[fe80:*:*]:8080") || ipv6Result.sanitizedMarkdown.contains("[fe80:0:*:*]:8080"))
         assertTrue(ipv6Result.ipRedactions >= 2)
     }
+
+    @Test
+    fun `TradeTitleFormatter handles 已售 and 出掉了 idempotently and sanitizer masks hyphenated secrets, bare Order, and Chinese contact labels`() {
+        assertTrue(TradeTitleFormatter.isMarkedSold("[已售] DMIT Pro"))
+        assertEquals("[已售] DMIT Pro", TradeTitleFormatter.applySoldPrefix("[已售] DMIT Pro"))
+        assertTrue(TradeTitleFormatter.isMarkedSold("DMIT Pro 已售出"))
+        assertEquals("DMIT Pro 已售出", TradeTitleFormatter.applySoldPrefix("DMIT Pro 已售出"))
+        assertTrue(TradeTitleFormatter.isMarkedSold("DMIT Pro 出掉了"))
+        assertEquals("DMIT Pro 出掉了", TradeTitleFormatter.applySoldPrefix("DMIT Pro 出掉了"))
+        assertFalse(TradeTitleFormatter.isMarkedSold("已出账单怎么处理"))
+
+        val noNoteOpts = TradePrivacyOptions(appendClosureNote = false)
+        val cases = listOf(
+            "api-key: sk_live_123456" to "api-key: ******",
+            "secret-key: mySec999" to "secret-key: ******",
+            "access_token: tok_abc123" to "access_token: ******",
+            "auth_token: auth_xyz" to "auth_token: ******",
+            "client_secret: cs_999" to "client_secret: ******",
+            "bot_token: 123456:AAFakeBot" to "bot_token: ******",
+            "nezha_secret: nz_abc" to "nezha_secret: ******",
+            "Order #987654" to "Order #98****4",
+            "Order: 987654" to "Order: 98****4",
+            "订单编号: ORD2026001" to "订单编号: OR****01",
+            "微信号: my_wx_123" to "微信号: my****23",
+            "QQ号: 12345678" to "QQ号: 12****78",
+            "TG号: @seller_tg" to "TG号: @s****tg",
+            "电报: @seller_tg2" to "电报: @s****g2",
+        )
+        for ((input, expected) in cases) {
+            val first = TradePrivacySanitizer.sanitize(input, noNoteOpts)
+            assertEquals("Failed sanitization for: $input", expected, first.sanitizedMarkdown)
+            assertTrue("Expected redactionCount > 0 for: $input", first.redactionCount > 0)
+            val second = TradePrivacySanitizer.sanitize(first.sanitizedMarkdown, noNoteOpts)
+            assertEquals("Failed idempotency for: $input", first.sanitizedMarkdown, second.sanitizedMarkdown)
+            assertEquals(0, second.redactionCount)
+        }
+    }
 }

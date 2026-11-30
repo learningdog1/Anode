@@ -227,6 +227,65 @@ class SellerTrustOfficialTradeStateTest {
         assertTrue(formatOfficialQuickBadgeMarker(homonymFound, compact = false)!!.contains("同名2"))
     }
 
+    @Test
+    fun `stateHolder serializes rapid note saves so older slow write cannot overwrite newer note`() = runTest {
+        val firstSaveEntered = CompletableDeferred<Unit>()
+        val releaseFirstSave = CompletableDeferred<Unit>()
+        val savedHistory = mutableListOf<Pair<TrustTag, String>>()
+        val slowRepo = object : SellerTrustRepository {
+            override suspend fun inspectSeller(uid: Long, usernameHint: String, forceRefresh: Boolean): SellerTrustReport =
+                SellerTrustReport(
+                    uid = uid,
+                    username = "Alice",
+                    riskAssessment = TrustRiskAssessment(TrustRiskLevel.NORMAL_CLEAR, "核验正常"),
+                )
+
+            override fun observeLocalNote(uid: Long): Flow<LocalSellerNote?> = flowOf(null)
+            override suspend fun saveLocalNote(uid: Long, username: String, tag: TrustTag, noteText: String) {
+                if (noteText == "first-draft") {
+                    firstSaveEntered.complete(Unit)
+                    releaseFirstSave.await()
+                }
+                savedHistory += tag to noteText
+            }
+
+            override suspend fun getAllNotes(): List<LocalSellerNote> = emptyList()
+        }
+        val holderScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val holder = SellerTrustStateHolder(
+                repository = slowRepo,
+                scope = holderScope,
+                uid = 88L,
+                usernameHint = "Alice",
+                clockMillis = { baseNowMillis + testScheduler.currentTime },
+            )
+            holder.load(forceRefresh = false)
+            advanceUntilIdle()
+
+            // Start first save (which suspends inside repo)
+            holder.updateDraftNoteText("first-draft")
+            holder.saveNoteNow()
+            runCurrent()
+            firstSaveEntered.await()
+
+            // While first save is in flight, user updates tag + note and triggers immediate save
+            holder.toggleTag(TrustTag.TRUSTED)
+            holder.updateDraftNoteText("final-note")
+            holder.saveNoteNow()
+            runCurrent()
+
+            // Release the first save — mutex guarantees strict ordering so final-note lands last
+            releaseFirstSave.complete(Unit)
+            advanceUntilIdle()
+
+            assertTrue(savedHistory.isNotEmpty())
+            assertEquals(TrustTag.TRUSTED to "final-note", savedHistory.last())
+        } finally {
+            holderScope.cancel()
+        }
+    }
+
     private class FakeSellerTrustRepository(
         private val resolvedUsername: String = "Alice",
     ) : SellerTrustRepository {

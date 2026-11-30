@@ -265,6 +265,8 @@ class MyServersViewModel(
 
     private val probeRefreshMutex = Mutex()
     private val manualRefreshRequested = AtomicBoolean(false)
+    private val panelTestSeq = AtomicLong(0L)
+    private var panelTestJob: Job? = null
     private val rdapLookupSeq = AtomicLong(0L)
     private var rdapLookupJob: Job? = null
     private val tlsCheckSeq = AtomicLong(0L)
@@ -620,6 +622,7 @@ class MyServersViewModel(
     }
 
     fun openPanelManager() {
+        cancelPanelTestJob()
         _panelManagerInitialSection.value = PanelManagerSection.PANELS
         _panelTestState.value = PanelTestUiState.Idle
         _panelSaveError.value = null
@@ -627,6 +630,7 @@ class MyServersViewModel(
     }
 
     fun openMonitorSettings() {
+        cancelPanelTestJob()
         _panelManagerInitialSection.value = PanelManagerSection.MONITOR_SETTINGS
         _panelTestState.value = PanelTestUiState.Idle
         _panelSaveError.value = null
@@ -634,6 +638,7 @@ class MyServersViewModel(
     }
 
     fun closePanelManager() {
+        cancelPanelTestJob()
         _showPanelManagerSheet.value = false
         _panelManagerInitialSection.value = PanelManagerSection.PANELS
         _panelTestState.value = PanelTestUiState.Idle
@@ -641,6 +646,7 @@ class MyServersViewModel(
     }
 
     fun clearPanelTestState() {
+        cancelPanelTestJob()
         _panelTestState.value = PanelTestUiState.Idle
     }
 
@@ -648,9 +654,17 @@ class MyServersViewModel(
         _panelSaveError.value = null
     }
 
+    private fun cancelPanelTestJob() {
+        panelTestSeq.incrementAndGet()
+        panelTestJob?.cancel()
+        panelTestJob = null
+    }
+
     fun testPanelConnection(config: ProbePanelConfig) {
-        viewModelScope.launch {
-            _panelTestState.value = PanelTestUiState.Testing
+        val seq = panelTestSeq.incrementAndGet()
+        panelTestJob?.cancel()
+        _panelTestState.value = PanelTestUiState.Testing
+        panelTestJob = viewModelScope.launch {
             val result = try {
                 fleetRepository.testPanelConnection(config)
             } catch (c: CancellationException) {
@@ -661,7 +675,9 @@ class MyServersViewModel(
                     errorMessage = t.message?.takeIf { it.isNotBlank() } ?: "连接测试失败",
                 )
             }
-            _panelTestState.value = PanelTestUiState.Completed(result)
+            if (panelTestSeq.get() == seq) {
+                _panelTestState.value = PanelTestUiState.Completed(result)
+            }
         }
     }
 
@@ -876,7 +892,10 @@ class MyServersViewModel(
             if (formatted.endsWith(".0")) formatted.dropLast(2) else formatted
         }.orEmpty()
 
+        resetDraftInspectionJobs()
         _assetSaveError.value = null
+        _rdapLookupError.value = null
+        _tlsCheckResultMessage.value = null
         _selectedTab.value = MyServersTab.ASSETS
         _assetEditorDraft.value = AssetEditorDraft(
             nickname = snapshot.name,
@@ -915,7 +934,10 @@ class MyServersViewModel(
             BillingCyclePreset.TRIENNIAL -> today.plusYears(3)
             else -> today.plusYears(1)
         }
+        resetDraftInspectionJobs()
         _assetSaveError.value = null
+        _rdapLookupError.value = null
+        _tlsCheckResultMessage.value = null
         _selectedTab.value = MyServersTab.ASSETS
         _assetEditorDraft.value = AssetEditorDraft(
             nickname = parsed.nickname,
@@ -1025,14 +1047,14 @@ class MyServersViewModel(
         rawHost: String,
         port: Int = VpsAssetRecord.DEFAULT_TLS_PORT,
     ) {
-        val cleanHost = VpsAssetRecord.normalizeDomainName(rawHost)
-        if (cleanHost == null) {
+        val parsedTarget = VpsAssetRecord.parseHostAndPort(rawHost, fallbackPort = port)
+        if (parsedTarget == null) {
             _tlsCheckResultMessage.value = "请输入有效的 HTTPS 主机名或域名"
             return
         }
+        val (cleanHost, cleanPort) = parsedTarget
         val initialDraft = _assetEditorDraft.value ?: return
         val editingIdSnapshot = initialDraft.editingId
-        val cleanPort = port.coerceIn(1, 65535)
         val seq = tlsCheckSeq.incrementAndGet()
         tlsCheckJob?.cancel()
         _tlsCheckResultMessage.value = null
@@ -1053,7 +1075,7 @@ class MyServersViewModel(
                         tlsSubject = tls.subject,
                         tlsCheckedAtEpochMillis = tls.checkedAtEpochMillis,
                         tlsCheckError = if (tls.isExpired) {
-                            "证书已过期 ${-tls.daysRemaining} 天"
+                            tls.formatExpiredNotice()
                         } else if (!tls.isTrusted) {
                             tls.warningMessage ?: "证书未受系统信任"
                         } else {
@@ -1063,7 +1085,7 @@ class MyServersViewModel(
                     )
                     val summaryMsg = buildString {
                         if (tls.isExpired) {
-                            append("证书已过期 ${-tls.daysRemaining} 天")
+                            append(tls.formatExpiredNotice())
                         } else {
                             append("TLS 剩余 ${tls.daysRemaining} 天")
                         }
@@ -1096,7 +1118,9 @@ class MyServersViewModel(
             ?: uiState.value.assets.firstOrNull { it.id == assetId }
             ?: return
         val domain = asset.domainName?.let { VpsAssetRecord.normalizeDomainName(it) }
-        val tlsTarget = asset.effectiveTlsHost?.let { VpsAssetRecord.normalizeDomainName(it) }
+        val tlsTarget = asset.effectiveTlsHost?.let {
+            VpsAssetRecord.parseHostAndPort(it, fallbackPort = asset.tlsPort)
+        }
         if (domain == null && tlsTarget == null) {
             _snackbarChannel.trySend("该资产未设置域名或 HTTPS 主机")
             return
@@ -1119,7 +1143,7 @@ class MyServersViewModel(
                     }
                 }
                 if (tlsTarget != null) {
-                    effectiveTlsInspector.inspect(tlsTarget, asset.tlsPort).onSuccess { tls ->
+                    effectiveTlsInspector.inspect(tlsTarget.first, tlsTarget.second).onSuccess { tls ->
                         tlsOk = true
                         tlsResult = tls
                     }.onFailure { err ->
@@ -1154,7 +1178,7 @@ class MyServersViewModel(
                         tlsSubject = tls.subject,
                         tlsCheckedAtEpochMillis = tls.checkedAtEpochMillis,
                         tlsCheckError = if (tls.isExpired) {
-                            "证书已过期 ${-tls.daysRemaining} 天"
+                            tls.formatExpiredNotice()
                         } else if (!tls.isTrusted) {
                             tls.warningMessage ?: "证书未受系统信任"
                         } else {

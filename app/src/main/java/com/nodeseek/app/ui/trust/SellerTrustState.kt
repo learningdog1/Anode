@@ -35,6 +35,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.ZoneId
@@ -298,6 +300,7 @@ class SellerTrustStateHolder(
     private var feedbackJob: Job? = null
     private var cooldownTickerJob: Job? = null
     private var officialTradeCooldownTickerJob: Job? = null
+    private val noteWriteMutex = Mutex()
     private var deepSearchTickerJob: Job? = null
     private var topicScanTickerJob: Job? = null
     private var lastManualRefreshAcceptedAtMillis: Long = 0L
@@ -760,16 +763,20 @@ class SellerTrustStateHolder(
         val targetUsername = latest.resolvedUsername
         val tagToSave = latest.draftTag
         val textToSave = latest.draftNoteText
+        val flushSaveSeq = ++saveSequence
         val targetScope = if (scope.isActive) scope else detachedNoteFlushScope
         targetScope.launch {
             withContext(NonCancellable) {
-                runCatching {
-                    repository.saveLocalNote(
-                        uid = targetUid,
-                        username = targetUsername,
-                        tag = tagToSave,
-                        noteText = textToSave,
-                    )
+                noteWriteMutex.withLock {
+                    if (saveSequence > flushSaveSeq) return@withLock
+                    runCatching {
+                        repository.saveLocalNote(
+                            uid = targetUid,
+                            username = targetUsername,
+                            tag = tagToSave,
+                            noteText = textToSave,
+                        )
+                    }
                 }
             }
         }
@@ -911,12 +918,20 @@ class SellerTrustStateHolder(
         scope.launch {
             _uiState.update { it.copy(isSavingNote = true) }
             try {
-                repository.saveLocalNote(
-                    uid = targetUid,
-                    username = targetUsername,
-                    tag = tag,
-                    noteText = noteText,
-                )
+                var skippedAsStale = false
+                noteWriteMutex.withLock {
+                    if (saveSequence > currentSaveSeq) {
+                        skippedAsStale = true
+                        return@withLock
+                    }
+                    repository.saveLocalNote(
+                        uid = targetUid,
+                        username = targetUsername,
+                        tag = tag,
+                        noteText = noteText,
+                    )
+                }
+                if (skippedAsStale) return@launch
                 if (noteEditSequence == capturedNoteSeq) {
                     userEditedNoteText = false
                 }

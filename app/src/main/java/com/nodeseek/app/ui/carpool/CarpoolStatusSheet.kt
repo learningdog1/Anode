@@ -74,11 +74,15 @@ fun CarpoolStatusSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val parsedInitial = remember(topicTitle) { CarpoolStatusUpdater.parseStatusToken(topicTitle) }
-    val initialOccupied = parsedInitial?.occupiedSeats ?: 3
     val initialTotal = if (parsedInitial?.occupiedSeats != null && parsedInitial.remainingSeats != null) {
         (parsedInitial.occupiedSeats + parsedInitial.remainingSeats).coerceIn(2, 32)
     } else {
         4
+    }
+    val initialOccupied = when {
+        parsedInitial?.isFull == true -> initialTotal
+        parsedInitial?.occupiedSeats != null -> parsedInitial.occupiedSeats
+        else -> 3
     }
 
     var totalSeats by rememberSaveable(topicTitle) { mutableIntStateOf(initialTotal) }

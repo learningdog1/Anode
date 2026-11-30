@@ -399,4 +399,25 @@ class DomainRdapClientTest {
             )
             assertTrue(error200Rdap.isFailure)
         }
+
+    @Test
+    fun `lookupDomain rethrows CancellationException from whoisLookup instead of swallowing it`() =
+        runTest(testDispatcher) {
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setResponseCode(503)
+            }
+            val client = DomainRdapClient(
+                primaryEndpointTemplate = server.url("/primary/domain/{domain}").toString(),
+                ianaBootstrapUrl = server.url("/iana/dns.json").toString(),
+                ioDispatcher = testDispatcher,
+                whoisLookup = { throw kotlinx.coroutines.CancellationException("cancelled-whois") },
+            )
+            var caughtCancellation = false
+            try {
+                client.lookupDomain("cancel-test.example")
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                caughtCancellation = ce.message == "cancelled-whois"
+            }
+            assertTrue("Expected CancellationException to propagate out of lookupDomain", caughtCancellation)
+        }
 }

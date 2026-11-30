@@ -173,6 +173,7 @@ class DomainAssetsViewModel(
         for (asset in domains) {
             val tlsDays = asset.tlsDaysRemaining(nowEpochMillis = nowMillis)
             val hasTlsAlert = !asset.tlsCheckError.isNullOrBlank() ||
+                asset.isTlsExpired(nowEpochMillis = nowMillis) ||
                 (tlsDays != null && tlsDays <= TLS_WARNING_DAYS_THRESHOLD)
             if (hasTlsAlert) {
                 tlsAlerts++
@@ -189,7 +190,9 @@ class DomainAssetsViewModel(
             }
             DomainAssetFilter.TLS_ALERT -> domains.filter { asset ->
                 val tlsDays = asset.tlsDaysRemaining(nowEpochMillis = nowMillis)
-                !asset.tlsCheckError.isNullOrBlank() || (tlsDays != null && tlsDays <= TLS_WARNING_DAYS_THRESHOLD)
+                !asset.tlsCheckError.isNullOrBlank() ||
+                    asset.isTlsExpired(nowEpochMillis = nowMillis) ||
+                    (tlsDays != null && tlsDays <= TLS_WARNING_DAYS_THRESHOLD)
             }
         }
 
@@ -284,7 +287,13 @@ class DomainAssetsViewModel(
         viewModelScope.launch {
             _isRefreshingAll.value = true
             try {
-                runCatching { exchangeRateRepository.refreshOnline() }
+                try {
+                    exchangeRateRepository.refreshOnline()
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                    // Best-effort FX refresh must not block domain RDAP/TLS refresh.
+                }
                 val domains = fleetRepository.assetsFlow.value.filter { it.isDomainAsset }
                 if (domains.isEmpty()) {
                     _snackbarChannel.trySend("已刷新汇率，暂未录入域名资产")
@@ -428,14 +437,14 @@ class DomainAssetsViewModel(
         rawHost: String,
         port: Int = VpsAssetRecord.DEFAULT_TLS_PORT,
     ) {
-        val cleanHost = VpsAssetRecord.normalizeDomainName(rawHost)
-        if (cleanHost == null) {
+        val parsedTarget = VpsAssetRecord.parseHostAndPort(rawHost, fallbackPort = port)
+        if (parsedTarget == null) {
             _tlsCheckResultMessage.value = "请输入有效的 HTTPS 主机名或域名"
             return
         }
+        val (cleanHost, cleanPort) = parsedTarget
         val initialDraft = _assetEditorDraft.value ?: return
         val editingIdSnapshot = initialDraft.editingId
-        val cleanPort = port.coerceIn(1, 65535)
         val seq = tlsCheckSeq.incrementAndGet()
         tlsCheckJob?.cancel()
         _tlsCheckResultMessage.value = null
@@ -456,7 +465,7 @@ class DomainAssetsViewModel(
                         tlsSubject = tls.subject,
                         tlsCheckedAtEpochMillis = tls.checkedAtEpochMillis,
                         tlsCheckError = if (tls.isExpired) {
-                            "证书已过期 ${-tls.daysRemaining} 天"
+                            tls.formatExpiredNotice()
                         } else if (!tls.isTrusted) {
                             tls.warningMessage ?: "证书未受系统信任"
                         } else {
@@ -466,7 +475,7 @@ class DomainAssetsViewModel(
                     )
                     val summaryMsg = buildString {
                         if (tls.isExpired) {
-                            append("证书已过期 ${-tls.daysRemaining} 天")
+                            append(tls.formatExpiredNotice())
                         } else {
                             append("TLS 剩余 ${tls.daysRemaining} 天")
                         }
@@ -509,7 +518,9 @@ class DomainAssetsViewModel(
             ?: uiState.value.domainAssets.firstOrNull { it.id == assetId }
             ?: return false
         val domain = asset.domainName?.let { VpsAssetRecord.normalizeDomainName(it) }
-        val tlsTarget = asset.effectiveTlsHost?.let { VpsAssetRecord.normalizeDomainName(it) }
+        val tlsTarget = asset.effectiveTlsHost?.let {
+            VpsAssetRecord.parseHostAndPort(it, fallbackPort = asset.tlsPort)
+        }
         if (domain == null && tlsTarget == null) {
             if (emitSnackbar) _snackbarChannel.trySend("该域名资产未设置域名或 HTTPS 主机")
             return false
@@ -530,7 +541,7 @@ class DomainAssetsViewModel(
                 }
             }
             if (tlsTarget != null) {
-                effectiveTlsInspector.inspect(tlsTarget, asset.tlsPort).onSuccess { tls ->
+                effectiveTlsInspector.inspect(tlsTarget.first, tlsTarget.second).onSuccess { tls ->
                     tlsOk = true
                     tlsResult = tls
                 }.onFailure { err ->
@@ -565,7 +576,7 @@ class DomainAssetsViewModel(
                     tlsSubject = tls.subject,
                     tlsCheckedAtEpochMillis = tls.checkedAtEpochMillis,
                     tlsCheckError = if (tls.isExpired) {
-                        "证书已过期 ${-tls.daysRemaining} 天"
+                        tls.formatExpiredNotice()
                     } else if (!tls.isTrusted) {
                         tls.warningMessage ?: "证书未受系统信任"
                     } else {

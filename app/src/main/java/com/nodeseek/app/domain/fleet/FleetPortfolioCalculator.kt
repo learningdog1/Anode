@@ -379,17 +379,19 @@ object FleetPortfolioCalculator {
     private fun detectCurrency(text: String): ValuationCurrency {
         val upper = text.uppercase()
         return when {
-            upper.contains("HK$") || upper.contains("HKD") -> ValuationCurrency.HKD
-            upper.contains("S$") || upper.contains("SGD") -> ValuationCurrency.SGD
-            upper.contains("C$") || upper.contains("CA$") || upper.contains("CAD") -> ValuationCurrency.CAD
-            upper.contains("A$") || upper.contains("AU$") || upper.contains("AUD") -> ValuationCurrency.AUD
-            upper.contains("NT$") || upper.contains("TWD") || upper.contains("新台币") -> ValuationCurrency.TWD
-            upper.contains("₩") || upper.contains("KRW") || upper.contains("韩元") -> ValuationCurrency.KRW
-            upper.contains("CHF") || upper.contains("瑞郎") -> ValuationCurrency.CHF
+            upper.contains("HK$") || upper.contains("HKD") || upper.contains("港币") || upper.contains("港元") -> ValuationCurrency.HKD
+            upper.contains("S$") || upper.contains("SGD") || upper.contains("新元") || upper.contains("新加坡元") -> ValuationCurrency.SGD
+            upper.contains("C$") || upper.contains("CA$") || upper.contains("CAD") || upper.contains("加元") -> ValuationCurrency.CAD
+            upper.contains("A$") || upper.contains("AU$") || upper.contains("AUD") || upper.contains("澳元") -> ValuationCurrency.AUD
+            upper.contains("NT$") || upper.contains("TWD") || upper.contains("新台币") || upper.contains("台币") -> ValuationCurrency.TWD
+            upper.contains("₩") || upper.contains("KRW") || upper.contains("韩元") || upper.contains("韩币") -> ValuationCurrency.KRW
+            upper.contains("CHF") || upper.contains("瑞郎") || upper.contains("瑞士法郎") -> ValuationCurrency.CHF
             upper.contains("₽") || upper.contains("RUB") || upper.contains("卢布") -> ValuationCurrency.RUB
-            upper.contains("€") || upper.contains("EUR") -> ValuationCurrency.EUR
-            upper.contains("£") || upper.contains("GBP") -> ValuationCurrency.GBP
-            upper.contains("JPY") || upper.contains("日元") -> ValuationCurrency.JPY
+            upper.contains("₺") || upper.contains("TRY") || upper.contains("土耳其里拉") || upper.contains("里拉") -> ValuationCurrency.TRY
+            upper.contains("R$") || upper.contains("BRL") || upper.contains("雷亚尔") -> ValuationCurrency.BRL
+            upper.contains("€") || upper.contains("EUR") || upper.contains("欧元") -> ValuationCurrency.EUR
+            upper.contains("£") || upper.contains("GBP") || upper.contains("英镑") -> ValuationCurrency.GBP
+            upper.contains("JPY") || upper.contains("日元") || upper.contains("円") -> ValuationCurrency.JPY
             upper.contains("¥") || upper.contains("￥") || upper.contains("CNY") || upper.contains("RMB") || upper.contains("元") ->
                 ValuationCurrency.CNY
             upper.contains("$") || upper.contains("USD") || upper.contains("刀") -> ValuationCurrency.USD
@@ -412,7 +414,10 @@ object FleetPortfolioCalculator {
         }
     }
 
-    private val PRICE_AMOUNT_REGEX = Regex("""(?:HK\$|CA\$|AU\$|NT\$|S\$|C\$|A\$|[$€£¥￥₩₽]|USD|EUR|GBP|CNY|RMB|TWD|KRW|CHF|RUB)\s*(\d+(?:\.\d{1,2})?)|(\d+(?:\.\d{1,2})?)\s*(?:USD|EUR|GBP|CNY|RMB|HKD|SGD|CAD|AUD|JPY|TWD|KRW|CHF|RUB|刀|元|韩元|瑞郎|卢布)""", RegexOption.IGNORE_CASE)
+    private val PRICE_AMOUNT_REGEX = Regex(
+        """(?:HK\$|CA\$|AU\$|NT\$|S\$|C\$|A\$|R\$|[$€£¥￥₩₽₺]|USD|EUR|GBP|CNY|RMB|HKD|SGD|CAD|AUD|JPY|TWD|KRW|CHF|RUB|TRY|BRL)\s*(\d+(?:\.\d{1,2})?)|(\d+(?:\.\d{1,2})?)\s*(?:USD|EUR|GBP|CNY|RMB|HKD|SGD|CAD|AUD|JPY|TWD|KRW|CHF|RUB|TRY|BRL|刀|元|日元|円|欧元|英镑|港币|港元|新元|加元|澳元|新台币|台币|韩元|韩币|瑞士法郎|瑞郎|卢布|土耳其里拉|里拉|雷亚尔)""",
+        RegexOption.IGNORE_CASE,
+    )
     private val GENERIC_NUMBER_REGEX = Regex("""\b(\d+(?:\.\d{1,2})?)\b""")
 
     private fun extractDecimalAmount(text: String): String? {

@@ -148,7 +148,13 @@ open class DomainRdapClient(
                 if (whoisLookup != null) {
                     val candidates = buildDomainCandidates(normalized, labels)
                     for (candidate in candidates) {
-                        val whoisRes = runCatching { whoisLookup.invoke(candidate) }.getOrElse { Result.failure(it) }
+                        val whoisRes = try {
+                            whoisLookup.invoke(candidate)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            Result.failure(t)
+                        }
                         if (whoisRes.isSuccess) {
                             return@withContext whoisRes
                         }

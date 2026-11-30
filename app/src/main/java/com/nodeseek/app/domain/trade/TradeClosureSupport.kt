@@ -36,20 +36,25 @@ object TradeTitleFormatter {
     const val SOLD_PREFIX = "[已出]"
 
     private val SOLD_PREFIX_REGEX = Regex(
-        """^\s*(?:\[(?:已出|已出掉|出掉了|已成交|sold|closed)]|【(?:已出|已出掉|出掉了|已成交|sold|closed)】)\s*""",
+        """^\s*(?:\[(?:已出|已售出|已售|已出掉|出掉了|已成交|sold|closed)]|【(?:已出|已售出|已售|已出掉|出掉了|已成交|sold|closed)】)\s*""",
         RegexOption.IGNORE_CASE,
     )
 
     private val INLINE_SOLD_MARKER_REGEX = Regex(
-        """(?:\[(?:已出|已出掉|已成交|sold|closed)]|【(?:已出|已出掉|已成交|sold|closed)】)""",
+        """(?:\[(?:已出|已售出|已售|已出掉|出掉了|已成交|sold|closed)]|【(?:已出|已售出|已售|已出掉|出掉了|已成交|sold|closed)】)""",
         RegexOption.IGNORE_CASE,
+    )
+
+    private val BOUNDED_UNBRACKETED_SOLD_REGEX = Regex(
+        """(?:^|[\s,，。；;、\-/|()（）])(?:已出|已售出|已售|已出掉|出掉了|已成交)(?:$|[\s,，。；;、\-/|()（）!！])""",
     )
 
     fun isMarkedSold(title: String): Boolean {
         val trimmed = title.trim()
         if (trimmed.isEmpty()) return false
         return SOLD_PREFIX_REGEX.containsMatchIn(trimmed) ||
-            INLINE_SOLD_MARKER_REGEX.containsMatchIn(trimmed)
+            INLINE_SOLD_MARKER_REGEX.containsMatchIn(trimmed) ||
+            BOUNDED_UNBRACKETED_SOLD_REGEX.containsMatchIn(trimmed)
     }
 
     fun applySoldPrefix(title: String): String {
@@ -76,15 +81,26 @@ object TradePrivacySanitizer {
         "root", "ssh", "vps", "vnc", "ipmi", "panel", "admin", "test", "temp", "backup",
         "new", "login", "init", "default", "console", "server", "host", "node", "user",
         "mysql", "sftp", "ftp", "db", "api",
+        "auth", "access", "client", "bot", "app", "refresh", "session", "webhook",
+        "agent", "nezha", "komari", "telegram", "tg", "github", "private", "secret",
         "控制台", "面板", "登录", "初始", "后台", "测试", "临时", "备用", "新", "原", "旧",
         "小鸡", "机器", "管理", "主机", "节点", "账户", "账号", "邮箱", "原油", "宝塔",
         "探针", "控制", "开机", "系统",
     )
     private val CREDENTIAL_BASE_KEYS = arrayOf(
-        "password",
+        "private_key",
+        "private-key",
+        "private key",
         "secret_key",
+        "secret-key",
+        "secret key",
         "access_key",
+        "access-key",
+        "access key",
         "api_key",
+        "api-key",
+        "api key",
+        "password",
         "passwd",
         "apikey",
         "secret",
@@ -123,13 +139,23 @@ object TradePrivacySanitizer {
         "telegram",
         "order_id",
         "wechat",
+        "订单编号",
+        "账单编号",
         "订单号",
         "账单号",
         "交易号",
         "流水号",
+        "微信号",
         "微信",
+        "电报号",
+        "电报",
+        "qq号",
+        "tg号",
+        "vx号",
+        "wx号",
         "tg",
         "vx",
+        "wx",
         "qq",
     )
 
@@ -395,6 +421,11 @@ object TradePrivacySanitizer {
             .groupBy { it[0].lowercaseChar() }
             .mapValues { (_, list) -> list.toTypedArray() }
 
+    private val ORDER_OR_CONTACT_SIMPLE_KEYS_BY_FIRST_CHAR: Map<Char, Array<String>> =
+        ORDER_OR_CONTACT_SIMPLE_KEYS
+            .groupBy { it[0].lowercaseChar() }
+            .mapValues { (_, list) -> list.toTypedArray() }
+
     private fun canStartCredentialKey(ch: Char): Boolean {
         if (ch.code < 128) {
             val lcCode = if (ch in 'A'..'Z') ch.code + 32 else ch.code
@@ -406,7 +437,7 @@ object TradePrivacySanitizer {
     private fun canStartOrderOrContactKey(ch: Char): Boolean {
         val lc = if (ch in 'A'..'Z') (ch.code + 32).toChar() else ch
         return lc == 'o' || lc == 'i' || lc == 't' || lc == 'v' || lc == 'q' || lc == 'w' ||
-            lc == '订' || lc == '账' || lc == '交' || lc == '流' || lc == '微'
+            lc == '订' || lc == '账' || lc == '交' || lc == '流' || lc == '微' || lc == '电'
     }
 
     private fun matchCredentialKeyEnd(segment: String, start: Int): Int {
@@ -414,7 +445,14 @@ object TradePrivacySanitizer {
         val baseBucket = CREDENTIAL_BASE_KEYS_BY_FIRST_CHAR[segment[start].lowercaseChar()]
         if (baseBucket != null) {
             val baseDirect = matchAnyLiteral(segment, start, baseBucket)
-            if (baseDirect > start) return baseDirect
+            if (baseDirect > start) {
+                // Only accept a direct base key if it isn't actually a prefix of a compound key
+                // like "secret_token" or "secret-key" (handled below if followed by _ or -).
+                val nextCh = segment.getOrNull(baseDirect)
+                if (nextCh != '_' && nextCh != '-') {
+                    return baseDirect
+                }
+            }
         }
 
         val firstBucket = CREDENTIAL_PREFIXES_BY_FIRST_CHAR[segment[start].lowercaseChar()] ?: return -1
@@ -422,22 +460,40 @@ object TradePrivacySanitizer {
         if (firstPrefixEnd > start) {
             val afterFirst = skipKeyCompoundSeparator(segment, firstPrefixEnd)
             if (afterFirst < segment.length) {
-                val oneBucket = CREDENTIAL_BASE_KEYS_BY_FIRST_CHAR[segment[afterFirst].lowercaseChar()]
+                val afterFirstChar = segment[afterFirst]
+                if (afterFirstChar == ':' || afterFirstChar == '=' || afterFirstChar == '：') {
+                    return -1
+                }
+                val oneBucket = CREDENTIAL_BASE_KEYS_BY_FIRST_CHAR[afterFirstChar.lowercaseChar()]
                 if (oneBucket != null) {
                     val onePrefixBase = matchAnyLiteral(segment, afterFirst, oneBucket)
                     if (onePrefixBase > afterFirst) return onePrefixBase
                 }
+                if ((afterFirstChar == 'k' || afterFirstChar == 'K') &&
+                    segment.regionMatches(afterFirst, "key", 0, 3, ignoreCase = true)
+                ) {
+                    return afterFirst + 3
+                }
 
-                val secondBucket = CREDENTIAL_PREFIXES_BY_FIRST_CHAR[segment[afterFirst].lowercaseChar()]
+                val secondBucket = CREDENTIAL_PREFIXES_BY_FIRST_CHAR[afterFirstChar.lowercaseChar()]
                 if (secondBucket != null) {
                     val secondPrefixEnd = matchAnyLiteral(segment, afterFirst, secondBucket)
                     if (secondPrefixEnd > afterFirst) {
                         val afterSecond = skipKeyCompoundSeparator(segment, secondPrefixEnd)
                         if (afterSecond < segment.length) {
-                            val twoBucket = CREDENTIAL_BASE_KEYS_BY_FIRST_CHAR[segment[afterSecond].lowercaseChar()]
+                            val afterSecondChar = segment[afterSecond]
+                            if (afterSecondChar == ':' || afterSecondChar == '=' || afterSecondChar == '：') {
+                                return -1
+                            }
+                            val twoBucket = CREDENTIAL_BASE_KEYS_BY_FIRST_CHAR[afterSecondChar.lowercaseChar()]
                             if (twoBucket != null) {
                                 val twoPrefixBase = matchAnyLiteral(segment, afterSecond, twoBucket)
                                 if (twoPrefixBase > afterSecond) return twoPrefixBase
+                            }
+                            if ((afterSecondChar == 'k' || afterSecondChar == 'K') &&
+                                segment.regionMatches(afterSecond, "key", 0, 3, ignoreCase = true)
+                            ) {
+                                return afterSecond + 3
                             }
                         }
                     }
@@ -448,20 +504,26 @@ object TradePrivacySanitizer {
     }
 
     private fun matchOrderOrContactKeyEnd(segment: String, start: Int): Int {
-        if (segment.regionMatches(start, "order", 0, 5, ignoreCase = true)) {
-            val afterOrder = skipKeyCompoundSeparator(segment, start + 5)
-            if (segment.regionMatches(afterOrder, "id", 0, 2, ignoreCase = true)) {
-                return afterOrder + 2
+        val ch = segment[start]
+        if (ch == 'o' || ch == 'O') {
+            if (segment.regionMatches(start, "order", 0, 5, ignoreCase = true)) {
+                val afterOrder = skipKeyCompoundSeparator(segment, start + 5)
+                if (segment.regionMatches(afterOrder, "id", 0, 2, ignoreCase = true)) {
+                    return afterOrder + 2
+                }
+                return start + 5
+            }
+        } else if (ch == 'i' || ch == 'I') {
+            if (segment.regionMatches(start, "invoice", 0, 7, ignoreCase = true)) {
+                val afterInvoice = skipKeyCompoundSeparator(segment, start + 7)
+                if (segment.regionMatches(afterInvoice, "id", 0, 2, ignoreCase = true)) {
+                    return afterInvoice + 2
+                }
+                return start + 7
             }
         }
-        if (segment.regionMatches(start, "invoice", 0, 7, ignoreCase = true)) {
-            val afterInvoice = skipKeyCompoundSeparator(segment, start + 7)
-            if (segment.regionMatches(afterInvoice, "id", 0, 2, ignoreCase = true)) {
-                return afterInvoice + 2
-            }
-            return start + 7
-        }
-        return matchAnyLiteral(segment, start, ORDER_OR_CONTACT_SIMPLE_KEYS)
+        val bucket = ORDER_OR_CONTACT_SIMPLE_KEYS_BY_FIRST_CHAR[ch.lowercaseChar()] ?: return -1
+        return matchAnyLiteral(segment, start, bucket)
     }
 
     private fun matchAnyLiteral(segment: String, start: Int, candidates: Array<String>): Int {

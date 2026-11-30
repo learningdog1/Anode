@@ -35,7 +35,13 @@ class FleetMonitorRunner(
     suspend fun runOnce(): FleetMonitorCheckReport {
         fleetRepository.loadPersistedState()
         val refreshSummary = fleetRepository.refreshAllPanels()
-        val fxRates = runCatching { fxRatesProvider() }.getOrNull()
+        val fxRates = try {
+            fxRatesProvider()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        }
         val nowMillis = nowMillisProvider()
         val report = fleetRepository.evaluateAlerts(
             today = todayProvider(),

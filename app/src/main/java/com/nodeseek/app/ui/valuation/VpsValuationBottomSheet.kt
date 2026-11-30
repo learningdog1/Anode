@@ -736,11 +736,13 @@ fun VpsValuationBottomSheet(
                             onClick = { currencyPickerTarget = CurrencyPickerTarget.RENEWAL },
                             modifier = Modifier.padding(top = 6.dp),
                         )
+                        val renewalAmtVal = parseDecimalOrNull(renewalAmountText)
                         PulseTextField(
                             value = renewalAmountText,
                             onValueChange = { renewalAmountText = sanitizeDecimalInput(it) },
                             label = "续费金额 (${currency.code})",
                             placeholder = "10.00",
+                            isError = renewalAmountText.isNotBlank() && (renewalAmtVal == null || renewalAmtVal <= BigDecimal.ZERO),
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             containerColor = ext.cardSurface,
@@ -832,11 +834,13 @@ fun VpsValuationBottomSheet(
                     }
 
                     AnimatedVisibility(visible = cyclePreset == BillingCyclePreset.CUSTOM) {
+                        val parsedCustomDays = customDaysText.toIntOrNull()
                         PulseTextField(
                             value = customDaysText,
                             onValueChange = { customDaysText = it.filter(Char::isDigit).take(4) },
                             label = "自定义周期天数 (1 ~ 3660 天)",
                             placeholder = "例如：365",
+                            isError = parsedCustomDays == null || parsedCustomDays !in 1..3660,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             containerColor = ext.cardSurface,
@@ -908,7 +912,11 @@ fun VpsValuationBottomSheet(
                                     res.preciseToMinute,
                                 )
                                 val daysStr = VpsValuationEngine.formatDaysNumber(res.effectiveCycleDays)
-                                val leapHint = if (res.effectiveCycleDays.toInt() == 366) " · 含闰年 366 天" else ""
+                                val spansLeapDay = rangeIncludesLeapDay(
+                                    res.resolvedCycleStartDateTime.toLocalDate(),
+                                    res.expiryDateTime.toLocalDate(),
+                                )
+                                val leapHint = if (spansLeapDay) " · 跨闰年 2/29" else ""
                                 Text(
                                     text = "日历区间：$startStr → $endStr（共 $daysStr 天$leapHint）",
                                     style = MaterialTheme.typography.labelMedium.withTabularNumbers(),
@@ -1028,11 +1036,13 @@ fun VpsValuationBottomSheet(
                         )
 
                         if (pricingBasis == TransferPricingBasis.BY_TOTAL_PRICE) {
+                            val askingVal = parseDecimalOrNull(askingPriceText)
                             PulseTextField(
                                 value = askingPriceText,
                                 onValueChange = { askingPriceText = sanitizeDecimalInput(it) },
                                 label = "出让挂牌价 / 总价 (CNY ¥)",
                                 placeholder = "50.00",
+                                isError = askingPriceText.isNotBlank() && (askingVal == null || askingVal < BigDecimal.ZERO),
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 containerColor = ext.cardSurface,
@@ -1100,6 +1110,7 @@ fun VpsValuationBottomSheet(
                                 onValueChange = { targetSpreadText = sanitizeSignedDecimalInput(it) },
                                 label = "目标溢价 / 折价 (CNY ¥，负数=折价)",
                                 placeholder = "例如：50、0、-20",
+                                isError = targetSpreadText.isNotBlank() && parsedSpread == null,
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 trailingIcon = {
@@ -1247,6 +1258,12 @@ fun VpsValuationBottomSheet(
                                         )
                                     }
                                 }
+                                val middlemanVal = parseDecimalOrNull(middlemanValueText)
+                                val middlemanInvalid = middlemanValueText.isNotBlank() && (
+                                    middlemanVal == null ||
+                                        middlemanVal < BigDecimal.ZERO ||
+                                        (middlemanMode == MiddlemanFeeMode.PERCENT && middlemanVal > BigDecimal("100"))
+                                    )
                                 PulseTextField(
                                     value = middlemanValueText,
                                     onValueChange = { middlemanValueText = sanitizeDecimalInput(it) },
@@ -1256,6 +1273,7 @@ fun VpsValuationBottomSheet(
                                         "固定中介费 (CNY ¥)"
                                     },
                                     placeholder = if (middlemanMode == MiddlemanFeeMode.PERCENT) "2" else "10.00",
+                                    isError = middlemanInvalid,
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     containerColor = ext.cardSurface,
@@ -2862,6 +2880,19 @@ internal fun toggleSignedDecimalText(raw: String): String {
         clean == "0" || clean == "0.0" || clean == "0.00" -> "-"
         else -> "-$clean"
     }
+}
+
+internal fun rangeIncludesLeapDay(start: LocalDate, end: LocalDate): Boolean {
+    if (!end.isAfter(start)) return false
+    for (year in start.year..end.year) {
+        if (java.time.Year.isLeap(year.toLong())) {
+            val leapDay = LocalDate.of(year, 2, 29)
+            if (leapDay.isAfter(start) && !leapDay.isAfter(end)) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 private fun parseIsoDate(raw: String): LocalDate? {

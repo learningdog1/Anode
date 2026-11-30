@@ -1015,4 +1015,44 @@ class TradeMarketPremiumAnalyzerTest {
         assertEquals(1, withCallerRef.sampleCount)
         assertEquals(BigDecimal("60.00"), withCallerRef.medianCny)
     }
+
+    @Test
+    fun `extractSpread handles negative premium phrasings and analyzer scrubs all 15 currencies and expanded buy intents`() {
+        val negCases = listOf(
+            "出 DMIT LAX Pro Wee 溢价-20" to BigDecimal("-20.00"),
+            "出 DMIT LAX Pro Wee 溢价 - 20 元" to BigDecimal("-20.00"),
+            "出 DMIT LAX Pro Wee 溢价：-25r" to BigDecimal("-25.00"),
+            "出 DMIT LAX Pro Wee 负溢价 30" to BigDecimal("-30.00"),
+            "出 DMIT LAX Pro Wee 负溢价-35出" to BigDecimal("-35.00"),
+        )
+        for ((title, expectedDelta) in negCases) {
+            val spread = TradeMarketPremiumAnalyzer.extractSpread(title)
+            assertNotNull("Expected negative spread for '$title'", spread)
+            assertEquals("Wrong delta for '$title'", expectedDelta, spread!!.deltaCny)
+            assertEquals(DealSpreadStatus.DISCOUNT, spread.spreadStatus)
+        }
+        val negZero = TradeMarketPremiumAnalyzer.extractSpread("出 DMIT LAX Pro Wee 溢价-0")!!
+        assertEquals(BigDecimal("0.00"), negZero.deltaCny)
+        assertEquals(DealSpreadStatus.PAR, negZero.spreadStatus)
+
+        // Negative premium and extended currencies are scrubbed from suggested queries
+        assertEquals("DMIT LAX Pro Wee", TradeMarketPremiumAnalyzer.extractSuggestedQuery("出 DMIT LAX Pro Wee 溢价-20"))
+        assertEquals("DMIT LAX Pro Wee", TradeMarketPremiumAnalyzer.extractSuggestedQuery("出 DMIT LAX Pro Wee 负溢价 30"))
+        assertEquals("ORACLE 首尔", TradeMarketPremiumAnalyzer.extractSuggestedQuery("出 Oracle 首尔 ₩68000/年 溢价-20"))
+
+        // Expanded buy intents (wtb / 想收 / 求收 / 要收 / 蹲) excluded when includeBuyRequests=false
+        val buyDist = TradeMarketPremiumAnalyzer.analyze(
+            query = "DMIT LAX Pro WEE",
+            candidates = listOf(
+                TradeCandidateTopic(601L, "WTB DMIT LAX Pro Wee 溢价+50", MarketDataSource.FEED_CACHE),
+                TradeCandidateTopic(602L, "想收 DMIT LAX Pro Wee 溢价+60", MarketDataSource.FEED_CACHE),
+                TradeCandidateTopic(603L, "求收 DMIT LAX Pro Wee 溢价+70", MarketDataSource.FEED_CACHE),
+                TradeCandidateTopic(604L, "蹲一台 DMIT LAX Pro Wee 溢价+80", MarketDataSource.FEED_CACHE),
+                TradeCandidateTopic(605L, "出 DMIT LAX Pro Wee 溢价-20", MarketDataSource.FEED_CACHE),
+            ),
+            includeBuyRequests = false,
+        )
+        assertEquals(1, buyDist.sampleCount)
+        assertEquals(BigDecimal("-20.00"), buyDist.medianCny)
+    }
 }
