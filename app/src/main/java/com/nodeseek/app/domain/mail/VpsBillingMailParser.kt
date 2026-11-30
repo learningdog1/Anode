@@ -162,6 +162,10 @@ object VpsBillingMailParser {
             append("|this\\s+is\\s+a\\s+payment\\s+receipt\\s+for\\s+invoice")
             append("|invoice\\s+(?:#?\\s*[A-Za-z0-9-]+\\s+)?(?:has\\s+been\\s+)?paid")
             append("|receipt\\s+for\\s+your\\s+payment")
+            append("|(?:your\\s+)?receipt\\s+from\\s+[A-Za-z0-9]")
+            append("|you\\s+sent\\s+a\\s+payment")
+            append("|automatic\\s+payment\\s+(?:completed|receipt|confirmation|sent)")
+            append("|payment\\s+successful|charged\\s+successfully")
             append("|(?:service|domain)\\s+renewal\\s+(?:confirmation|receipt)|renewal\\s+(?:confirmation|receipt)|has\\s+been\\s+renewed(?:\\s+successfully)?")
             append("|auto-?renew(?:al|ed)?\\s+(?:confirmation|successful|complete|for\\s+domain)")
             append("|domain\\s+(?:name\\s+)?renewed")
@@ -172,18 +176,18 @@ object VpsBillingMailParser {
     )
 
     private val PAID_STATUS_LINE_REGEX = Regex(
-        """(?:^|\n)\s*(?:invoice\s+status|payment\s+status|status|账单状态|支付状态|付款状态)\s*[:：]\s*(?:paid|completed|已支付|已付款|支付成功)\b""",
+        """(?:^|\n)\s*(?:invoice\s+status|payment\s+status|status|账单状态|支付状态|付款状态)\s*[:：]\s*(?:paid|completed|succeeded|已支付|已付款|支付成功)\b""",
         RegexOption.IGNORE_CASE,
     )
 
     private val UNPAID_INVOICE_SIGNAL_REGEX = Regex(
         pattern = buildString {
             append("(?:")
-            append("unpaid\\s+invoice|invoice\\s+generated|customer\\s+invoice|new\\s+invoice")
+            append("unpaid\\s+invoice|invoice\\s+generated|customer\\s+invoice|new\\s+invoice|invoice\\s+from\\s+[A-Za-z0-9]|upcoming\\s+invoice")
             append("|invoice\\s+payment\\s+reminder|invoice\\s+overdue|overdue\\s+notice")
             append("|an\\s+invoice\\s+has\\s+been\\s+generated")
             append("|upcoming\\s+renewal|renewal\\s+reminder|renewal\\s+invoice|expiring\\s+soon")
-            append("|(?:invoice\\s+status|status)\\s*[:：]\\s*unpaid")
+            append("|(?:invoice\\s+status|status)\\s*[:：]\\s*(?:unpaid|open|due)")
             append("|账单通知|新账单|待支付账单|待付账单|未付账单|未支付账单|账单已生成|续费账单|续费提醒|到期提醒|即将到期|请及时续费")
             append("|(?:账单状态|支付状态)\\s*[:：]\\s*(?:未支付|待支付|未付款)")
             append(")")
@@ -309,12 +313,26 @@ object VpsBillingMailParser {
         "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com",
         "qq.com", "163.com", "126.com", "foxmail.com", "proton.me", "protonmail.com",
         "amazonses.com", "sendgrid.net", "mailgun.org", "postmarkapp.com", "example.com", "example.org",
+        "stripe.com", "paypal.com", "paypal.co.uk", "paddle.com", "fastspring.com", "2checkout.com",
     )
 
     private val GENERIC_SENDER_NAMES = setOf(
         "billing", "support", "sales", "admin", "administrator", "noreply", "no-reply",
-        "whmcs", "customer service", "client area", "notification", "notifications", "mailer",
+        "whmcs", "hostbill", "stripe", "paypal", "paddle", "fastspring",
+        "customer service", "client area", "notification", "notifications", "mailer",
+        "service", "receipts", "invoices",
         "财务", "财务部", "财务中心", "客户中心", "客服", "系统通知", "邮件通知", "账单中心", "未知发件人",
+    )
+
+    private val PAYMENT_GATEWAY_MERCHANT_REGEX = Regex(
+        pattern = buildString {
+            append("(?:")
+            append("(?:your\\s+)?(?:receipt|invoice|payment\\s+receipt)\\s+from\\s+([A-Za-z0-9\\u4e00-\\u9fa5][A-Za-z0-9\\u4e00-\\u9fa5._\\-&\\s]{1,36}?)(?=\\s*(?:[#(\\[|·—–\\r\\n]|\\s-\\s|\\s+invoice\\b|\\s+receipt\\b|\\s+for\\b|$))")
+            append("|(?:receipt\\s+for\\s+your\\s+)?payment\\s+to\\s+([A-Za-z0-9\\u4e00-\\u9fa5][A-Za-z0-9\\u4e00-\\u9fa5._\\-&\\s]{1,36}?)(?=\\s*(?:[#(\\[|·—–\\r\\n]|\\s-\\s|\\s+for\\b|\\s+on\\b|$))")
+            append("|(?:^|\\n)\\s*[•*\\-]?\\s*(?:merchant|seller|billed\\s+by|收款方|商户)\\s*[:：=\\t]\\s*([^\\r\\n]+)")
+            append(")")
+        },
+        option = RegexOption.IGNORE_CASE,
     )
 
     private val SENDER_ROLE_SUFFIX_REGEX = Regex(
@@ -325,7 +343,7 @@ object VpsBillingMailParser {
     // ── Field Extraction Patterns ────────────────────────────────────────────
 
     private val EXCLUDED_IP_LINE_LABEL_REGEX = Regex(
-        """(?:gateway|netmask|subnet\s*mask|broadcast|nameserver|name\s*server|\bns\d*\b|\bdns\d*\b|resolver|\bmac\b|mac\s*address|hardware\s*address|网卡地址|物理地址|网关|子网掩码|掩码|广播地址|域名服务器)""",
+        """(?:gateway|netmask|subnet\s*mask|broadcast|nameserver|name\s*server|\bns\d*\b|\bdns\d*\b|resolver|\bmac\b|mac\s*address|hardware\s*address|client\s*ip|login\s*ip|your\s*ip|remote\s*ip|visitor\s*ip|source\s*ip|request\s*ip|from\s*ip|customer\s*ip|网卡地址|物理地址|网关|子网掩码|掩码|广播地址|域名服务器|登录\s*ip|客户端\s*ip|来源\s*ip|访问\s*ip|您的\s*ip)""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -379,11 +397,16 @@ object VpsBillingMailParser {
     private val EXPLICIT_ROOT_OR_SSH_PASSWORD_REGEX = Regex(
         pattern = buildString {
             append("(?:^|\\n)\\s*[•*\\-]?\\s*")
-            append("(?:root\\s*(?:/\\s*admin\\s*)?password|ssh\\s*password|server\\s*password|system\\s*password|initial\\s*password|login\\s*password|admin(?:istrator)?\\s*password")
+            append("(root\\s*(?:/\\s*admin\\s*)?password|ssh\\s*password|server\\s*password|system\\s*password|initial\\s*password|login\\s*password|admin(?:istrator)?\\s*password")
             append("|root\\s*密码|ssh\\s*密码|服务器密码|系统密码|初始密码|远程密码|登录密码|管理员密码|默认密码)")
             append("\\s*[:：=\\t]\\s*([^\\r\\n]+)")
         },
         option = RegexOption.IGNORE_CASE,
+    )
+
+    private val STRICT_SSH_PASSWORD_LABEL_REGEX = Regex(
+        """(?:root|ssh|server|system|initial|服务器|系统|初始|远程|默认)""",
+        RegexOption.IGNORE_CASE,
     )
 
     private val GENERIC_PASSWORD_LINE_REGEX = Regex(
@@ -437,8 +460,13 @@ object VpsBillingMailParser {
         RegexOption.IGNORE_CASE,
     )
 
-    private val GENERAL_AMOUNT_LINE_REGEX = Regex(
-        """(?:^|\n)\s*[•*\-]?\s*(?:first\s+payment\s+amount|total\s+paid|amount\s+paid|amount\s+due|total\s+due|invoice\s+total|order\s+total|sub\s*total|total|amount|price|实付金额|已付金额|应付金额|账单金额|订单金额|付款金额|支付金额|总计|合计|价格|费用|金额)\s*[:：=\t]\s*([^\r\n]+)""",
+    private val FINAL_TOTAL_AMOUNT_LINE_REGEX = Regex(
+        """(?:^|\n)\s*[•*\-]?\s*(?:total\s+paid|amount\s+paid|amount\s+charged|total\s+charged|amount\s+due|total\s+due|balance\s+due|invoice\s+total|order\s+total|grand\s+total|total|实付金额|已付金额|应付金额|账单金额|订单金额|付款金额|支付金额|总计|合计)\s*[:：=\t]\s*([^\r\n]+)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val SECONDARY_AMOUNT_LINE_REGEX = Regex(
+        """(?:^|\n)\s*[•*\-]?\s*(?:first\s+payment\s+amount|sub\s*total|subtotal|amount|price|价格|费用|金额|小计)\s*[:：=\t]\s*([^\r\n]+)""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -448,7 +476,7 @@ object VpsBillingMailParser {
     )
 
     private val EXPLICIT_EXPIRY_LINE_REGEX = Regex(
-        """(?:^|\n)\s*[•*\-]?\s*(?:next\s+due\s+date|new\s+(?:due|expiry|expiration)\s+date|expiry(?:\s+date)?|expiration(?:\s+date)?|expires(?:\s+on)?|service\s+(?:end|expiry)\s+date|valid\s+until|renewal\s+date|下次到期(?:日期|时间|日)?|下次(?:付款|账单)日期|新到期(?:日期|时间|日)?|到期(?:日期|时间|日)|有效期至|服务到期(?:时间|日)?)\s*[:：=\t]\s*([^\r\n]+)""",
+        """(?:^|\n)\s*[•*\-]?\s*(?:next\s+due\s+date|next\s+billing\s+date|next\s+payment\s+date|next\s+invoice\s+date|next\s+renewal\s+date|new\s+(?:due|expiry|expiration)\s+date|expiry(?:\s+date)?|expiration(?:\s+date)?|expires(?:\s+on)?|renews(?:\s+on)?|service\s+(?:end|expiry)\s+date|valid\s+(?:until|through)|renewal\s+date|下次到期(?:日期|时间|日)?|下次(?:付款|账单|扣费|续费)(?:日期|日)|新到期(?:日期|时间|日)?|到期(?:日期|时间|日)|有效期至|服务到期(?:时间|日)?)\s*[:：=\t]\s*([^\r\n]+)""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -462,6 +490,11 @@ object VpsBillingMailParser {
     // or "LAX.Pro.MALIBU (lax.example.org - 154.17.22.88) (2026-03-15 - 2027-03-15) $49.90 USD"
     private val WHMCS_PERIOD_RANGE_REGEX = Regex(
         """[(（]\s*([0-9A-Za-z/\-.,\s年月日至]{6,24}?)(?:\s+-\s+|(?<=/\d{4})\s*-\s*|\s*(?:[–—~]|至|\bto\b)\s*)([0-9A-Za-z/\-.,\s年月日]{6,24}?)\s*[)）]""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val LABELED_PERIOD_RANGE_REGEX = Regex(
+        """(?:^|\n)\s*[•*\-]?\s*(?:billing\s+period|service\s+period|subscription\s+period|period|服务周期|计费周期|账单周期)\s*[:：=\t]\s*([0-9A-Za-z/\-.,\s年月日]{6,24}?)(?:\s+-\s+|\s*(?:[–—~]|至|\bto\b)\s*)([0-9A-Za-z/\-.,\s年月日]{6,24})""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -1066,12 +1099,19 @@ object VpsBillingMailParser {
         val isKnownVpsProvider = KNOWN_PROVIDER_DOMAINS.keys.any { domain ->
             senderDomain == domain || senderDomain.endsWith(".$domain")
         }
+        val gatewayMerchant = extractPaymentGatewayMerchant(subject, body)
+        val isKnownGatewayVpsProvider = gatewayMerchant != null &&
+            KNOWN_PROVIDER_DOMAINS.values.any { brand ->
+                gatewayMerchant.equals(brand, ignoreCase = true) ||
+                    (brand.length >= 4 && gatewayMerchant.contains(brand, ignoreCase = true))
+            }
         val textWithoutExtractedDomain = if (extractedDomain != null) {
             combined.replace(extractedDomain, " ", ignoreCase = true)
         } else {
             combined
         }
         val hasVpsContext = isKnownVpsProvider ||
+            isKnownGatewayVpsProvider ||
             hasServerIp ||
             hasSshPassword ||
             VPS_DOMAIN_OR_BODY_CONTEXT_REGEX.containsMatchIn(textWithoutExtractedDomain)
@@ -1297,6 +1337,9 @@ object VpsBillingMailParser {
             return knownDomainBrand
         }
 
+        // 3.5 Payment gateway merchant extraction (Stripe "Receipt from Hetzner", PayPal "payment to RackNerd", "Merchant: ...")
+        extractPaymentGatewayMerchant(subject, body)?.let { return it }
+
         // 4. Subject prefix before dash/colon, e.g. "DMIT.io - Invoice Payment Confirmation"
         SUBJECT_PREFIX_PROVIDER_REGEX.find(subject)?.let { m ->
             val cleaned = cleanProviderCandidate(m.groupValues[1])
@@ -1333,6 +1376,26 @@ object VpsBillingMailParser {
         }
 
         return ""
+    }
+
+    private fun extractPaymentGatewayMerchant(
+        subject: String,
+        body: String,
+    ): String? {
+        for (source in listOf(subject, body)) {
+            if (source.isBlank()) continue
+            for (m in PAYMENT_GATEWAY_MERCHANT_REGEX.findAll(source)) {
+                val raw = m.groupValues[1]
+                    .ifBlank { m.groupValues[2] }
+                    .ifBlank { m.groupValues[3] }
+                    .trim()
+                val cleaned = cleanProviderCandidate(raw)
+                if (cleaned.isNotEmpty() && !isGenericProviderToken(cleaned)) {
+                    return cleaned
+                }
+            }
+        }
+        return null
     }
 
     private fun cleanProviderCandidate(raw: String): String {
@@ -1519,27 +1582,45 @@ object VpsBillingMailParser {
     private fun extractSshPassword(text: String): String? {
         if (text.isBlank()) return null
 
-        EXPLICIT_ROOT_OR_SSH_PASSWORD_REGEX.find(text)?.let { m ->
-            cleanPasswordValue(m.groupValues[1])?.let { return it }
+        val explicitMatches = EXPLICIT_ROOT_OR_SSH_PASSWORD_REGEX.findAll(text).toList()
+        // Pass 1: strictly SSH/root/server/system/initial password labels always take priority.
+        for (m in explicitMatches) {
+            val labelPart = m.groupValues[1]
+            if (!STRICT_SSH_PASSWORD_LABEL_REGEX.containsMatchIn(labelPart)) continue
+            cleanPasswordValue(m.groupValues[2])?.let { return it }
+        }
+        // Pass 2: secondary explicit labels ("Admin Password", "Login Password", "管理员密码")
+        // are accepted only when NOT inside a Control Panel / Client Area / SolusVM section.
+        for (m in explicitMatches) {
+            val labelPart = m.groupValues[1]
+            if (STRICT_SSH_PASSWORD_LABEL_REGEX.containsMatchIn(labelPart)) continue
+            if (isInsidePanelContext(text, m.range.first)) continue
+            cleanPasswordValue(m.groupValues[2])?.let { return it }
         }
 
         for (match in GENERIC_PASSWORD_LINE_REGEX.findAll(text)) {
             val labelPart = match.groupValues[1]
             if (PANEL_CONTEXT_PREFIX_REGEX.containsMatchIn(labelPart)) continue
-            val start = match.range.first
-            val precedingLine = text.substring((start - 72).coerceAtLeast(0), start)
-                .lines()
-                .lastOrNull { it.isNotBlank() }
-                .orEmpty()
-            if (PANEL_CONTEXT_PREFIX_REGEX.containsMatchIn(precedingLine) &&
-                !Regex("""ssh|root|server\s+information""", RegexOption.IGNORE_CASE).containsMatchIn(precedingLine)
-            ) {
-                continue
-            }
+            if (isInsidePanelContext(text, match.range.first)) continue
             cleanPasswordValue(match.groupValues[2])?.let { return it }
         }
 
         return null
+    }
+
+    private fun isInsidePanelContext(text: String, matchStart: Int): Boolean {
+        val windowStart = (matchStart - 220).coerceAtLeast(0)
+        val precedingChunk = text.substring(windowStart, matchStart)
+        val paragraph = precedingChunk.substringAfterLast("\n\n")
+        val panelMatches = PANEL_CONTEXT_PREFIX_REGEX.findAll(paragraph).toList()
+        if (panelMatches.isEmpty()) return false
+        val lastPanelEnd = panelMatches.last().range.last + 1
+        val afterPanel = paragraph.substring(lastPanelEnd.coerceAtMost(paragraph.length))
+        val hasNewServerHeader = Regex(
+            """ssh|root\s+(?:access|credentials|login)|server\s+(?:information|details|credentials)|服务器信息|ssh\s*信息""",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(afterPanel)
+        return !hasNewServerHeader
     }
 
     private fun cleanPasswordValue(raw: String): String? {
@@ -1636,16 +1717,18 @@ object VpsBillingMailParser {
                 }
             }
 
-            var bestPositive: Pair<String, ValuationCurrency>? = null
-            for (match in GENERAL_AMOUNT_LINE_REGEX.findAll(body)) {
-                val parsed = parseMoneyToken(match.groupValues[1]) ?: continue
-                val numeric = parsed.first.toBigDecimalOrNull() ?: continue
-                if (numeric > BigDecimal.ZERO) {
-                    return parsed
+            var fallbackZeroOrSmall: Pair<String, ValuationCurrency>? = null
+            for (lineRegex in listOf(FINAL_TOTAL_AMOUNT_LINE_REGEX, SECONDARY_AMOUNT_LINE_REGEX)) {
+                for (match in lineRegex.findAll(body)) {
+                    val parsed = parseMoneyToken(match.groupValues[1]) ?: continue
+                    val numeric = parsed.first.toBigDecimalOrNull() ?: continue
+                    if (numeric > BigDecimal.ZERO) {
+                        return parsed
+                    }
+                    if (fallbackZeroOrSmall == null) fallbackZeroOrSmall = parsed
                 }
-                if (bestPositive == null) bestPositive = parsed
             }
-            if (bestPositive != null) return bestPositive
+            if (fallbackZeroOrSmall != null) return fallbackZeroOrSmall
 
             parseInlineMoneyFromText(body)?.let { return it }
         }
@@ -1657,49 +1740,74 @@ object VpsBillingMailParser {
     }
 
     private val MONEY_NUMBER_PATTERN =
-        """(?:[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]{1,2}|[0-9]+,[0-9]{2}(?![0-9])|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]{1,2})?)"""
+        """(?:[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]{1,2}(?![0-9])|[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]{1,2}|[0-9]+,[0-9]{2}(?![0-9])|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]{1,2})?)"""
+
+    private val MONEY_PREFIX_DOLLAR_PATTERN =
+        """(?<![A-Za-z])(?:HK\$|CA\$|AU\$|NT\$|S\$|C\$|A\$|US\$|R\$)"""
+
+    private val MONEY_ISO_CODE_PATTERN =
+        """(?:(?<![A-Za-z])(?:USD|CNY|RMB|EUR|GBP|HKD|JPY|SGD|CAD|AUD|TWD|KRW|CHF|RUB|BRL)(?![A-Za-z])|(?-i:(?<![A-Za-z])TRY(?![A-Za-z])))"""
 
     private val MONEY_TOKEN_REGEX = Regex(
         pattern = buildString {
             append("(?:")
-            // Symbol or ISO code before number, optional ISO code / unit after number:
-            // e.g. "$10.99 USD", "HK$58.00 HKD", "€4,50", "¥99.00 CNY", "USD 10.99"
-            append("(HK\\$|CA\\$|AU\\$|NT\\$|S\\$|C\\$|A\\$|US\\$|[$€£¥￥₩₽]|USD|CNY|RMB|EUR|GBP|HKD|JPY|SGD|CAD|AUD|TWD|KRW|CHF|RUB)\\s*($MONEY_NUMBER_PATTERN)\\s*(USD|CNY|RMB|EUR|GBP|HKD|JPY|SGD|CAD|AUD|TWD|KRW|CHF|RUB|日元|円|元|刀)?")
-            // Or number followed by ISO code / symbol: e.g. "10.99 USD", "1,200 JPY", "99.00元"
-            append("|($MONEY_NUMBER_PATTERN)\\s*(HK\\$|CA\\$|AU\\$|NT\\$|S\\$|C\\$|A\\$|US\\$|USD|CNY|RMB|EUR|GBP|HKD|JPY|SGD|CAD|AUD|TWD|KRW|CHF|RUB|[€£₩₽]|日元|円|元)")
+            // Symbol or word-bounded ISO code before number, optional word-bounded ISO code / unit after number:
+            // e.g. "$10.99 USD", "HK$58.00 HKD", "€1.234,56", "¥99.00 CNY", "R$49,90 BRL", "₺199,00 TRY"
+            append("($MONEY_PREFIX_DOLLAR_PATTERN|[$€£¥￥₩₽₺]|$MONEY_ISO_CODE_PATTERN)\\s*($MONEY_NUMBER_PATTERN)(?:\\s*($MONEY_ISO_CODE_PATTERN|日元|円|元|刀|里拉|雷亚尔))?")
+            // Or number followed by word-bounded ISO code / symbol: e.g. "10.99 USD", "1.200,00 EUR", "99.00元"
+            append("|($MONEY_NUMBER_PATTERN)\\s*($MONEY_PREFIX_DOLLAR_PATTERN|$MONEY_ISO_CODE_PATTERN|[€£₩₽₺]|日元|円|元|里拉|雷亚尔)")
             append(")")
         },
         option = RegexOption.IGNORE_CASE,
     )
 
-    private fun parseMoneyToken(rawLine: String): Pair<String, ValuationCurrency>? {
-        val match = MONEY_TOKEN_REGEX.find(rawLine) ?: return null
-        val prefixCur = match.groupValues[1]
-        val numA = match.groupValues[2]
-        val suffixCurA = match.groupValues[3]
-        val numB = match.groupValues[4]
-        val suffixCurB = match.groupValues[5]
-
-        val rawNumber = numA.ifBlank { numB }
-        val normalizedNumber = normalizeDecimalNumber(rawNumber) ?: return null
-
-        // Resolve currency preferring specific ISO code / multi-char symbol over bare '$' or '¥'!
-        val explicitSuffix = resolveCurrencyToken(suffixCurA) ?: resolveCurrencyToken(suffixCurB)
-        val rawPrefix = resolveCurrencyToken(prefixCur)
-        val currency = when {
-            explicitSuffix != null -> explicitSuffix
-            (prefixCur == "¥" || prefixCur == "￥") &&
-                Regex("""\bJPY\b|日元|円""", RegexOption.IGNORE_CASE).containsMatchIn(rawLine) ->
-                ValuationCurrency.JPY
-            rawPrefix != null -> rawPrefix
-            else -> inferDefaultCurrency(rawLine, "")
+    private fun isNegativeMoneyMatch(text: String, range: IntRange): Boolean {
+        var idx = range.first - 1
+        while (idx >= 0 && text[idx].isWhitespace()) idx--
+        if (idx >= 0) {
+            val prev = text[idx]
+            if (prev == '-' || prev == '−' || prev == '–') return true
+            if (prev == '(') {
+                var after = range.last + 1
+                while (after < text.length && text[after].isWhitespace()) after++
+                if (after < text.length && text[after] == ')') return true
+            }
         }
+        return false
+    }
 
-        return normalizedNumber to currency
+    private fun parseMoneyToken(rawLine: String): Pair<String, ValuationCurrency>? {
+        for (match in MONEY_TOKEN_REGEX.findAll(rawLine)) {
+            if (isNegativeMoneyMatch(rawLine, match.range)) continue
+            val prefixCur = match.groupValues[1]
+            val numA = match.groupValues[2]
+            val suffixCurA = match.groupValues[3]
+            val numB = match.groupValues[4]
+            val suffixCurB = match.groupValues[5]
+
+            val rawNumber = numA.ifBlank { numB }
+            val normalizedNumber = normalizeDecimalNumber(rawNumber) ?: continue
+
+            // Resolve currency preferring specific ISO code / multi-char symbol over bare '$' or '¥'!
+            val explicitSuffix = resolveCurrencyToken(suffixCurA) ?: resolveCurrencyToken(suffixCurB)
+            val rawPrefix = resolveCurrencyToken(prefixCur)
+            val currency = when {
+                explicitSuffix != null -> explicitSuffix
+                (prefixCur == "¥" || prefixCur == "￥") &&
+                    Regex("""\bJPY\b|日元|円""", RegexOption.IGNORE_CASE).containsMatchIn(rawLine) ->
+                    ValuationCurrency.JPY
+                rawPrefix != null -> rawPrefix
+                else -> inferDefaultCurrency(rawLine, "")
+            }
+
+            return normalizedNumber to currency
+        }
+        return null
     }
 
     private fun parseInlineMoneyFromText(text: String): Pair<String, ValuationCurrency>? {
         for (match in MONEY_TOKEN_REGEX.findAll(text)) {
+            if (isNegativeMoneyMatch(text, match.range)) continue
             val parsed = parseMoneyToken(match.value) ?: continue
             val bd = parsed.first.toBigDecimalOrNull() ?: continue
             if (bd > BigDecimal.ZERO) return parsed
@@ -1711,8 +1819,16 @@ object VpsBillingMailParser {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
         val cleaned = when {
-            trimmed.contains(',') && trimmed.contains('.') -> trimmed.replace(",", "")
-            Regex("""^\d+,\d{2}$""").matches(trimmed) -> trimmed.replace(',', '.')
+            trimmed.contains(',') && trimmed.contains('.') -> {
+                if (trimmed.lastIndexOf(',') > trimmed.lastIndexOf('.')) {
+                    // European thousands dot + decimal comma: 1.234,56 -> 1234.56
+                    trimmed.replace(".", "").replace(',', '.')
+                } else {
+                    // US/UK thousands comma + decimal dot: 1,234.56 -> 1234.56
+                    trimmed.replace(",", "")
+                }
+            }
+            Regex("""^\d+,\d{1,2}$""").matches(trimmed) -> trimmed.replace(',', '.')
             else -> trimmed.replace(",", "")
         }
         val bd = cleaned.toBigDecimalOrNull() ?: return null
@@ -1738,19 +1854,29 @@ object VpsBillingMailParser {
             "KRW", "₩" -> ValuationCurrency.KRW
             "CHF" -> ValuationCurrency.CHF
             "RUB", "₽" -> ValuationCurrency.RUB
+            "TRY", "₺", "里拉" -> ValuationCurrency.TRY
+            "BRL", "R$", "雷亚尔" -> ValuationCurrency.BRL
             else -> ValuationCurrency.fromCode(upper)
         }
     }
 
+    private val DEFAULT_HKD_REGEX = Regex("""(?<![A-Za-z])(?:HKD(?![A-Za-z])|HK\$)""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_JPY_REGEX = Regex("""(?<![A-Za-z])JPY(?![A-Za-z])|日元|円""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_EUR_REGEX = Regex("""(?<![A-Za-z])EUR(?![A-Za-z])|€""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_GBP_REGEX = Regex("""(?<![A-Za-z])GBP(?![A-Za-z])|£""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_TRY_REGEX = Regex("""(?<![A-Za-z])TRY(?![A-Za-z])|₺|里拉""")
+    private val DEFAULT_BRL_REGEX = Regex("""(?<![A-Za-z])(?:BRL(?![A-Za-z])|R\$)|雷亚尔""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_CNY_REGEX = Regex("""(?<![A-Za-z])(?:CNY|RMB)(?![A-Za-z])|[¥￥]""", RegexOption.IGNORE_CASE)
+
     private fun inferDefaultCurrency(text: String, fromAddress: String): ValuationCurrency {
-        val upper = text.uppercase(Locale.ROOT)
         return when {
-            upper.contains("HKD") || upper.contains("HK$") -> ValuationCurrency.HKD
-            upper.contains("JPY") || text.contains("日元") || text.contains("円") -> ValuationCurrency.JPY
-            upper.contains("EUR") || text.contains("€") -> ValuationCurrency.EUR
-            upper.contains("GBP") || text.contains("£") -> ValuationCurrency.GBP
-            upper.contains("CNY") || upper.contains("RMB") || text.contains("¥") || text.contains("￥") ->
-                ValuationCurrency.CNY
+            DEFAULT_HKD_REGEX.containsMatchIn(text) -> ValuationCurrency.HKD
+            DEFAULT_JPY_REGEX.containsMatchIn(text) -> ValuationCurrency.JPY
+            DEFAULT_EUR_REGEX.containsMatchIn(text) -> ValuationCurrency.EUR
+            DEFAULT_GBP_REGEX.containsMatchIn(text) -> ValuationCurrency.GBP
+            DEFAULT_TRY_REGEX.containsMatchIn(text) -> ValuationCurrency.TRY
+            DEFAULT_BRL_REGEX.containsMatchIn(text) -> ValuationCurrency.BRL
+            DEFAULT_CNY_REGEX.containsMatchIn(text) -> ValuationCurrency.CNY
             fromAddress.endsWith(".cn", ignoreCase = true) && !text.contains("$") -> ValuationCurrency.CNY
             else -> ValuationCurrency.USD
         }
@@ -1758,6 +1884,11 @@ object VpsBillingMailParser {
 
     private val BANDWIDTH_MONTHLY_NOISE_REGEX = Regex(
         """(?:monthly\s+(?:bandwidth|traffic|transfer|data|quota)|(?:bandwidth|traffic|transfer|data)\s*(?:per\s+month|/\s*mo(?:nth)?)|每月.{0,6}(?:流量|带宽|重置)|月流量|月带宽)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val NON_BILLING_DURATION_NOISE_REGEX = Regex(
+        """(?:(?:retained|stored|kept|archived|available|valid|warranty|guarantee|logs?|backups?|history|records?|invoices?)\s+(?:are\s+)?(?:for\s+|up\s+to\s+|within\s+)?\d+\s*(?:months?|years?)|within\s+\d+\s*(?:months?|years?)|(?:保留|保存|有效(?:期)?)\s*\d+\s*个?[月年])""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -1771,24 +1902,43 @@ object VpsBillingMailParser {
 
     private fun extractFallbackBillingCycle(text: String): BillingCyclePreset? {
         if (text.isBlank()) return null
-        val cleaned = text.replace(BANDWIDTH_MONTHLY_NOISE_REGEX, " ")
+        val cleaned = text
+            .replace(BANDWIDTH_MONTHLY_NOISE_REGEX, " ")
+            .replace(NON_BILLING_DURATION_NOISE_REGEX, " ")
         return matchCycleKeywords(cleaned)
     }
 
     private fun matchCycleKeywords(text: String): BillingCyclePreset? {
         val s = text.lowercase(Locale.ROOT)
+        // Pass 1: explicit billing cycle adjectives / price-attached /yr /mo suffixes take priority
+        // over bare duration spans ("6 months", "3 years") that may appear in footers/disclaimers.
+        when {
+            Regex("""triennial(?:ly)?|/\s*3\s*yr|三年付|3\s*年付""").containsMatchIn(s) ->
+                return BillingCyclePreset.TRIENNIAL
+            Regex("""biennial(?:ly)?|/\s*2\s*yr|两年付|二年付|2\s*年付""").containsMatchIn(s) ->
+                return BillingCyclePreset.BIENNIAL
+            Regex("""semi[-\s]?annual(?:ly)?|half[-\s]?year(?:ly)?|every\s*6\s*months?|半年付""").containsMatchIn(s) ->
+                return BillingCyclePreset.SEMI_ANNUAL
+            Regex("""quarterly|every\s*3\s*months?|/\s*qtr|/\s*季|季付|每季|按季""").containsMatchIn(s) ->
+                return BillingCyclePreset.QUARTERLY
+            Regex("""\bannual(?:ly)?\b|\byearly\b|per\s*year|per\s*annum|every\s*year|/\s*yr\b|/\s*year\b|/\s*年|年付|每年|按年""").containsMatchIn(s) ->
+                return BillingCyclePreset.ANNUAL
+            Regex("""\bmonthly\b|per\s*month|every\s*month|/\s*mo(?:nth)?\b|/\s*月|月付|每月|按月""").containsMatchIn(s) ->
+                return BillingCyclePreset.MONTHLY
+        }
+        // Pass 2: bare duration spans (e.g. "1 year", "6 months", "36 months")
         return when {
-            Regex("""triennial(?:ly)?|3\s*years?|36\s*months?|/\s*3\s*yr|三年付?|3\s*年付?|36\s*个月""").containsMatchIn(s) ->
+            Regex("""3\s*years?|36\s*months?|三年|3\s*年|36\s*个月""").containsMatchIn(s) ->
                 BillingCyclePreset.TRIENNIAL
-            Regex("""biennial(?:ly)?|2\s*years?|24\s*months?|/\s*2\s*yr|两年付?|二年付?|2\s*年付?|24\s*个月""").containsMatchIn(s) ->
+            Regex("""2\s*years?|24\s*months?|两年|二年|2\s*年|24\s*个月""").containsMatchIn(s) ->
                 BillingCyclePreset.BIENNIAL
-            Regex("""semi[-\s]?annual(?:ly)?|half[-\s]?year(?:ly)?|6\s*months?|半年付?|6\s*个月|六个月""").containsMatchIn(s) ->
+            Regex("""6\s*months?|半年|6\s*个月|六个月""").containsMatchIn(s) ->
                 BillingCyclePreset.SEMI_ANNUAL
-            Regex("""quarterly|every\s*3\s*months?|3\s*months?|/\s*qtr|/\s*季|季付|每季|按季|3\s*个月|三个月""").containsMatchIn(s) ->
+            Regex("""3\s*months?|3\s*个月|三个月""").containsMatchIn(s) ->
                 BillingCyclePreset.QUARTERLY
-            Regex("""\bannual(?:ly)?\b|\byearly\b|1\s*year\b|12\s*months?\b|/\s*yr\b|/\s*year\b|/\s*年|年付|每年|按年|1\s*年|一年|12\s*个月""").containsMatchIn(s) ->
+            Regex("""1\s*year\b|12\s*months?\b|1\s*年|一年|12\s*个月""").containsMatchIn(s) ->
                 BillingCyclePreset.ANNUAL
-            Regex("""\bmonthly\b|1\s*month\b|per\s*month|/\s*mo(?:nth)?\b|/\s*月|月付|每月|按月|1\s*个月|一个月""").containsMatchIn(s) ->
+            Regex("""1\s*month\b|1\s*个月|一个月""").containsMatchIn(s) ->
                 BillingCyclePreset.MONTHLY
             else -> null
         }
@@ -1863,6 +2013,24 @@ object VpsBillingMailParser {
                     inferredCycle = inferredCycle,
                 )
             }
+        }
+
+        // Fallback: labeled billing/service period lines (e.g. Stripe / HostBill "Billing period: Mar 15, 2026 - Mar 15, 2027")
+        for (match in LABELED_PERIOD_RANGE_REGEX.findAll(body)) {
+            val startIso = parseFlexibleDateIso(match.groupValues[1], preferDayFirst) ?: continue
+            val endIso = parseFlexibleDateIso(match.groupValues[2], preferDayFirst) ?: continue
+            val startDate = runCatching { LocalDate.parse(startIso) }.getOrNull() ?: continue
+            val endDate = runCatching { LocalDate.parse(endIso) }.getOrNull() ?: continue
+            val spanDays = ChronoUnit.DAYS.between(startDate, endDate)
+            if (spanDays <= 0L) continue
+            return WhmcsLineItemInfo(
+                productTitle = "",
+                hostname = "",
+                inlineIpv4 = null,
+                startDateIso = startIso,
+                endDateIso = endIso,
+                inferredCycle = inferCycleFromSpanDays(spanDays),
+            )
         }
         return null
     }

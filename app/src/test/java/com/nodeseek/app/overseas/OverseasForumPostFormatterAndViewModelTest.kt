@@ -153,4 +153,43 @@ class OverseasForumPostFormatterAndViewModelTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun formatterHardensHtmlScriptsMultilineTitlesLinkEscapingSurrogatesAndInlinePromoCodeHighlighting() {
+        val emojiHeadline = "RackNerd Black Friday " + "🔥".repeat(80) + "\nSecond Line"
+        val repost = OverseasRepostContent(
+            id = "9001",
+            title = "RackNerd Black Friday\nSpecial Deal",
+            titleCn = emojiHeadline,
+            merchant = "RackNerd",
+            author = "dustinc",
+            sourceLink = "https://lowendtalk.com/discussion/9001/deal (v1)",
+            bodyMarkdown = "",
+            bodyText = "",
+            bodyHtml = """
+                <script>alert('xss')</script>
+                <style>.hide{display:none}</style>
+                <p>Plan `2C2G` — Promo Code: BF2026SAVE</p>
+                <p><strong>Multi-line
+                bold spec</strong></p>
+            """.trimIndent(),
+            links = listOf(
+                OverseasLabeledLink("Order [LA] Now", "https://my.racknerd.com/cart.php?plan=la (promo)"),
+            ),
+        )
+
+        val draft = OverseasForumPostFormatter.format(repost, translateOfflineIfNeeded = true)
+
+        assertFalse("Title must not contain raw newline", draft.title.contains('\n'))
+        assertFalse("Title truncation must not leave broken high surrogate", Character.isHighSurrogate(draft.title.last()))
+        assertFalse("Script content must be stripped from HTML body", draft.markdownBody.contains("alert('xss')"))
+        assertFalse("Style content must be stripped from HTML body", draft.markdownBody.contains("display:none"))
+        assertEquals(
+            "Plan `2C2G` — Promo Code: `BF2026SAVE`",
+            OverseasForumPostFormatter.highlightPromoCodesOnLine("Plan `2C2G` — Promo Code: BF2026SAVE"),
+        )
+        assertTrue("Promo code must be highlighted even when earlier inline backtick exists on line", draft.markdownBody.contains("`BF2026SAVE`"))
+        assertTrue("Markdown link brackets & URL spaces/parens must be escaped", draft.markdownBody.contains("""[Order \[LA\] Now](https://my.racknerd.com/cart.php?plan=la%20%28promo%29)"""))
+        assertTrue("Original title blockquote must stay on single line", draft.markdownBody.contains("> **原帖标题**：RackNerd Black Friday Special Deal"))
+    }
 }

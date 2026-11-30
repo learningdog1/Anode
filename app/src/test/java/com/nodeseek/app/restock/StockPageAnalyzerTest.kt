@@ -650,4 +650,58 @@ class StockPageAnalyzerTest {
             flareServer.shutdown()
         }
     }
+
+    @Test
+    fun `blocks false In-Stock alerts on Chinese CF challenge, Turnstile, login walls, soft-404, empty-cart redirect, 24x7 support, IP counts, and hidden ancestors`() {
+        // 1. Chinese Cloudflare interstitial & standalone HTTP 200 Turnstile
+        val cnCf = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/cart.php?a=add&pid=1",
+            html = "<html><head><title>请稍候…</title></head><body><div id=\"challenge-running\">正在进行安全验证</div></body></html>",
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, cnCf.stockStatus)
+
+        val turnstile200 = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/cart.php?a=add&pid=2",
+            html = """<html><head><title>Security Check</title></head><body><p>Verify you are human</p><div class="cf-turnstile"></div></body></html>""",
+            httpStatusCode = 200,
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, turnstile200.stockStatus)
+
+        // 2. Login wall with password input must NEVER return IN_STOCK
+        val loginWall = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/cart.php?a=add&pid=3",
+            finalUrl = "https://shop.example.com/login",
+            html = """<html><head><title>Client Login</title></head><body><main><h1>Sign In</h1><form action="/dologin.php"><input type="password" name="pw"/><button type="submit">Order Now</button></form></main></body></html>""",
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, loginWall.stockStatus)
+
+        // 3. Soft 404 product not found
+        val soft404 = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/cart.php?a=add&pid=404",
+            html = """<html><head><title>Product Not Found</title></head><body><main><h1>404 Not Found</h1><p>Product does not exist.</p></main></body></html>""",
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, soft404.stockStatus)
+
+        // 4. WHMCS empty-cart redirect from ?a=add&pid=55 -> /cart.php?a=view
+        val emptyCart = analyzer.analyzeHtml(
+            rawUrl = "https://my.host.example/cart.php?a=add&pid=55",
+            finalUrl = "https://my.host.example/cart.php?a=view",
+            html = """<html><body><div id="order-standard_cart"><p>Your Shopping Cart is Empty</p><a class="btn" href="/cart.php">Order Now</a></div></body></html>""",
+        )
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, emptyCart.stockStatus)
+
+        // 5. "24/7 Available" and "1 个可用 IP" / "3 个可用区" must NOT trigger IN_STOCK
+        val supportAndIp = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/vps/detail",
+            html = """<html><body><main><h1>KVM-2G</h1><p>24/7 Available Support · 1 个可用 IP · 3 个可用区</p></main></body></html>""",
+        )
+        assertEquals(RestockStockStatus.UNKNOWN, supportAndIp.stockStatus)
+
+        // 6. Hidden ancestor wrapping an Order Now button must be ignored
+        val hiddenBtn = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/vps/detail",
+            html = """<html><body><main><h1>KVM-2G</h1><div style="display: none"><button type="submit">Order Now</button></div></main></body></html>""",
+        )
+        assertEquals(RestockStockStatus.UNKNOWN, hiddenBtn.stockStatus)
+    }
 }

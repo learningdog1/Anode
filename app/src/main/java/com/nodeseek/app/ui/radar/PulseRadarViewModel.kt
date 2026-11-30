@@ -205,36 +205,24 @@ class PulseRadarViewModel(
         matchMode: KeywordMatchMode,
         onSuccess: () -> Unit,
     ) {
-        val trimmedKeyword = keyword.trim()
-        if (trimmedKeyword.isEmpty()) {
-            _addRuleError.value = "请输入关键词或匹配表达式"
-            return
-        }
-        if (matchMode == KeywordMatchMode.REGEX) {
-            if (RadarRuleCanonicalizer.isPotentiallyUnsafeRegex(trimmedKeyword)) {
-                _addRuleError.value = "正则表达式包含嵌套量词，可能导致性能风险，请简化表达式"
+        val validatedKeyword = RadarRuleCanonicalizer.validateAndNormalizeKeyword(keyword, matchMode)
+            .getOrElse { err ->
+                _addRuleError.value = err.message?.takeIf { it.isNotBlank() } ?: "请输入关键词或有效的正则表达式"
                 return
             }
-            val regexCheck = runCatching { Regex(trimmedKeyword) }
-            if (regexCheck.isFailure) {
-                val reason = regexCheck.exceptionOrNull()?.localizedMessage ?: "语法错误"
-                _addRuleError.value = "正则表达式无效：$reason"
-                return
-            }
-        }
 
         viewModelScope.launch {
             _isSubmittingRule.value = true
             _addRuleError.value = null
             val result = radarRepository.addKeywordRule(
-                keyword = trimmedKeyword,
+                keyword = validatedKeyword,
                 excludeWords = excludeWords.trim(),
                 categorySlug = categorySlug.trim().lowercase(),
                 matchMode = matchMode,
             )
             _isSubmittingRule.value = false
             result.onSuccess {
-                _snackbarChannel.trySend("已新增监控关键词「$trimmedKeyword」")
+                _snackbarChannel.trySend("已新增监控关键词「$validatedKeyword」")
                 onSuccess()
             }.onFailure { err ->
                 _addRuleError.value = err.message?.takeIf { it.isNotBlank() } ?: "添加关键词失败，请检查输入"

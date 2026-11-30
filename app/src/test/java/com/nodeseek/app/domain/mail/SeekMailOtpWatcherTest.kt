@@ -762,4 +762,65 @@ class SeekMailOtpWatcherTest {
         assertEquals("778899", found!!.code)
         assertEquals(51L, found.mailId)
     }
+
+    @Test
+    fun `falls back to HTML body extraction when detail bodyText is blank`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val settings = FakeSettingsRepository().apply {
+            setSeekMailApiKey("sk_live_test_key_123456")
+        }
+        val repo = FakeWatchSeekMailRepository()
+        val sink = RecordingNotificationSink()
+
+        val startMillis = 1_764_200_000_000L
+        val htmlOnlySummary = SeekMailSummary(
+            id = 61L,
+            mailboxId = 10L,
+            fromAddress = "noreply@service.example",
+            fromName = "Acme Auth",
+            toAddress = "otp@seek.li",
+            subject = "登录安全验证",
+            snippet = "请查看邮件中的一次性验证码",
+            isRead = false,
+            receivedAt = "2026-11-26T00:00:05Z",
+        )
+        var calls = 0
+        repo.mailsHandler = { _, _ ->
+            calls++
+            if (calls == 1) {
+                Result.success(SeekMailPage(emptyList(), 20, 0, 0, false))
+            } else {
+                Result.success(SeekMailPage(listOf(htmlOnlySummary), 20, 0, 1, false))
+            }
+        }
+        repo.detailHandler = { id, _ ->
+            Result.success(
+                SeekMailDetail(
+                    summary = htmlOnlySummary.copy(id = id),
+                    bodyText = "",
+                    bodyHtml = "<html><body><p>您的登录验证码为【593821】，3分钟内有效。</p></body></html>",
+                    sanitizedBodyHtml = "<p>您的登录验证码为【593821】，3分钟内有效。</p>",
+                ),
+            )
+        }
+
+        val watcher = DefaultSeekMailOtpWatcher(
+            seekMailRepository = repo,
+            settingsRepository = settings,
+            notificationSink = sink,
+            scope = backgroundScope,
+            ioDispatcher = dispatcher,
+            clockMillis = { startMillis + testScheduler.currentTime },
+        )
+
+        watcher.startWatch(mailboxId = 10L, mailboxAddress = "otp@seek.li", durationMillis = 180_000L)
+        runCurrent()
+        advanceTimeBy(4_500L)
+        runCurrent()
+
+        val found = watcher.state.value as? OtpWatchState.Found
+        assertNotNull("Expected HTML-only detail fallback to capture OTP, got ${watcher.state.value}", found)
+        assertEquals("593821", found!!.code)
+        assertEquals(61L, found.mailId)
+    }
 }

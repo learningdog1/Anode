@@ -361,4 +361,73 @@ class AlertPayloadFormattersTest {
             ),
         )
     }
+
+    @Test
+    fun `AlertPayloadFormatters handles tracked reply floor page URL, Bark trailing push, special chars, surrogate-safe clamp, port bounds, and case-insensitive webhook headers`() {
+        // Tracked reply default URL uses pageForFloor(targetFloor)#targetFloor
+        assertEquals("https://www.nodeseek.com/post-99881-2#12", radarReplyEvent.topicUrl)
+        val floor2Event = ForwardableAlertEvent.RadarTrackedReply(
+            topicId = 601L,
+            topicTitle = "Test",
+            targetFloor = 2,
+            newReplyCount = 1,
+            actorName = "u",
+        )
+        assertEquals("https://www.nodeseek.com/post-601-1#2", floor2Event.topicUrl)
+
+        // Port bounds guard
+        assertFalse(AlertUrlValidator.isValidHttpUrl("https://hooks.example.com:99999/hook"))
+        assertFalse(AlertUrlValidator.isValidHttpUrl("https://hooks.example.com:0/hook"))
+        assertTrue(AlertUrlValidator.isValidHttpUrl("https://hooks.example.com:8443/hook"))
+
+        // Bark trailing /push normalization + special characters (/, %, #) safely JSON-encoded + surrogate-safe emoji truncation
+        val trickyTitle = "[出] 50% OFF / DMIT #1 & BWH? " + "🚀".repeat(160)
+        val trickyEvent = radarKeywordEvent.copy(topicTitle = trickyTitle)
+        val barkCfg = BarkForwardConfig(
+            enabled = true,
+            serverUrl = "https://api.day.app/push/",
+            deviceKey = "dk_key_1",
+        )
+        val barkReq = BarkFormatter.buildRequest(barkCfg, trickyEvent)
+        assertNotNull(barkReq)
+        assertEquals("https://api.day.app/push", barkReq!!.url)
+        val barkJson = Json.parseToJsonElement(barkReq.jsonBody).jsonObject
+        val barkTitle = barkJson["title"]!!.jsonPrimitive.content
+        assertTrue(barkTitle.contains("50% OFF / DMIT #1"))
+        assertTrue(barkTitle.length <= 256)
+        assertFalse("Bark title truncation must not leave dangling high surrogate", Character.isHighSurrogate(barkTitle.last()))
+
+        // Telegram rejects whitespace in chatId and truncates emojis surrogate-safely
+        val tgCfg = TelegramForwardConfig(
+            enabled = true,
+            botToken = "123456:ABC_DEF",
+            chatId = "-100123456",
+        )
+        assertNull(TelegramBotFormatter.buildRequest(tgCfg.copy(chatId = "bad chat id"), offlineEvent))
+        val tgHugeReq = TelegramBotFormatter.buildRequest(tgCfg, radarKeywordEvent.copy(summarySnippet = "🔥".repeat(2500)))!!
+        val tgText = Json.parseToJsonElement(tgHugeReq.jsonBody).jsonObject["text"]!!.jsonPrimitive.content
+        assertTrue(tgText.length <= 4096)
+        assertFalse("Telegram text truncation must not leave dangling high surrogate", Character.isHighSurrogate(tgText.last()))
+
+        // Webhook guards case-insensitive Content-Type & X-Anode-Signature header collisions
+        val whCfg = WebhookForwardConfig(
+            enabled = true,
+            url = "https://hooks.example.com/alerts",
+            secretHeaderName = "X-Anode-Secret",
+            secretValue = "top-secret",
+            customHeaders = mapOf(
+                "content-type" to "text/plain",
+                "x-anode-signature" to "sha256=spoofed",
+                "x-anode-secret" to "spoofed-secret",
+                "X-Custom" to "ok",
+            ),
+        )
+        val whReq = WebhookFormatter.buildRequest(whCfg, offlineEvent)!!
+        assertFalse(whReq.headers.keys.any { it.equals("content-type", ignoreCase = true) })
+        assertEquals(1, whReq.headers.keys.count { it.equals(WebhookFormatter.HEADER_SIGNATURE, ignoreCase = true) })
+        assertEquals(1, whReq.headers.keys.count { it.equals("X-Anode-Secret", ignoreCase = true) })
+        assertEquals("top-secret", whReq.headers["X-Anode-Secret"])
+        assertEquals("sha256=" + WebhookFormatter.hmacSha256Hex("top-secret", whReq.jsonBody), whReq.headers[WebhookFormatter.HEADER_SIGNATURE])
+        assertEquals("ok", whReq.headers["X-Custom"])
+    }
 }

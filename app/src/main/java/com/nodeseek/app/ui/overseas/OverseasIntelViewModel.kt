@@ -209,17 +209,17 @@ class OverseasIntelViewModel(
                 result.onSuccess { repostContent ->
                     val activeTranslator = translator
                     val draft = if (activeTranslator != null) {
-                        val translated = runCatching {
+                        val translatedResult = runCatching {
                             activeTranslator.translateRepostContent(
                                 repost = repostContent,
                                 fallbackOffer = offer,
                             )
                         }.onFailure { if (it is CancellationException) throw it }
-                            .getOrDefault(repostContent)
+                        val translated = translatedResult.getOrDefault(repostContent)
                         OverseasForumPostFormatter.format(
                             repost = translated,
                             fallbackOffer = offer,
-                            translateOfflineIfNeeded = false,
+                            translateOfflineIfNeeded = translatedResult.isFailure,
                         )
                     } else {
                         OverseasForumPostFormatter.format(

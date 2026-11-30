@@ -90,6 +90,12 @@ class DrandApiClient(
         val dto = withContext(Dispatchers.Default) {
             json.decodeFromString(DrandBeaconDto.serializer(), rawBody)
         }
+        if (dto.round != round) {
+            throw DrandApiException(
+                httpCode = statusCode,
+                message = "Drand 响应轮次不匹配（期望 $round，实际 ${dto.round}）",
+            )
+        }
         val cleanRandomness = dto.randomness.trim()
         if (cleanRandomness.isEmpty()) {
             throw DrandApiException(
@@ -97,9 +103,15 @@ class DrandApiClient(
                 message = "Drand 响应缺少 randomness 字段",
             )
         }
+        if (cleanRandomness.length % 2 != 0 || !HEX_RANDOMNESS_REGEX.matches(cleanRandomness)) {
+            throw DrandApiException(
+                httpCode = statusCode,
+                message = "Drand 响应 randomness 格式无效（非合法十六进制信标）",
+            )
+        }
         return DrandBeacon(
             round = dto.round,
-            randomness = cleanRandomness,
+            randomness = cleanRandomness.lowercase(),
             signature = dto.signature.trim(),
             previousSignature = dto.previousSignature.trim(),
         )
@@ -129,6 +141,7 @@ class DrandApiClient(
 
     companion object {
         val DEFAULT_BASE_URL: HttpUrl = "https://api.drand.sh/".toHttpUrl()
+        private val HEX_RANDOMNESS_REGEX = Regex("""^[0-9a-fA-F]{16,}$""")
         internal val DEFAULT_JSON: Json = Json {
             ignoreUnknownKeys = true
             isLenient = true

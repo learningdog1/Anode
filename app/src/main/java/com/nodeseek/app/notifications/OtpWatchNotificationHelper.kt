@@ -87,8 +87,12 @@ open class OtpWatchNotificationHelper(
             .addAction(0, ACTION_LABEL_STOP_WATCH, stopPendingIntent)
             .build()
 
-        runCatching {
+        try {
             NotificationManagerCompat.from(appContext).notify(ID_OTP_WATCH_ONGOING, notification)
+        } catch (_: SecurityException) {
+            // Permission revoked concurrently between canPostNotifications() and notify().
+        } catch (_: Throwable) {
+            // Ignore platform notification delivery failures on restricted ROMs.
         }
     }
 
@@ -136,8 +140,12 @@ open class OtpWatchNotificationHelper(
             .addAction(0, formatCopyActionLabel(found.code), copyPendingIntent)
             .build()
 
-        runCatching {
+        try {
             NotificationManagerCompat.from(appContext).notify(notificationTag, notificationId, notification)
+        } catch (_: SecurityException) {
+            // Permission revoked concurrently between canPostNotifications() and notify().
+        } catch (_: Throwable) {
+            // Ignore platform notification delivery failures on restricted ROMs.
         }
     }
 
@@ -168,8 +176,12 @@ open class OtpWatchNotificationHelper(
             .setContentIntent(contentPendingIntent)
             .build()
 
-        runCatching {
+        try {
             NotificationManagerCompat.from(appContext).notify(ID_OTP_WATCH_TIMED_OUT, notification)
+        } catch (_: SecurityException) {
+            // Permission revoked concurrently between canPostNotifications() and notify().
+        } catch (_: Throwable) {
+            // Ignore platform notification delivery failures on restricted ROMs.
         }
     }
 

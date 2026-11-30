@@ -1,5 +1,6 @@
 package com.nodeseek.app.domain.mail
 
+import com.nodeseek.app.data.mail.SeekMailHtmlSanitizer
 import com.nodeseek.app.domain.repository.SettingsRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -335,10 +336,18 @@ class DefaultSeekMailOtpWatcher(
                             if (!isCurrentGeneration(generation)) return
                             val detail = detailResult.getOrNull()
                             if (detail != null) {
+                                val effectiveBodyText = detail.bodyText.ifBlank {
+                                    val htmlSource = detail.bodyHtml.ifBlank { detail.sanitizedBodyHtml }
+                                    if (htmlSource.isNotBlank()) {
+                                        SeekMailHtmlSanitizer.extractPlainTextFallback(htmlSource)
+                                    } else {
+                                        ""
+                                    }
+                                }
                                 resolvedCode = VerificationCodeExtractor.resolveCode(
                                     serverCode = detail.summary.verificationCode,
                                     subject = detail.summary.subject,
-                                    bodyText = detail.bodyText,
+                                    bodyText = effectiveBodyText,
                                 )
                                 if (resolvedCode == null) {
                                     baselineIds.add(candidate.id)

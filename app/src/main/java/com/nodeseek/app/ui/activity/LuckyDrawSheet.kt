@@ -276,19 +276,34 @@ fun LuckyDrawSheet(
         mutableStateOf(spec?.removeDuplicates ?: true)
     }
 
-    // Live 1s countdown ticker while pre-draw
+    var beaconRetryCount by remember(activeSpec) { mutableIntStateOf(0) }
+
+    // Live 1s countdown ticker while pre-draw (stops cleanly once drawn)
     LaunchedEffect(mode, activeSpec?.drawTimeEpochMillis, outcome?.isDrawn, outcome?.beaconPendingMessage) {
         if (mode != LuckyDrawSheetMode.VERIFY) return@LaunchedEffect
+        if (outcome?.isDrawn == true) return@LaunchedEffect
         val targetDrawMs = activeSpec?.drawTimeEpochMillis ?: return@LaunchedEffect
         while (isActive) {
             val current = System.currentTimeMillis()
             nowEpochMillis = current
-            if (current >= targetDrawMs && outcome != null && !outcome!!.isDrawn && outcome!!.beaconPendingMessage == null) {
-                reloadNonce += 1
+            if (current >= targetDrawMs) {
+                if (outcome != null && !outcome!!.isDrawn && outcome!!.beaconPendingMessage == null) {
+                    reloadNonce += 1
+                }
                 break
             }
             delay(1_000L)
         }
+    }
+
+    // Auto-poll Drand beacon every 4s (bounded to 12 retries) while waiting for round publication right at draw time
+    LaunchedEffect(mode, activeSpec, outcome?.beaconPendingMessage, isLoading) {
+        if (mode != LuckyDrawSheetMode.VERIFY) return@LaunchedEffect
+        if (isLoading || outcome?.beaconPendingMessage == null || outcome?.isDrawn == true) return@LaunchedEffect
+        if (beaconRetryCount >= 12) return@LaunchedEffect
+        delay(4_000L)
+        beaconRetryCount += 1
+        reloadNonce += 1
     }
 
     // Resolve lucky draw outcome
@@ -885,7 +900,9 @@ private fun ViewerLuckyStatusBanner(outcome: LuckyDrawOutcome) {
             )
         }
         LuckyViewerStatus.PARTICIPATED_NOT_WON -> {
-            val myFloors = outcome.viewerFloors.joinToString(", ") { "#${it.floorId}" }
+            val eligibleFloors = outcome.viewerFloors.filter { it.floorId >= outcome.spec.firstFloor }
+            val myFloors = (eligibleFloors.ifEmpty { outcome.viewerFloors })
+                .joinToString(", ") { "#${it.floorId}" }
             Quad(
                 "本次未中奖",
                 "你在有效楼层参与了抽奖 ($myFloors)，感谢参与！",
@@ -1072,6 +1089,13 @@ private fun LuckyDrawGeneratorBody(
         isError = parsedDrawTimeMs == null,
         modifier = Modifier.fillMaxWidth(),
     )
+    if (parsedDrawTimeMs == null && drawTimeText.isNotBlank()) {
+        Text(
+            text = "时间格式无效，请输入如 2026-11-26 20:00（需晚于 Drand 创世时间）",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1207,13 +1231,21 @@ private fun LuckyDrawGeneratorBody(
 private fun formatEpochShanghai(epochMillis: Long): String =
     LUCKY_DATE_FORMATTER.format(Instant.ofEpochMilli(epochMillis).atZone(SHANGHAI_ZONE))
 
-private fun parseShanghaiDateTime(input: String): Long? =
-    runCatching {
-        LocalDateTime.parse(input.trim(), LUCKY_DATE_FORMATTER)
-            .atZone(SHANGHAI_ZONE)
-            .toInstant()
-            .toEpochMilli()
-    }.getOrNull()?.takeIf { it >= DrandLuckyEngine.DRAND_GENESIS_EPOCH_MILLIS }
+private val LUCKY_DATE_SECONDS_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
+
+private fun parseShanghaiDateTime(input: String): Long? {
+    val normalized = input.trim().replace('/', '-').replace(Regex("""\s+"""), " ")
+    if (normalized.isEmpty()) return null
+    val parsed = runCatching { LocalDateTime.parse(normalized, LUCKY_DATE_FORMATTER) }.getOrNull()
+        ?: runCatching { LocalDateTime.parse(normalized, LUCKY_DATE_SECONDS_FORMATTER) }.getOrNull()
+        ?: return null
+    return parsed
+        .atZone(SHANGHAI_ZONE)
+        .toInstant()
+        .toEpochMilli()
+        .takeIf { it >= DrandLuckyEngine.DRAND_GENESIS_EPOCH_MILLIS }
+}
 
 private fun formatCountdown(remainingMillis: Long): String {
     val totalSec = (remainingMillis / 1_000L).coerceAtLeast(0L)

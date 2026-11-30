@@ -3,6 +3,7 @@ package com.nodeseek.app.ui.mail
 import android.annotation.SuppressLint
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -20,8 +21,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
@@ -43,6 +47,10 @@ import org.jsoup.nodes.DataNode
 import org.jsoup.nodes.Element
 import java.io.ByteArrayInputStream
 import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 private val ALLOWED_IMAGE_EXTENSIONS = setOf(
     "png",
@@ -166,15 +174,40 @@ fun SeekMailWebView(
         return
     }
 
+    val darkModePalette = remember(
+        isDark,
+        backgroundColor,
+        surfaceContainerColor,
+        onSurfaceColor,
+        onSurfaceVariantColor,
+        outlineColor,
+    ) {
+        if (isDark) {
+            DarkModeEmailPalette(
+                backgroundHex = backgroundColor.toCssHex(),
+                surfaceContainerHex = surfaceContainerColor.toCssHex(),
+                onSurfaceHex = onSurfaceColor.toCssHex(),
+                onSurfaceVariantHex = onSurfaceVariantColor.toCssHex(),
+                outlineHex = outlineColor.toCssHex(),
+            )
+        } else {
+            null
+        }
+    }
+
     val normalizedBodyHtml by produceState<String?>(
         initialValue = if (sanitizedBodyHtml.isBlank()) "" else null,
         key1 = sanitizedBodyHtml,
+        key2 = darkModePalette,
     ) {
         value = if (sanitizedBodyHtml.isBlank()) {
             ""
         } else {
             withContext(Dispatchers.Default) {
-                normalizeEmailHtmlForMobileViewport(sanitizedBodyHtml)
+                normalizeEmailHtmlForMobileViewport(
+                    sanitizedFragmentHtml = sanitizedBodyHtml,
+                    darkModePalette = darkModePalette,
+                )
             }
         }
     }
@@ -207,6 +240,8 @@ fun SeekMailWebView(
         }
     }
 
+    var renderGeneration by remember { mutableIntStateOf(0) }
+
     val bridgeState = remember {
         SeekMailWebBridgeState(
             allowRemoteImages = allowRemoteImages,
@@ -227,125 +262,156 @@ fun SeekMailWebView(
         }
     }
 
-    AndroidView(
-        modifier = modifier,
-        factory = { context ->
-            WebView(context).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-                setBackgroundColor(backgroundColor.toArgb())
-                isVerticalScrollBarEnabled = true
-                isHorizontalScrollBarEnabled = false
-                overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
+    key(renderGeneration) {
+        AndroidView(
+            modifier = modifier,
+            factory = { context ->
+                WebView(context).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    setBackgroundColor(backgroundColor.toArgb())
+                    isVerticalScrollBarEnabled = true
+                    isHorizontalScrollBarEnabled = false
+                    overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
 
-                // Only adjust third-party cookies for this isolated WebView instance; never call
-                // CookieManager.getInstance().setAcceptCookie(false) which mutates process-wide state.
-                runCatching {
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
-                }
+                    // Only adjust third-party cookies for this isolated WebView instance; never call
+                    // CookieManager.getInstance().setAcceptCookie(false) which mutates process-wide state.
+                    runCatching {
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                    }
 
-                settings.apply {
-                    javaScriptEnabled = false
-                    allowFileAccess = false
-                    allowContentAccess = false
-                    domStorageEnabled = false
-                    cacheMode = WebSettings.LOAD_NO_CACHE
-                    setSupportMultipleWindows(false)
-                    javaScriptCanOpenWindowsAutomatically = false
-                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    loadsImagesAutomatically = allowRemoteImages
-                    blockNetworkImage = !allowRemoteImages
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                    textZoom = 100
-                    setSupportZoom(true)
-                    builtInZoomControls = true
-                    displayZoomControls = false
-                    layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
-                }
+                    settings.apply {
+                        javaScriptEnabled = false
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        domStorageEnabled = false
+                        cacheMode = WebSettings.LOAD_NO_CACHE
+                        setSupportMultipleWindows(false)
+                        javaScriptCanOpenWindowsAutomatically = false
+                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        // Keep loadsImagesAutomatically = true so inline data:image/* URIs always render;
+                        // remote HTTP/HTTPS images are blocked via blockNetworkImage + shouldInterceptRequest.
+                        loadsImagesAutomatically = true
+                        blockNetworkImage = !allowRemoteImages
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
+                        textZoom = 100
+                        setSupportZoom(true)
+                        builtInZoomControls = true
+                        displayZoomControls = false
+                        layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                    }
 
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
-                    WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, isDark)
-                }
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                        WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, isDark)
+                    }
 
-                // Keep vertical scrolling and pinch-zoom gestures responsive inside the WebView.
-                setOnTouchListener { v, _ ->
-                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                    false
-                }
+                    // Keep vertical scrolling and pinch-zoom gestures responsive inside the WebView.
+                    setOnTouchListener { v, _ ->
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        false
+                    }
 
-                webChromeClient = WebChromeClient()
+                    webChromeClient = WebChromeClient()
 
-                webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                    ): WebResourceResponse? {
-                        val uri = request?.url ?: return emptyBlockedWebResponse()
-                        val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
-                        return when (scheme) {
-                            "about", "data" -> null
-                            "http", "https" -> {
-                                if (bridgeState.allowRemoteImages && isAllowedRemoteImageRequest(request)) {
-                                    null
-                                } else {
-                                    emptyBlockedWebResponse()
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val uri = request?.url ?: return emptyBlockedWebResponse()
+                            val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+                            return when (scheme) {
+                                "about", "data" -> null
+                                "http", "https" -> {
+                                    if (bridgeState.allowRemoteImages && isAllowedRemoteImageRequest(request)) {
+                                        null
+                                    } else {
+                                        emptyBlockedWebResponse()
+                                    }
+                                }
+                                else -> emptyBlockedWebResponse()
+                            }
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            val uri = request?.url ?: return true
+                            val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+                            if (scheme in ALLOWED_EXTERNAL_SCHEMES) {
+                                val targetUrl = uri.toString()
+                                if (targetUrl.isNotBlank()) {
+                                    bridgeState.onExternalUrlClick(targetUrl)
                                 }
                             }
-                            else -> emptyBlockedWebResponse()
+                            return true
                         }
-                    }
 
-                    override fun shouldOverrideUrlLoading(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                    ): Boolean {
-                        val uri = request?.url ?: return true
-                        val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
-                        if (scheme in ALLOWED_EXTERNAL_SCHEMES) {
-                            val targetUrl = uri.toString()
-                            if (targetUrl.isNotBlank()) {
-                                bridgeState.onExternalUrlClick(targetUrl)
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: RenderProcessGoneDetail?,
+                        ): Boolean {
+                            bridgeState.lastSignature = null
+                            view?.let { deadView ->
+                                runCatching {
+                                    deadView.stopLoading()
+                                    (deadView.parent as? ViewGroup)?.removeView(deadView)
+                                    deadView.destroy()
+                                }
                             }
+                            renderGeneration += 1
+                            return true
                         }
-                        return true
+                    }
+
+                    if (targetSignature != null) {
+                        bridgeState.lastSignature = targetSignature
+                        loadDataWithBaseURL("about:blank", targetSignature.themedHtml, "text/html", "utf-8", null)
                     }
                 }
+            },
+            update = { webView ->
+                bridgeState.allowRemoteImages = allowRemoteImages
+                bridgeState.onExternalUrlClick = onExternalUrlClick
 
-                if (targetSignature != null) {
+                if (targetSignature != null && bridgeState.lastSignature != targetSignature) {
                     bridgeState.lastSignature = targetSignature
-                    loadDataWithBaseURL("about:blank", targetSignature.themedHtml, "text/html", "utf-8", null)
+                    webView.stopLoading()
+                    webView.setBackgroundColor(targetSignature.backgroundArgb)
+                    webView.settings.apply {
+                        loadsImagesAutomatically = true
+                        blockNetworkImage = !allowRemoteImages
+                    }
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                        WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, isDark)
+                    }
+                    webView.loadDataWithBaseURL("about:blank", targetSignature.themedHtml, "text/html", "utf-8", null)
                 }
-            }
-        },
-        update = { webView ->
-            bridgeState.allowRemoteImages = allowRemoteImages
-            bridgeState.onExternalUrlClick = onExternalUrlClick
-
-            if (targetSignature != null && bridgeState.lastSignature != targetSignature) {
-                bridgeState.lastSignature = targetSignature
-                webView.setBackgroundColor(targetSignature.backgroundArgb)
-                webView.settings.apply {
-                    loadsImagesAutomatically = allowRemoteImages
-                    blockNetworkImage = !allowRemoteImages
+            },
+            onRelease = { webView ->
+                runCatching {
+                    webView.stopLoading()
+                    webView.loadUrl("about:blank")
+                    webView.clearHistory()
+                    webView.removeAllViews()
+                    webView.destroy()
                 }
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
-                    WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, isDark)
-                }
-                webView.loadDataWithBaseURL("about:blank", targetSignature.themedHtml, "text/html", "utf-8", null)
-            }
-        },
-        onRelease = { webView ->
-            webView.stopLoading()
-            webView.loadUrl("about:blank")
-            webView.clearHistory()
-            webView.removeAllViews()
-            webView.destroy()
-        },
-    )
+            },
+        )
+    }
 }
+
+internal data class DarkModeEmailPalette(
+    val backgroundHex: String,
+    val surfaceContainerHex: String,
+    val onSurfaceHex: String,
+    val onSurfaceVariantHex: String,
+    val outlineHex: String,
+)
 
 internal fun buildThemedEmailHtmlDocument(
     sanitizedFragmentHtml: String,
@@ -359,10 +425,25 @@ internal fun buildThemedEmailHtmlDocument(
     primaryHex: String,
     outlineHex: String,
 ): String {
+    val resolvedBg = if (isDark && purePitchAmoled) "#000000" else backgroundHex
+    val darkPalette = if (isDark) {
+        DarkModeEmailPalette(
+            backgroundHex = resolvedBg,
+            surfaceContainerHex = surfaceContainerHex,
+            onSurfaceHex = onSurfaceHex,
+            onSurfaceVariantHex = onSurfaceVariantHex,
+            outlineHex = outlineHex,
+        )
+    } else {
+        null
+    }
     val bodyContent = if (sanitizedFragmentHtml.isBlank()) {
         ""
     } else {
-        normalizeEmailHtmlForMobileViewport(sanitizedFragmentHtml)
+        normalizeEmailHtmlForMobileViewport(
+            sanitizedFragmentHtml = sanitizedFragmentHtml,
+            darkModePalette = darkPalette,
+        )
     }
     return wrapNormalizedEmailHtmlDocument(
         normalizedBodyHtml = bodyContent,
@@ -581,12 +662,25 @@ private val EMBEDDED_FIXED_WIDTH_REGEX = Regex(
     RegexOption.IGNORE_CASE,
 )
 
+private val EMBEDDED_COLOR_DECL_REGEX = Regex(
+    """(?<![a-z0-9-])(background-color|background|color|border-color)\s*:\s*([^;{}!]+?)(\s*!important)?(?=\s*[;{}]|$)""",
+    RegexOption.IGNORE_CASE,
+)
+
 /**
  * Normalizes desktop-fixed email layouts (e.g. 600px wrapper tables, fixed cell widths,
  * `min-width`, `nowrap`, huge desktop side gutters, and wide multi-column data tables)
  * purely in Kotlin/Jsoup with zero JavaScript so HTML mails fit mobile screens cleanly.
+ *
+ * When [darkModePalette] is provided, also adapts hardcoded light-mode backgrounds
+ * (`#fff`, `#f5f5f5`, `bgcolor="white"`) and low-contrast dark foreground colors
+ * (`color: #222`, `<font color="#000">`) for comfortable dark / AMOLED readability while
+ * preserving intentional saturated CTA buttons/badges.
  */
-internal fun normalizeEmailHtmlForMobileViewport(sanitizedFragmentHtml: String): String {
+internal fun normalizeEmailHtmlForMobileViewport(
+    sanitizedFragmentHtml: String,
+    darkModePalette: DarkModeEmailPalette? = null,
+): String {
     if (sanitizedFragmentHtml.isBlank()) return ""
     val doc = Jsoup.parseBodyFragment(sanitizedFragmentHtml)
     doc.outputSettings().prettyPrint(false)
@@ -597,7 +691,7 @@ internal fun normalizeEmailHtmlForMobileViewport(sanitizedFragmentHtml: String):
         val tag = element.tagName().lowercase(Locale.ROOT)
 
         if (tag == "style") {
-            normalizeEmbeddedStyleBlock(element)
+            normalizeEmbeddedStyleBlock(element, darkModePalette)
             continue
         }
 
@@ -642,11 +736,41 @@ internal fun normalizeEmailHtmlForMobileViewport(sanitizedFragmentHtml: String):
             }
         }
 
+        var hasPreservedAccentBg = false
+        if (darkModePalette != null) {
+            if (element.hasAttr("bgcolor")) {
+                val bgRgb = parseCssColor(element.attr("bgcolor"))
+                if (bgRgb != null) {
+                    val remapped = remapBackgroundForDarkMode(bgRgb, darkModePalette)
+                    if (remapped != null) {
+                        element.attr("bgcolor", remapped)
+                    } else if (isPreservedAccentBackground(bgRgb)) {
+                        hasPreservedAccentBg = true
+                    }
+                }
+            }
+            if (element.hasAttr("style")) {
+                if (inlineStyleHasPreservedAccentBackground(element.attr("style"))) {
+                    hasPreservedAccentBg = true
+                }
+            }
+            if (element.hasAttr("color") && !hasPreservedAccentBg) {
+                val fgRgb = parseCssColor(element.attr("color"))
+                if (fgRgb != null) {
+                    remapForegroundForDarkMode(fgRgb, darkModePalette)?.let { remapped ->
+                        element.attr("color", remapped)
+                    }
+                }
+            }
+        }
+
         if (element.hasAttr("style")) {
             val normalizedStyle = normalizeInlineStyleForMobile(
                 rawStyle = element.attr("style"),
                 tag = tag,
                 removedOversizedMediaWidth = removedOversizedMediaWidth,
+                darkModePalette = darkModePalette,
+                hasPreservedAccentBg = hasPreservedAccentBg,
             )
             if (normalizedStyle.isBlank()) {
                 element.removeAttr("style")
@@ -667,7 +791,10 @@ internal fun normalizeEmailHtmlForMobileViewport(sanitizedFragmentHtml: String):
     return body.html()
 }
 
-private fun normalizeEmbeddedStyleBlock(styleElement: Element) {
+private fun normalizeEmbeddedStyleBlock(
+    styleElement: Element,
+    darkModePalette: DarkModeEmailPalette?,
+) {
     val rawCss = styleElement.data()
     if (rawCss.isBlank()) return
     var normalized = EMBEDDED_MIN_WIDTH_REGEX.replace(rawCss, "min-width: 0")
@@ -682,6 +809,21 @@ private fun normalizeEmbeddedStyleBlock(styleElement: Element) {
             match.value.replace(Regex("""\s*!important""", RegexOption.IGNORE_CASE), "")
         }
     }
+    if (darkModePalette != null) {
+        normalized = EMBEDDED_COLOR_DECL_REGEX.replace(normalized) { match ->
+            val prop = match.groupValues[1].lowercase(Locale.ROOT)
+            val value = match.groupValues[2].trim()
+            val important = match.groupValues[3]
+            val rgb = parseCssColor(value) ?: return@replace match.value
+            val remapped = when (prop) {
+                "background-color", "background" -> remapBackgroundForDarkMode(rgb, darkModePalette)
+                "color" -> remapForegroundForDarkMode(rgb, darkModePalette)
+                "border-color" -> remapBorderForDarkMode(rgb, darkModePalette)
+                else -> null
+            } ?: return@replace match.value
+            "$prop: $remapped$important"
+        }
+    }
     if (normalized != rawCss) {
         styleElement.childNodes().toList().forEach { it.remove() }
         styleElement.appendChild(DataNode(normalized))
@@ -692,6 +834,8 @@ private fun normalizeInlineStyleForMobile(
     rawStyle: String,
     tag: String,
     removedOversizedMediaWidth: Boolean,
+    darkModePalette: DarkModeEmailPalette? = null,
+    hasPreservedAccentBg: Boolean = false,
 ): String {
     val declarations = splitCssDeclarations(rawStyle)
     if (declarations.isEmpty()) return ""
@@ -825,10 +969,232 @@ private fun normalizeInlineStyleForMobile(
                 kept.add("margin: ${clampHorizontalBoxShorthand(cleanVal, maxPx = 24f, clampedValue = "0px")}")
             }
 
+            "background-color", "background" -> {
+                val remapped = darkModePalette?.let { palette ->
+                    parseCssColor(cleanVal)?.let { rgb ->
+                        remapBackgroundForDarkMode(rgb, palette)
+                    }
+                }
+                if (remapped != null) {
+                    kept.add("$prop: $remapped")
+                } else {
+                    kept.add("$prop: $rawVal")
+                }
+            }
+
+            "color" -> {
+                val remapped = if (!hasPreservedAccentBg && darkModePalette != null) {
+                    parseCssColor(cleanVal)?.let { rgb ->
+                        remapForegroundForDarkMode(rgb, darkModePalette)
+                    }
+                } else {
+                    null
+                }
+                if (remapped != null) {
+                    kept.add("color: $remapped")
+                } else {
+                    kept.add("$prop: $rawVal")
+                }
+            }
+
+            "border-color" -> {
+                val remapped = darkModePalette?.let { palette ->
+                    parseCssColor(cleanVal)?.let { rgb ->
+                        remapBorderForDarkMode(rgb, palette)
+                    }
+                }
+                if (remapped != null) {
+                    kept.add("border-color: $remapped")
+                } else {
+                    kept.add("$prop: $rawVal")
+                }
+            }
+
             else -> kept.add("$prop: $rawVal")
         }
     }
     return kept.joinToString("; ")
+}
+
+private data class CssRgbColor(
+    val r: Int,
+    val g: Int,
+    val b: Int,
+    val alpha: Float = 1f,
+) {
+    val relativeLuminance: Double
+        get() {
+            fun linearize(channel: Int): Double {
+                val s = channel / 255.0
+                return if (s <= 0.03928) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)
+            }
+            return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+        }
+
+    val saturation: Double
+        get() {
+            val maxC = max(r, max(g, b))
+            val minC = min(r, min(g, b))
+            if (maxC == 0) return 0.0
+            return (maxC - minC).toDouble() / maxC.toDouble()
+        }
+}
+
+private val NAMED_CSS_COLORS: Map<String, CssRgbColor> = mapOf(
+    "white" to CssRgbColor(255, 255, 255),
+    "snow" to CssRgbColor(255, 250, 250),
+    "ivory" to CssRgbColor(255, 255, 240),
+    "ghostwhite" to CssRgbColor(248, 248, 255),
+    "whitesmoke" to CssRgbColor(245, 245, 245),
+    "floralwhite" to CssRgbColor(255, 250, 240),
+    "seashell" to CssRgbColor(255, 245, 238),
+    "linen" to CssRgbColor(250, 240, 230),
+    "beige" to CssRgbColor(245, 245, 220),
+    "aliceblue" to CssRgbColor(240, 248, 255),
+    "mintcream" to CssRgbColor(245, 255, 250),
+    "azure" to CssRgbColor(240, 255, 255),
+    "honeydew" to CssRgbColor(240, 255, 240),
+    "lavenderblush" to CssRgbColor(255, 240, 245),
+    "oldlace" to CssRgbColor(253, 245, 230),
+    "cornsilk" to CssRgbColor(255, 248, 220),
+    "lightyellow" to CssRgbColor(255, 255, 224),
+    "lightgray" to CssRgbColor(211, 211, 211),
+    "lightgrey" to CssRgbColor(211, 211, 211),
+    "gainsboro" to CssRgbColor(220, 220, 220),
+    "silver" to CssRgbColor(192, 192, 192),
+    "black" to CssRgbColor(0, 0, 0),
+    "dimgray" to CssRgbColor(105, 105, 105),
+    "dimgrey" to CssRgbColor(105, 105, 105),
+    "gray" to CssRgbColor(128, 128, 128),
+    "grey" to CssRgbColor(128, 128, 128),
+    "darkgray" to CssRgbColor(169, 169, 169),
+    "darkgrey" to CssRgbColor(169, 169, 169),
+    "darkslategray" to CssRgbColor(47, 79, 79),
+    "darkslategrey" to CssRgbColor(47, 79, 79),
+    "navy" to CssRgbColor(0, 0, 128),
+    "darkblue" to CssRgbColor(0, 0, 139),
+    "midnightblue" to CssRgbColor(25, 25, 112),
+    "maroon" to CssRgbColor(128, 0, 0),
+    "darkgreen" to CssRgbColor(0, 100, 0),
+)
+
+private val HEX_COLOR_REGEX = Regex("""^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$""")
+private val RGB_FUNC_REGEX = Regex(
+    """^rgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$""",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun parseCssColor(raw: String): CssRgbColor? {
+    val clean = stripImportant(raw).trim().lowercase(Locale.ROOT)
+    if (clean.isEmpty() || clean == "transparent" || clean == "inherit" || clean == "currentcolor" || clean == "none") {
+        return null
+    }
+    NAMED_CSS_COLORS[clean]?.let { return it }
+
+    HEX_COLOR_REGEX.matchEntire(clean)?.let { m ->
+        val hex = m.groupValues[1]
+        return when (hex.length) {
+            3 -> CssRgbColor(
+                r = "${hex[0]}${hex[0]}".toInt(16),
+                g = "${hex[1]}${hex[1]}".toInt(16),
+                b = "${hex[2]}${hex[2]}".toInt(16),
+            )
+            4 -> CssRgbColor(
+                r = "${hex[0]}${hex[0]}".toInt(16),
+                g = "${hex[1]}${hex[1]}".toInt(16),
+                b = "${hex[2]}${hex[2]}".toInt(16),
+                alpha = "${hex[3]}${hex[3]}".toInt(16) / 255f,
+            )
+            6 -> CssRgbColor(
+                r = hex.substring(0, 2).toInt(16),
+                g = hex.substring(2, 4).toInt(16),
+                b = hex.substring(4, 6).toInt(16),
+            )
+            8 -> CssRgbColor(
+                r = hex.substring(0, 2).toInt(16),
+                g = hex.substring(2, 4).toInt(16),
+                b = hex.substring(4, 6).toInt(16),
+                alpha = hex.substring(6, 8).toInt(16) / 255f,
+            )
+            else -> null
+        }
+    }
+
+    RGB_FUNC_REGEX.matchEntire(clean)?.let { m ->
+        val r = m.groupValues[1].toIntOrNull()?.coerceIn(0, 255) ?: return null
+        val g = m.groupValues[2].toIntOrNull()?.coerceIn(0, 255) ?: return null
+        val b = m.groupValues[3].toIntOrNull()?.coerceIn(0, 255) ?: return null
+        val rawAlpha = m.groupValues[4]
+        val alpha = when {
+            rawAlpha.isEmpty() -> 1f
+            rawAlpha.endsWith('%') -> (rawAlpha.dropLast(1).toFloatOrNull() ?: 100f) / 100f
+            else -> rawAlpha.toFloatOrNull() ?: 1f
+        }.coerceIn(0f, 1f)
+        return CssRgbColor(r, g, b, alpha)
+    }
+
+    return null
+}
+
+private fun isPreservedAccentBackground(rgb: CssRgbColor): Boolean {
+    if (rgb.alpha < 0.25f) return false
+    val lum = rgb.relativeLuminance
+    return rgb.saturation >= 0.30 && lum in 0.05..0.72
+}
+
+private fun inlineStyleHasPreservedAccentBackground(rawStyle: String): Boolean {
+    for (decl in splitCssDeclarations(rawStyle)) {
+        val colonIdx = decl.indexOf(':')
+        if (colonIdx <= 0) continue
+        val prop = decl.substring(0, colonIdx).trim().lowercase(Locale.ROOT)
+        if (prop != "background-color" && prop != "background") continue
+        val rgb = parseCssColor(decl.substring(colonIdx + 1)) ?: continue
+        if (isPreservedAccentBackground(rgb)) return true
+    }
+    return false
+}
+
+private fun remapBackgroundForDarkMode(
+    rgb: CssRgbColor,
+    palette: DarkModeEmailPalette,
+): String? {
+    if (rgb.alpha < 0.15f) return null
+    val lum = rgb.relativeLuminance
+    val sat = rgb.saturation
+    // Remap pure white / near-white and soft light-gray/pastel card surfaces to dark surfaces.
+    return when {
+        lum >= 0.92 && sat < 0.20 -> palette.backgroundHex
+        lum >= 0.65 && (sat < 0.25 || lum >= 0.85) -> palette.surfaceContainerHex
+        else -> null
+    }
+}
+
+private fun remapForegroundForDarkMode(
+    rgb: CssRgbColor,
+    palette: DarkModeEmailPalette,
+): String? {
+    if (rgb.alpha < 0.15f) return null
+    val lum = rgb.relativeLuminance
+    if (lum >= 0.38) return null
+    return if (rgb.saturation < 0.28) {
+        if (lum < 0.14) palette.onSurfaceHex else palette.onSurfaceVariantHex
+    } else {
+        // Lighten dark saturated text (e.g. #0000EE links, #003366 headings) while keeping hue.
+        val mix = 0.54
+        val nr = (rgb.r + (255 - rgb.r) * mix).roundToInt().coerceIn(0, 255)
+        val ng = (rgb.g + (255 - rgb.g) * mix).roundToInt().coerceIn(0, 255)
+        val nb = (rgb.b + (255 - rgb.b) * mix).roundToInt().coerceIn(0, 255)
+        String.format(Locale.US, "#%02X%02X%02X", nr, ng, nb)
+    }
+}
+
+private fun remapBorderForDarkMode(
+    rgb: CssRgbColor,
+    palette: DarkModeEmailPalette,
+): String? {
+    if (rgb.alpha < 0.15f || rgb.saturation >= 0.25) return null
+    val lum = rgb.relativeLuminance
+    return if (lum > 0.78 || lum < 0.10) palette.outlineHex else null
 }
 
 private fun clampHorizontalBoxShorthand(

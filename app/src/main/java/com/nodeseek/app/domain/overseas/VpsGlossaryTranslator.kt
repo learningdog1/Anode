@@ -300,10 +300,24 @@ object VpsGlossaryTranslator {
         return translated
     }
 
+    // Protects ALL-CAPS English pronoun "US" after verbs/prepositions ("JOIN US", "CONTACT US", "WITH US")
+    // so it is never mistranslated into "美国" while "US VPS" / "US & EU" still translate accurately.
+    private val ALL_CAPS_PRONOUN_US_REGEX = Regex(
+        """\b(?:JOIN|CONTACT|WITH|FOLLOW|TRY|ASK|EMAIL|FOR|ABOUT|TELL|REACH|VISIT|TRUST|CHOOSE|PING|MESSAGE|CALL|FIND|LIKE|RATE|LET|GIVE|SEND|SHOW|HELP|AGAINST|BETWEEN|NEAR|UNDER|OVER)\s+US\b""",
+    )
+
     private fun applyGlossaryRules(input: String): String {
-        var current = input
+        val protectedPronouns = ArrayList<String>()
+        var current = ALL_CAPS_PRONOUN_US_REGEX.replace(input) { match ->
+            val idx = protectedPronouns.size
+            protectedPronouns += match.value
+            "⟪us_$idx⟫"
+        }
         OFFLINE_PHRASE_RULES.forEach { rule ->
             current = rule.regex.replace(current, rule.replacement)
+        }
+        protectedPronouns.forEachIndexed { idx, original ->
+            current = current.replace("⟪us_$idx⟫", original)
         }
         return current
             .replace(Regex("""[ \t]{2,}"""), " ")

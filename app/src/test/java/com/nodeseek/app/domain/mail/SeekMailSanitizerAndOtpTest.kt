@@ -371,4 +371,73 @@ class SeekMailSanitizerAndOtpTest {
         assertNull(SeekMailHtmlSanitizer.parseScoreDetails("{not-valid-json"))
         assertNull(SeekMailHtmlSanitizer.parseScoreDetails("[]"))
     }
+
+    @Test
+    fun `VerificationCodeExtractor rejects prices, ports, hex literals, order IDs, and bridged copyright years while accepting bracketed and segmented OTPs`() {
+        // Hardened false-positive rejections
+        assertNull(
+            VerificationCodeExtractor.resolveCode(
+                serverCode = null,
+                subject = "Server ready",
+                bodyText = "Connect via 10.0.0.1:8080 or localhost:3000 with key 0xdeadbeef",
+            ),
+        )
+        assertNull(
+            VerificationCodeExtractor.resolveCode(
+                serverCode = null,
+                subject = "Order confirmation",
+                bodyText = "Your verification order #482910 total is \$2026 USD (1999.00元), port: 8080",
+            ),
+        )
+        // Bridged subject OTP cue + body copyright year must NEVER leak "2026"
+        assertNull(
+            VerificationCodeExtractor.resolveCode(
+                serverCode = null,
+                subject = "Your verification code",
+                bodyText = "2026 Copyright Acme Inc. All rights reserved.",
+            ),
+        )
+
+        // Bracketed / quoted CN & EN direct labels and segmented OTPs
+        assertEquals(
+            "482910",
+            VerificationCodeExtractor.resolveCode(
+                serverCode = null,
+                subject = "安全验证",
+                bodyText = "您的验证码为【482910】，5分钟内有效。",
+            ),
+        )
+        assertEquals(
+            "739204",
+            VerificationCodeExtractor.resolveCode(
+                serverCode = null,
+                subject = "登录确认",
+                bodyText = "验证码：「739204」",
+            ),
+        )
+        assertEquals(
+            "482910",
+            VerificationCodeExtractor.resolveCode(
+                serverCode = null,
+                subject = "Security",
+                bodyText = """Your verification code is "482910".""",
+            ),
+        )
+        assertEquals(
+            "482910",
+            VerificationCodeExtractor.resolveCode(
+                serverCode = null,
+                subject = "Google Verification",
+                bodyText = "Your verification code is G-482910",
+            ),
+        )
+        assertEquals(
+            "482910",
+            VerificationCodeExtractor.resolveCode(
+                serverCode = null,
+                subject = "Sign-in code",
+                bodyText = "Enter 482-910 to verify your login.",
+            ),
+        )
+    }
 }

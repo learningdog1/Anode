@@ -241,6 +241,21 @@ class StockPageAnalyzer(
         customOutOfStockKeyword: String = "",
         checkedAtEpochMillis: Long = clockMillis(),
     ): StockAnalysisResult {
+        if (isCloudflareChallenge(httpStatusCode, "", html)) {
+            return StockAnalysisResult(
+                rawUrl = rawUrl,
+                resolvedOrderUrl = resolvedOrderUrl,
+                finalUrl = finalUrl,
+                httpStatusCode = httpStatusCode,
+                panelType = detectPanelFromUrls(resolvedOrderUrl, finalUrl),
+                stockStatus = RestockStockStatus.CHECK_ERROR,
+                matchedSignal = "触发 Cloudflare 安全验证",
+                errorMessage = "站点触发 Cloudflare 验证 (HTTP $httpStatusCode)，可在补货设置中配置 FlareSolverr 自动突破",
+                isTransientNetworkError = false,
+                checkedAtEpochMillis = checkedAtEpochMillis,
+            )
+        }
+
         val doc = Jsoup.parse(html, finalUrl.ifBlank { resolvedOrderUrl })
         val panelType = detectPanelType(
             resolvedUrl = resolvedOrderUrl,
@@ -270,8 +285,8 @@ class StockPageAnalyzer(
             detectedTitle = detectedTitle,
             detectedPriceHint = detectedPriceHint,
             matchedSignal = evaluation.signal,
-            errorMessage = null,
-            isTransientNetworkError = false,
+            errorMessage = evaluation.errorMessage,
+            isTransientNetworkError = evaluation.isTransientError,
             checkedAtEpochMillis = checkedAtEpochMillis,
         )
     }
@@ -482,6 +497,8 @@ class StockPageAnalyzer(
     private data class StockEvaluation(
         val status: RestockStockStatus,
         val signal: String,
+        val errorMessage: String? = null,
+        val isTransientError: Boolean = false,
     )
 
     private fun evaluateStockStatus(
@@ -534,7 +551,7 @@ class StockPageAnalyzer(
         }
 
         // ------------------------------------------------------------------
-        // 2. Final URL Redirect Check (e.g. WHMCS redirect to outofstock)
+        // 2. Final URL Redirect, Login Wall, Soft-404 & Maintenance Guards
         // ------------------------------------------------------------------
         val finalUrlLower = finalUrl.lowercase()
         if (finalUrlLower.contains("outofstock") || finalUrlLower.contains("out-of-stock")) {
@@ -542,6 +559,12 @@ class StockPageAnalyzer(
                 status = RestockStockStatus.OUT_OF_STOCK,
                 signal = "页面已跳转至缺货提示链接",
             )
+        }
+
+        detectLoginWall(finalUrlLower, cleanedDoc)?.let { return it }
+        detectSoftNotFoundOrMaintenance(cleanedDoc)?.let { return it }
+        detectWhmcsRedirectAwayFromProduct(panelType, resolvedUrl, finalUrl, cleanedDoc, fullVisibleText)?.let {
+            return it
         }
 
         // Narrow scope to main product container when present to avoid navbar/footer noise.
@@ -553,6 +576,7 @@ class StockPageAnalyzer(
         // 3. Dedicated OOS Alert / Badge / Element Inspection
         // ------------------------------------------------------------------
         val oosAlertSignal = findOutOfStockElementSignal(focusRoot)
+            ?: if (focusRoot !== cleanedDoc.body()) findTopLevelOosBannerSignal(cleanedDoc.body()) else null
         if (oosAlertSignal != null) {
             return StockEvaluation(
                 status = RestockStockStatus.OUT_OF_STOCK,
@@ -753,6 +777,127 @@ class StockPageAnalyzer(
         return null
     }
 
+    private fun findTopLevelOosBannerSignal(body: Element?): String? {
+        if (body == null) return null
+        val banners = body.select(".alert-danger, .errorbox")
+        for (el in banners) {
+            if (isElementHidden(el)) continue
+            val text = stripNegatedOutOfStockPhrases(el.text().trim())
+            if (text.isEmpty() || text.length > 300) continue
+            val oosKw = findFirstOutOfStockKeyword(text)
+            if (oosKw != null) return "页面提示栏命中缺货：$oosKw"
+            val count = extractExplicitStockCount(text)
+            if (count != null && count.count == 0) return "库存提示为 0（${count.rawPhrase}）"
+        }
+        return null
+    }
+
+    private fun detectLoginWall(
+        finalUrlLower: String,
+        cleanedDoc: Document,
+    ): StockEvaluation? {
+        val hasProductConfig = cleanedDoc.selectFirst(
+            "#frmConfigureProduct, select[name=billingcycle], #inputBillingcycle, #btnCompleteProductConfig",
+        ) != null
+        if (hasProductConfig) return null
+
+        val pathLower = runCatching { URI(finalUrlLower).path?.lowercase().orEmpty() }
+            .getOrDefault(finalUrlLower)
+        val isLoginPath = LOGIN_URL_PATH_REGEX.containsMatchIn(pathLower) ||
+            (pathLower.endsWith("/clientarea.php") && !finalUrlLower.contains("action=product"))
+        val hasPasswordInput = cleanedDoc.selectFirst("input[type=password]") != null
+        val titleAndHeading = buildString {
+            append(cleanedDoc.title()).append(' ')
+            cleanedDoc.select("h1, h2").take(2).forEach { append(it.text()).append(' ') }
+        }.lowercase()
+        val hasLoginHeading = LOGIN_HEADING_REGEX.containsMatchIn(titleAndHeading)
+
+        if ((isLoginPath && (hasPasswordInput || hasLoginHeading)) ||
+            (hasPasswordInput && hasLoginHeading)
+        ) {
+            return StockEvaluation(
+                status = RestockStockStatus.CHECK_ERROR,
+                signal = "需要登录查看库存",
+                errorMessage = "商品页面已跳转至登录页，需要登录商家账号后方可查看库存",
+            )
+        }
+        return null
+    }
+
+    private fun detectSoftNotFoundOrMaintenance(cleanedDoc: Document): StockEvaluation? {
+        val hasProductConfig = cleanedDoc.selectFirst(
+            "#frmConfigureProduct, select[name=billingcycle], #inputBillingcycle, #btnCompleteProductConfig",
+        ) != null
+        if (hasProductConfig) return null
+
+        val titleAndHeadings = buildString {
+            append(cleanedDoc.title()).append('\n')
+            cleanedDoc.select("h1, h2, .alert-danger, .errorbox").take(4).forEach {
+                if (!isElementHidden(it)) {
+                    append(it.text()).append('\n')
+                }
+            }
+        }
+        if (MAINTENANCE_REGEX.containsMatchIn(titleAndHeadings)) {
+            return StockEvaluation(
+                status = RestockStockStatus.CHECK_ERROR,
+                signal = "商家站点维护中",
+                errorMessage = "商家站点当前处于维护状态，稍后将自动重试",
+                isTransientError = true,
+            )
+        }
+        if (DISCONTINUED_PRODUCT_REGEX.containsMatchIn(titleAndHeadings)) {
+            return StockEvaluation(
+                status = RestockStockStatus.OUT_OF_STOCK,
+                signal = "商品已下架或停售",
+            )
+        }
+        if (SOFT_NOT_FOUND_REGEX.containsMatchIn(titleAndHeadings)) {
+            return StockEvaluation(
+                status = RestockStockStatus.CHECK_ERROR,
+                signal = "商品页面不存在 (404)",
+                errorMessage = "商品链接可能已失效或产品不存在，请核对监控链接",
+            )
+        }
+        return null
+    }
+
+    private fun detectWhmcsRedirectAwayFromProduct(
+        panelType: MerchantPanelType,
+        resolvedUrl: String,
+        finalUrl: String,
+        cleanedDoc: Document,
+        fullVisibleText: String,
+    ): StockEvaluation? {
+        if (panelType != MerchantPanelType.WHMCS) return null
+        val resolvedLower = resolvedUrl.lowercase()
+        val finalLower = finalUrl.lowercase()
+        if (!WHMCS_PID_QUERY_REGEX.containsMatchIn(resolvedLower)) return null
+        if (resolvedLower == finalLower) return null
+        if (WHMCS_PID_QUERY_REGEX.containsMatchIn(finalLower) || finalLower.contains("confproduct")) {
+            return null
+        }
+        val hasConfigForm = cleanedDoc.selectFirst(
+            "#frmConfigureProduct, select[name=billingcycle], #inputBillingcycle, input[name=pid]",
+        ) != null
+        if (hasConfigForm) return null
+
+        if (EMPTY_CART_REGEX.containsMatchIn(fullVisibleText)) {
+            return StockEvaluation(
+                status = RestockStockStatus.OUT_OF_STOCK,
+                signal = "WHMCS 跳转至空购物车（商品可能缺货或已下架）",
+            )
+        }
+        if (finalLower.contains("/cart.php") || finalLower.contains("/store")) {
+            return StockEvaluation(
+                status = RestockStockStatus.CHECK_ERROR,
+                signal = "商品链接已跳转至目录页",
+                errorMessage = "原套餐链接已跳转至商家商品目录页，未定位到指定套餐，已拦截误报",
+            )
+        }
+        return null
+    }
+
     private data class PurchaseCtaInspection(
         val enabledPurchaseButtons: List<String>,
         val disabledPurchaseButtons: List<String>,
@@ -862,11 +1007,18 @@ class StockPageAnalyzer(
     }
 
     private fun isElementHidden(el: Element): Boolean {
-        if (el.hasAttr("hidden")) return true
-        val style = el.attr("style").lowercase().replace(" ", "")
-        if (style.contains("display:none") || style.contains("visibility:hidden")) return true
-        val classes = el.classNames().map { it.lowercase() }
-        return "d-none" in classes || "hidden" in classes || "sr-only" in classes
+        var current: Element? = el
+        var depth = 0
+        while (current != null && depth < 16) {
+            if (current.hasAttr("hidden")) return true
+            val style = current.attr("style").lowercase().replace(" ", "")
+            if (style.contains("display:none") || style.contains("visibility:hidden")) return true
+            val classes = current.classNames().map { it.lowercase() }
+            if ("d-none" in classes || "hidden" in classes || "sr-only" in classes) return true
+            current = current.parent()
+            depth++
+        }
+        return false
     }
 
     internal fun detectPanelType(
@@ -1033,16 +1185,21 @@ class StockPageAnalyzer(
     )
 
     private fun extractExplicitStockCount(text: String): StockCountMatch? {
+        var firstPositive: StockCountMatch? = null
         for (regex in STOCK_COUNT_REGEXES) {
-            val match = regex.find(text)
-            if (match != null) {
+            for (match in regex.findAll(text)) {
                 val number = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }?.toIntOrNull()
-                if (number != null) {
-                    return StockCountMatch(count = number, rawPhrase = match.value.trim())
+                    ?: continue
+                val candidate = StockCountMatch(count = number, rawPhrase = match.value.trim())
+                if (number == 0) {
+                    return candidate
+                }
+                if (firstPositive == null) {
+                    firstPositive = candidate
                 }
             }
         }
-        return null
+        return firstPositive
     }
 
     private fun findFirstOutOfStockKeyword(text: String): String? {
@@ -1097,14 +1254,38 @@ class StockPageAnalyzer(
         val lower = body.lowercase()
         val hasStrongInterstitialMarker = lower.contains("cdn-cgi/challenge-platform") ||
             lower.contains("attention required! | cloudflare") ||
-            lower.contains("<title>just a moment...</title>")
+            lower.contains("<title>just a moment...</title>") ||
+            lower.contains("<title>请稍候…</title>") ||
+            lower.contains("<title>请稍候...</title>") ||
+            lower.contains("_cf_chl_opt") ||
+            lower.contains("id=\"challenge-running\"") ||
+            lower.contains("id='challenge-running'") ||
+            lower.contains("checking if the site connection is secure") ||
+            lower.contains("enable javascript and cookies to continue") ||
+            (lower.contains("ddos-guard") && (lower.contains("checking your browser") || lower.contains("check.ddos-guard.net")))
+        val hasStandaloneTurnstileGate = (lower.contains("cf-turnstile") || lower.contains("challenges.cloudflare.com/turnstile")) &&
+            !lower.contains("frmconfigureproduct") &&
+            !lower.contains("name=\"billingcycle\"") &&
+            !lower.contains("name='billingcycle'") &&
+            !lower.contains("btn-order-now") &&
+            (
+                lower.contains("verify you are human") ||
+                    lower.contains("just a moment") ||
+                    lower.contains("请稍候") ||
+                    lower.contains("security check") ||
+                    lower.contains("安全验证") ||
+                    lower.contains("ray id")
+                )
         if (statusCode == 200) {
-            return hasStrongInterstitialMarker
+            return hasStrongInterstitialMarker || hasStandaloneTurnstileGate
         }
-        if (statusCode != 403 && statusCode != 503) return false
+        if (statusCode != 403 && statusCode != 503 && statusCode != 429) return false
         return hasStrongInterstitialMarker ||
+            hasStandaloneTurnstileGate ||
             lower.contains("just a moment...") ||
-            lower.contains("cf-turnstile")
+            lower.contains("请稍候") ||
+            lower.contains("cf-turnstile") ||
+            lower.contains("verify you are human")
     }
 
     private fun readBoundedBody(response: okhttp3.Response): String {
@@ -1130,14 +1311,46 @@ class StockPageAnalyzer(
             option = RegexOption.IGNORE_CASE,
         )
 
+        private val LOGIN_URL_PATH_REGEX = Regex(
+            """/(?:login|dologin\.php|signin|sign-in|auth/login|user/login)(?:[/?#]|$)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val LOGIN_HEADING_REGEX = Regex(
+            """\b(?:sign\s+in|log\s*in|client\s+login|member\s+login|authentication\s+required)\b|会员登录|用户登录|账号登录|请先登录""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val MAINTENANCE_REGEX = Regex(
+            """\b(?:site\s+maintenance|under\s+maintenance|scheduled\s+maintenance|down\s+for\s+maintenance)\b|系统维护中|站点维护中|正在维护""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val DISCONTINUED_PRODUCT_REGEX = Regex(
+            """\b(?:product\s+(?:is\s+)?(?:discontinued|unavailable|no\s+longer\s+available))\b|商品已下架|产品已下架|已停售""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val SOFT_NOT_FOUND_REGEX = Regex(
+            """\b(?:404\s+not\s+found|page\s+not\s+found|product\s+not\s+found|invalid\s+product|product\s+does\s+not\s+exist|we\s+couldn['’]t\s+find)\b|商品不存在|产品不存在|页面不存在""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val WHMCS_PID_QUERY_REGEX = Regex("""[?&]pid=\d+""", RegexOption.IGNORE_CASE)
+        private val EMPTY_CART_REGEX = Regex(
+            """your\s+shopping\s+cart\s+is\s+empty|shopping\s+cart\s+is\s+empty|购物车为空|购物车是空的""",
+            RegexOption.IGNORE_CASE,
+        )
+
         private val STOCK_COUNT_REGEXES = listOf(
-            Regex("""\b(\d+)\s*(?:available|in\s+stock|left\s+in\s+stock|units?\s+available)\b""", RegexOption.IGNORE_CASE),
+            Regex(
+                """(?<![/\d.])\b(\d+)\s*(?:available|in\s+stock|left\s+in\s+stock|units?\s+available)\b(?!\s*(?:support|hours?|days?|months?|years?|ips?|ipv[46]|snapshots?|backups?|locations?|regions?|zones?|gb|tb|mb|gbps|mbps|cores?|vcpu))""",
+                RegexOption.IGNORE_CASE,
+            ),
             Regex("""(?:available|stock|qty|quantity)\s*[:：]\s*(\d+)\b""", RegexOption.IGNORE_CASE),
             // Explicit Chinese stock prefixes (库存/可用库存/剩余库存/可售) exclude non-stock units like 天/元/GB/%
             Regex("""(?:可用库存|剩余库存|库存|可售)\s*[:：]?\s*(\d+)(?!\s*(?:天|日|小时|时|分|分钟|秒|周|月|年|元|块|刀|美元|美金|港币|港元|欧元|英镑|日元|CNY|USD|EUR|GBP|GB|TB|MB|KB|GiB|TiB|MiB|G|M|T|%|次|张|折))\s*(?:台|件|个|份|席|名额)?""", RegexOption.IGNORE_CASE),
             // Generic "剩余/仅剩" must carry an explicit inventory unit (台/件/份/席/名额) and not be preceded by coupon/balance/traffic terms
             Regex("""(?<!余额|优惠券|折扣券|代金券|活动|倒计时|流量|带宽|时间|天数|免费备份)(?:剩余|仅剩)\s*[:：]?\s*(\d+)\s*(?:台|件|份|席|名额)(?!\s*(?:天|日|小时|元|GB|TB|MB|%|次|张))"""),
-            Regex("""(?<![.\d%])(\d+)\s*(?:台|件|个|份|席|名额)?\s*(?:可用|可售)"""),
+            Regex(
+                """(?<![.\d%/])(\d+)\s*(?:台|件|个|份|席|名额)?\s*(?:可用|可售)(?!\s*(?:区|区域|地区|ip|ipv4|ipv6|快照|备份|节点|机房|端口|内存|硬盘|带宽|流量|线|线路|地址|核心|cpu|gb|tb|mb))""",
+                RegexOption.IGNORE_CASE,
+            ),
         )
 
         private val OUT_OF_STOCK_KEYWORDS = listOf(

@@ -427,4 +427,39 @@ class AlertForwarderImplTest {
             zeroB8NonZeroPrefixLoopResult.errorMessage?.contains("Blocked non-public alert target host") == true,
         )
     }
+
+    @Test
+    fun `AlertForwarderImpl detects Bark HTTP 200 JSON business error codes cleanly`() = runTest {
+        val store = AlertForwardingStore(
+            storeFile = File(tempDir, "bark_err.json"),
+            secretCipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey()),
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler),
+        )
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/push" -> MockResponse().setResponseCode(200)
+                    .setBody("""{"code":400,"message":"failed to get device token"}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val forwarder = AlertForwarderImpl(
+            store = store,
+            baseHttpClient = OkHttpClient(),
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler),
+        )
+        forwarder.updateConfig {
+            AlertForwardingConfig(
+                enabled = true,
+                bark = BarkForwardConfig(
+                    enabled = true,
+                    serverUrl = server.url("/push").toString(),
+                    deviceKey = "invalid_key",
+                ),
+            )
+        }
+        val result = forwarder.sendTestAlert().single()
+        assertFalse("Bark code=400 on HTTP 200 must report failure", result.success)
+        assertEquals(200, result.httpStatus)
+        assertEquals("failed to get device token", result.errorMessage)
+    }
 }
