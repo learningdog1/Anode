@@ -170,6 +170,11 @@ class InviteAndRulingsViewModel(
     private var inviteLoadJob: Job? = null
     private var inviteMoreJob: Job? = null
     private var inviteBuyJob: Job? = null
+    private var rulingGeneration = 0L
+    private var rulingsLoadJob: Job? = null
+    private var rulingsMoreJob: Job? = null
+    private var rulingDetailGeneration = 0L
+    private var rulingDetailJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -465,31 +470,60 @@ class InviteAndRulingsViewModel(
     fun loadRulingsInitial(force: Boolean = true) {
         if (!force && (rulingsLoadedOnce || _uiState.value.isLoadingRulings)) return
         val search = _uiState.value.activeRulingSearch.takeIf { it.isNotBlank() }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingRulings = true, rulingsError = null) }
-            repository.listModerationRulings(page = 1, search = search).fold(
-                onSuccess = { page ->
-                    rulingsLoadedOnce = true
+        rulingGeneration += 1L
+        val gen = rulingGeneration
+        rulingsLoadJob?.cancel()
+        rulingsMoreJob?.cancel()
+        rulingsMoreJob = null
+        rulingsLoadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingRulings = true,
+                    isLoadingMoreRulings = false,
+                    rulingsError = null,
+                )
+            }
+            try {
+                repository.listModerationRulings(page = 1, search = search).fold(
+                    onSuccess = { page ->
+                        if (gen != rulingGeneration) return@fold
+                        rulingsLoadedOnce = true
+                        _uiState.update { cur ->
+                            if (gen != rulingGeneration) {
+                                cur
+                            } else {
+                                cur.copy(
+                                    isLoadingRulings = false,
+                                    rulings = page.items,
+                                    rulingsTotalCount = page.totalCount,
+                                    rulingsPage = page.currentPage,
+                                    rulingsHasNextPage = page.hasNextPage && page.items.isNotEmpty(),
+                                    rulingsError = null,
+                                )
+                            }
+                        }
+                    },
+                    onFailure = { err ->
+                        if (gen != rulingGeneration) return@fold
+                        _uiState.update { cur ->
+                            if (gen != rulingGeneration) {
+                                cur
+                            } else {
+                                cur.copy(
+                                    isLoadingRulings = false,
+                                    rulingsError = err.message?.takeIf { it.isNotBlank() } ?: "获取小黑屋裁决失败",
+                                )
+                            }
+                        }
+                    },
+                )
+            } finally {
+                if (gen == rulingGeneration) {
                     _uiState.update { cur ->
-                        cur.copy(
-                            isLoadingRulings = false,
-                            rulings = page.items,
-                            rulingsTotalCount = page.totalCount,
-                            rulingsPage = page.currentPage,
-                            rulingsHasNextPage = page.hasNextPage,
-                            rulingsError = null,
-                        )
+                        if (cur.isLoadingRulings) cur.copy(isLoadingRulings = false) else cur
                     }
-                },
-                onFailure = { err ->
-                    _uiState.update { cur ->
-                        cur.copy(
-                            isLoadingRulings = false,
-                            rulingsError = err.message?.takeIf { it.isNotBlank() } ?: "获取小黑屋裁决失败",
-                        )
-                    }
-                },
-            )
+                }
+            }
         }
     }
 
@@ -498,29 +532,52 @@ class InviteAndRulingsViewModel(
         if (state.isLoadingRulings || state.isLoadingMoreRulings || !state.rulingsHasNextPage) return
         val nextPage = state.rulingsPage + 1
         val search = state.activeRulingSearch.takeIf { it.isNotBlank() }
-        viewModelScope.launch {
+        val gen = rulingGeneration
+        rulingsMoreJob?.cancel()
+        rulingsMoreJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMoreRulings = true) }
-            repository.listModerationRulings(page = nextPage, search = search).fold(
-                onSuccess = { page ->
+            try {
+                repository.listModerationRulings(page = nextPage, search = search).fold(
+                    onSuccess = { page ->
+                        if (gen != rulingGeneration) return@fold
+                        _uiState.update { cur ->
+                            if (gen != rulingGeneration) {
+                                cur
+                            } else {
+                                val merged = (cur.rulings + page.items).distinctBy { it.id }
+                                val addedNewItems = merged.size > cur.rulings.size
+                                cur.copy(
+                                    isLoadingMoreRulings = false,
+                                    rulings = merged,
+                                    rulingsTotalCount = maxOf(cur.rulingsTotalCount, page.totalCount),
+                                    rulingsPage = page.currentPage,
+                                    rulingsHasNextPage = page.hasNextPage &&
+                                        page.items.isNotEmpty() &&
+                                        addedNewItems,
+                                )
+                            }
+                        }
+                    },
+                    onFailure = { err ->
+                        if (gen != rulingGeneration) return@fold
+                        _uiState.update { it.copy(isLoadingMoreRulings = false) }
+                        _events.tryEmit(err.message?.takeIf { it.isNotBlank() } ?: "加载更多裁决记录失败")
+                    },
+                )
+            } finally {
+                if (gen == rulingGeneration) {
                     _uiState.update { cur ->
-                        cur.copy(
-                            isLoadingMoreRulings = false,
-                            rulings = (cur.rulings + page.items).distinctBy { it.id },
-                            rulingsTotalCount = maxOf(cur.rulingsTotalCount, page.totalCount),
-                            rulingsPage = page.currentPage,
-                            rulingsHasNextPage = page.hasNextPage,
-                        )
+                        if (cur.isLoadingMoreRulings) cur.copy(isLoadingMoreRulings = false) else cur
                     }
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(isLoadingMoreRulings = false) }
-                    _events.tryEmit(err.message?.takeIf { it.isNotBlank() } ?: "加载更多裁决记录失败")
-                },
-            )
+                }
+            }
         }
     }
 
     fun openRulingDetail(ruling: ModerationRuling) {
+        rulingDetailGeneration += 1L
+        val detailGen = rulingDetailGeneration
+        rulingDetailJob?.cancel()
         _uiState.update {
             it.copy(
                 selectedRulingDetail = ruling,
@@ -528,30 +585,51 @@ class InviteAndRulingsViewModel(
                 rulingDetailError = null,
             )
         }
-        viewModelScope.launch {
-            repository.getModerationRulingDetail(ruling.id).fold(
-                onSuccess = { detail ->
-                    _uiState.update {
-                        it.copy(
-                            selectedRulingDetail = detail,
-                            isLoadingRulingDetail = false,
-                            rulingDetailError = null,
-                        )
+        rulingDetailJob = viewModelScope.launch {
+            try {
+                repository.getModerationRulingDetail(ruling.id).fold(
+                    onSuccess = { detail ->
+                        if (detailGen != rulingDetailGeneration) return@fold
+                        _uiState.update { cur ->
+                            if (detailGen != rulingDetailGeneration || cur.selectedRulingDetail == null) {
+                                cur
+                            } else {
+                                cur.copy(
+                                    selectedRulingDetail = detail,
+                                    isLoadingRulingDetail = false,
+                                    rulingDetailError = null,
+                                )
+                            }
+                        }
+                    },
+                    onFailure = { err ->
+                        if (detailGen != rulingDetailGeneration) return@fold
+                        _uiState.update { cur ->
+                            if (detailGen != rulingDetailGeneration || cur.selectedRulingDetail == null) {
+                                cur
+                            } else {
+                                cur.copy(
+                                    isLoadingRulingDetail = false,
+                                    rulingDetailError = err.message?.takeIf { it.isNotBlank() } ?: "加载裁决详情失败",
+                                )
+                            }
+                        }
+                    },
+                )
+            } finally {
+                if (detailGen == rulingDetailGeneration) {
+                    _uiState.update { cur ->
+                        if (cur.isLoadingRulingDetail) cur.copy(isLoadingRulingDetail = false) else cur
                     }
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            isLoadingRulingDetail = false,
-                            rulingDetailError = err.message?.takeIf { it.isNotBlank() } ?: "加载裁决详情失败",
-                        )
-                    }
-                },
-            )
+                }
+            }
         }
     }
 
     fun dismissRulingDetail() {
+        rulingDetailGeneration += 1L
+        rulingDetailJob?.cancel()
+        rulingDetailJob = null
         _uiState.update {
             it.copy(
                 selectedRulingDetail = null,

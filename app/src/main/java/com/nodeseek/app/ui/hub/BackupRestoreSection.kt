@@ -158,6 +158,10 @@ internal class BackupRestoreViewModel(
         _uiState.update { it.copy(pendingRestore = null) }
     }
 
+    fun reportUiError(message: String) {
+        _events.trySend(message)
+    }
+
     fun exportToUri(
         appContext: Context,
         uri: Uri,
@@ -408,7 +412,11 @@ fun BackupRestoreSettingsSection(
                 enabled = !isBusy,
                 isPrimaryAccent = true,
                 onClick = {
-                    createDocumentLauncher.launch(BackupFileNaming.createDefaultFileName())
+                    runCatching {
+                        createDocumentLauncher.launch(BackupFileNaming.createDefaultFileName())
+                    }.onFailure {
+                        viewModel.reportUiError("无法打开系统文件保存器，请检查设备文件管理应用是否可用")
+                    }
                 },
             )
 
@@ -502,7 +510,11 @@ fun BackupRestoreSettingsSection(
                 enabled = !isBusy,
                 isPrimaryAccent = false,
                 onClick = {
-                    openDocumentLauncher.launch(arrayOf("application/json", "*/*"))
+                    runCatching {
+                        openDocumentLauncher.launch(arrayOf("application/json", "*/*"))
+                    }.onFailure {
+                        viewModel.reportUiError("无法打开系统文件选择器，请检查设备文件管理应用是否可用")
+                    }
                 },
             )
 

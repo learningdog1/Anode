@@ -118,7 +118,8 @@ class AppUpdateManagerImpl(
         if (!launchCheckTriggered.compareAndSet(false, true)) return
         externalScope.launch {
             cleanupInstalledOrStaleApks()
-            if (!settingsRepository.settings.value.autoCheckUpdates) {
+            val loadedSettings = settingsRepository.awaitLoadedSettings()
+            if (!loadedSettings.autoCheckUpdates) {
                 hydrateStateFromDiskCache()
                 return@launch
             }
@@ -127,7 +128,7 @@ class AppUpdateManagerImpl(
     }
 
     override suspend fun checkForUpdates(manual: Boolean): UpdateCheckResult = checkMutex.withLock {
-        val settings = settingsRepository.settings.value
+        val settings = settingsRepository.awaitLoadedSettings()
         val now = nowMillisProvider()
 
         val diskPayload = ensureDiskLoaded()

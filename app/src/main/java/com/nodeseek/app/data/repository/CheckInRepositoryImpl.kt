@@ -34,11 +34,17 @@ class CheckInRepositoryImpl(
         val status: CheckInStatus,
     )
 
-    private val boardMutex = Mutex()
+    private data class InFlightPageOne(
+        val uid: Long,
+        val generation: Long,
+        val deferred: CompletableDeferred<Result<CheckInStatus>>,
+    )
+
+    private val checkInMutex = Mutex()
     private val cacheLock = Any()
     private var cacheGeneration: Long = 0L
     private var cachedPageOne: CachedPageOne? = null
-    private var inFlightPageOne: CompletableDeferred<Result<CheckInStatus>>? = null
+    private var inFlightPageOne: InFlightPageOne? = null
 
     private val _checkInStatus = MutableStateFlow<CheckInStatus?>(null)
     override val checkInStatus: StateFlow<CheckInStatus?> = _checkInStatus.asStateFlow()
@@ -47,6 +53,7 @@ class CheckInRepositoryImpl(
         synchronized(cacheLock) {
             cacheGeneration += 1L
             cachedPageOne = null
+            inFlightPageOne = null
             _checkInStatus.value = null
         }
     }
@@ -74,24 +81,22 @@ class CheckInRepositoryImpl(
             }
         }
 
-        val deferred: CompletableDeferred<Result<CheckInStatus>>
+        val myInFlight: InFlightPageOne
         val isOwner: Boolean
         val startGeneration: Long
-        boardMutex.withLock {
-            val (validCache, currentGen) = synchronized(cacheLock) {
-                val existingCache = cachedPageOne
-                if (existingCache != null &&
-                    (existingCache.uid != uid || existingCache.beijingDate != todayBeijing)
-                ) {
-                    cachedPageOne = null
-                    _checkInStatus.value = null
-                }
-                if (uid <= 0L) {
-                    _checkInStatus.value = null
-                }
-                cachedPageOne to cacheGeneration
+        synchronized(cacheLock) {
+            val existingCache = cachedPageOne
+            if (existingCache != null &&
+                (existingCache.uid != uid || existingCache.beijingDate != todayBeijing)
+            ) {
+                cachedPageOne = null
+                _checkInStatus.value = null
             }
-            startGeneration = currentGen
+            if (uid <= 0L) {
+                _checkInStatus.value = null
+            }
+            val validCache = cachedPageOne
+            startGeneration = cacheGeneration
 
             if (!forceRefresh &&
                 validCache != null &&
@@ -99,31 +104,32 @@ class CheckInRepositoryImpl(
                 validCache.beijingDate == todayBeijing &&
                 (now - validCache.fetchedAtMillis) in 0L until PAGE_ONE_CACHE_TTL_MS
             ) {
-                if (uid > 0L) {
-                    synchronized(cacheLock) {
-                        if (cacheGeneration == startGeneration &&
-                            (sessionRepository.sessionState.value?.uid ?: 0L) == uid
-                        ) {
-                            _checkInStatus.value = validCache.status
-                        }
-                    }
+                if (uid > 0L && (sessionRepository.sessionState.value?.uid ?: 0L) == uid) {
+                    _checkInStatus.value = validCache.status
                 }
                 return Result.success(validCache.status)
             }
 
             val existingInFlight = inFlightPageOne
-            if (existingInFlight != null) {
-                deferred = existingInFlight
+            if (existingInFlight != null &&
+                existingInFlight.uid == uid &&
+                existingInFlight.generation == startGeneration
+            ) {
+                myInFlight = existingInFlight
                 isOwner = false
             } else {
-                deferred = CompletableDeferred()
-                inFlightPageOne = deferred
+                myInFlight = InFlightPageOne(
+                    uid = uid,
+                    generation = startGeneration,
+                    deferred = CompletableDeferred(),
+                )
+                inFlightPageOne = myInFlight
                 isOwner = true
             }
         }
 
         if (!isOwner) {
-            return deferred.await()
+            return myInFlight.deferred.await()
         }
 
         return try {
@@ -131,17 +137,18 @@ class CheckInRepositoryImpl(
                 val board = apiClientProvider().getAttendanceBoard(1)
                 val fetchedAt = clockMillis()
                 val liveUid = sessionRepository.sessionState.value?.uid ?: 0L
+                val parseUid = if (uid > 0L) uid else liveUid
                 val resolvedDate = currentBeijingDate(fetchedAt)
                 board.toDomainStatus(
                     page = 1,
-                    currentUid = liveUid,
+                    currentUid = parseUid,
                     todayBeijing = resolvedDate,
                     actionMessage = null,
                 ).also { status ->
                     synchronized(cacheLock) {
                         val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
                         val sessionStillMatches = cacheGeneration == startGeneration &&
-                            currentLiveUid == liveUid &&
+                            currentLiveUid == parseUid &&
                             (uid <= 0L || currentLiveUid == uid)
                         if (sessionStillMatches) {
                             cachedPageOne = CachedPageOne(
@@ -155,17 +162,17 @@ class CheckInRepositoryImpl(
                     }
                 }
             }
-            deferred.complete(result)
+            myInFlight.deferred.complete(result)
             result
         } catch (c: CancellationException) {
-            deferred.cancel(c)
+            myInFlight.deferred.cancel(c)
             throw c
         } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
+            myInFlight.deferred.completeExceptionally(t)
             throw t
         } finally {
-            boardMutex.withLock {
-                if (inFlightPageOne === deferred) {
+            synchronized(cacheLock) {
+                if (inFlightPageOne === myInFlight) {
                     inFlightPageOne = null
                 }
             }
@@ -173,98 +180,127 @@ class CheckInRepositoryImpl(
     }
 
     override suspend fun checkIn(randomReward: Boolean): Result<CheckInStatus> =
-        runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
-            val startGeneration = synchronized(cacheLock) {
-                cachedPageOne = null
-                cacheGeneration
-            }
-            val uid = sessionRepository.sessionState.value?.uid ?: 0L
+        checkInMutex.withLock {
+            runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
+                val startGeneration = synchronized(cacheLock) {
+                    cacheGeneration += 1L
+                    cachedPageOne = null
+                    inFlightPageOne = null
+                    cacheGeneration
+                }
+                val uid = sessionRepository.sessionState.value?.uid ?: 0L
 
-            val actionResp = try {
-                apiClientProvider().checkIn(random = randomReward)
-            } catch (apiErr: NodeSeekApiException) {
-                if (isAlreadyCheckedInMessage(apiErr.serverMessage) ||
-                    isAlreadyCheckedInMessage(apiErr.message)
-                ) {
-                    val syncedBoard = apiClientProvider().getAttendanceBoard(page = 1)
-                    val fetchedAt = clockMillis()
-                    val resolvedDate = currentBeijingDate(fetchedAt)
-                    val liveUid = sessionRepository.sessionState.value?.uid ?: 0L
-                    val syncedStatus = syncedBoard.toDomainStatus(
-                        page = 1,
-                        currentUid = liveUid,
-                        todayBeijing = resolvedDate,
-                        actionMessage = apiErr.serverMessage ?: apiErr.message,
-                        fallbackGain = extractGainFromMessage(apiErr.serverMessage ?: apiErr.message),
-                        assumeCheckedIn = liveUid > 0L || uid <= 0L,
-                    )
-                    synchronized(cacheLock) {
-                        val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
-                        if (cacheGeneration == startGeneration && currentLiveUid > 0L && (uid <= 0L || currentLiveUid == uid)) {
-                            cachedPageOne = CachedPageOne(
-                                uid = currentLiveUid,
-                                beijingDate = resolvedDate,
-                                fetchedAtMillis = fetchedAt,
-                                status = syncedStatus,
+                val actionResp = try {
+                    apiClientProvider().checkIn(random = randomReward)
+                } catch (apiErr: NodeSeekApiException) {
+                    if (isAlreadyCheckedInMessage(apiErr.serverMessage) ||
+                        isAlreadyCheckedInMessage(apiErr.message)
+                    ) {
+                        val syncedBoard = runSuspendCatching {
+                            apiClientProvider().getAttendanceBoard(page = 1)
+                        }.getOrNull()
+                        val fetchedAt = clockMillis()
+                        val resolvedDate = currentBeijingDate(fetchedAt)
+                        val liveUid = sessionRepository.sessionState.value?.uid ?: 0L
+                        val parseUid = if (uid > 0L) uid else liveUid
+                        val actionMsg = apiErr.serverMessage ?: apiErr.message
+                        val fallbackGain = extractGainFromMessage(actionMsg)
+                        val syncedStatus = if (syncedBoard != null) {
+                            syncedBoard.toDomainStatus(
+                                page = 1,
+                                currentUid = parseUid,
+                                todayBeijing = resolvedDate,
+                                actionMessage = actionMsg,
+                                fallbackGain = fallbackGain,
+                                assumeCheckedIn = parseUid > 0L || uid <= 0L,
                             )
-                            _checkInStatus.value = syncedStatus
+                        } else {
+                            CheckInStatus(
+                                hasCheckedInToday = true,
+                                todayGain = fallbackGain,
+                                todayOrder = null,
+                                totalCheckedInUsers = 0,
+                                leaderboard = emptyList(),
+                                hasNextPage = false,
+                                message = actionMsg?.takeIf { it.isNotBlank() } ?: "今日已完成签到",
+                            )
                         }
+                        synchronized(cacheLock) {
+                            val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
+                            val sessionStillMatches = cacheGeneration == startGeneration &&
+                                (uid <= 0L || currentLiveUid == uid)
+                            if (sessionStillMatches && (currentLiveUid > 0L || (uid <= 0L && syncedStatus.hasCheckedInToday))) {
+                                cachedPageOne = CachedPageOne(
+                                    uid = currentLiveUid,
+                                    beijingDate = resolvedDate,
+                                    fetchedAtMillis = fetchedAt,
+                                    status = syncedStatus,
+                                )
+                                _checkInStatus.value = syncedStatus
+                            }
+                        }
+                        return@runDomainCatching syncedStatus
                     }
-                    return@runDomainCatching syncedStatus
+                    throw apiErr
                 }
-                throw apiErr
-            }
 
-            actionResp.current?.let { updatedBalance ->
-                val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
-                if (currentLiveUid > 0L && (uid <= 0L || currentLiveUid == uid)) {
-                    sessionRepository.updateCoinBalance(updatedBalance)
+                actionResp.current?.let { updatedBalance ->
+                    val canUpdateBalance = synchronized(cacheLock) {
+                        val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
+                        cacheGeneration == startGeneration &&
+                            currentLiveUid > 0L &&
+                            (uid <= 0L || currentLiveUid == uid)
+                    }
+                    if (canUpdateBalance) {
+                        sessionRepository.updateCoinBalance(updatedBalance)
+                    }
                 }
-            }
-            val refreshedBoard = runSuspendCatching {
-                apiClientProvider().getAttendanceBoard(page = 1)
-            }.getOrNull()
+                val refreshedBoard = runSuspendCatching {
+                    apiClientProvider().getAttendanceBoard(page = 1)
+                }.getOrNull()
 
-            val fallbackGain = actionResp.gain ?: extractGainFromMessage(actionResp.message)
-            val fetchedAt = clockMillis()
-            val resolvedDate = currentBeijingDate(fetchedAt)
-            val liveUid = sessionRepository.sessionState.value?.uid ?: 0L
+                val fallbackGain = actionResp.gain ?: extractGainFromMessage(actionResp.message)
+                val fetchedAt = clockMillis()
+                val resolvedDate = currentBeijingDate(fetchedAt)
+                val liveUid = sessionRepository.sessionState.value?.uid ?: 0L
+                val parseUid = if (uid > 0L) uid else liveUid
 
-            val resultStatus = if (refreshedBoard != null) {
-                refreshedBoard.toDomainStatus(
-                    page = 1,
-                    currentUid = liveUid,
-                    todayBeijing = resolvedDate,
-                    actionMessage = actionResp.message,
-                    fallbackGain = fallbackGain,
-                    assumeCheckedIn = liveUid > 0L || uid <= 0L,
-                )
-            } else {
-                CheckInStatus(
-                    hasCheckedInToday = true,
-                    todayGain = fallbackGain,
-                    todayOrder = null,
-                    totalCheckedInUsers = 0,
-                    leaderboard = emptyList(),
-                    hasNextPage = false,
-                    message = actionResp.message,
-                )
-            }
-            synchronized(cacheLock) {
-                val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
-                val sessionStillMatches = cacheGeneration == startGeneration &&
-                    (uid <= 0L || currentLiveUid == uid)
-                if (sessionStillMatches && (currentLiveUid > 0L || (uid <= 0L && resultStatus.hasCheckedInToday))) {
-                    cachedPageOne = CachedPageOne(
-                        uid = currentLiveUid,
-                        beijingDate = resolvedDate,
-                        fetchedAtMillis = fetchedAt,
-                        status = resultStatus,
+                val resultStatus = if (refreshedBoard != null) {
+                    refreshedBoard.toDomainStatus(
+                        page = 1,
+                        currentUid = parseUid,
+                        todayBeijing = resolvedDate,
+                        actionMessage = actionResp.message,
+                        fallbackGain = fallbackGain,
+                        assumeCheckedIn = parseUid > 0L || uid <= 0L,
                     )
-                    _checkInStatus.value = resultStatus
+                } else {
+                    CheckInStatus(
+                        hasCheckedInToday = true,
+                        todayGain = fallbackGain,
+                        todayOrder = null,
+                        totalCheckedInUsers = 0,
+                        leaderboard = emptyList(),
+                        hasNextPage = false,
+                        message = actionResp.message,
+                    )
                 }
+                synchronized(cacheLock) {
+                    val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
+                    val sessionStillMatches = cacheGeneration == startGeneration &&
+                        (uid <= 0L || currentLiveUid == uid)
+                    if (sessionStillMatches && (currentLiveUid > 0L || (uid <= 0L && resultStatus.hasCheckedInToday))) {
+                        cachedPageOne = CachedPageOne(
+                            uid = currentLiveUid,
+                            beijingDate = resolvedDate,
+                            fetchedAtMillis = fetchedAt,
+                            status = resultStatus,
+                        )
+                        _checkInStatus.value = resultStatus
+                    }
+                }
+                resultStatus
             }
-            resultStatus
         }
 
     override suspend fun getDailyProgress(): Result<DailyQuotaProgress> =
@@ -359,10 +395,16 @@ class CheckInRepositoryImpl(
 
         internal fun isAlreadyCheckedInMessage(msg: String?): Boolean {
             if (msg.isNullOrBlank()) return false
+            val lower = msg.lowercase()
             return msg.contains("已完成签到") ||
                 msg.contains("已签到") ||
+                msg.contains("已经签到") ||
+                msg.contains("今天已签") ||
+                msg.contains("今日已签") ||
                 msg.contains("重复签到") ||
-                (msg.contains("签到") && msg.contains("重复"))
+                (msg.contains("签到") && (msg.contains("重复") || msg.contains("已经"))) ||
+                (lower.contains("already") &&
+                    (lower.contains("check") || lower.contains("sign") || lower.contains("attend")))
         }
 
         internal fun extractGainFromMessage(msg: String?): Int? {

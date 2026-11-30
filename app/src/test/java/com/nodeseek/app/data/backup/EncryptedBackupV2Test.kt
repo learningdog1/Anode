@@ -2,6 +2,7 @@ package com.nodeseek.app.data.backup
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.nodeseek.app.data.activity.ActivityPreferencesStore
+import com.nodeseek.app.data.alerts.AlertForwardingStore
 import com.nodeseek.app.data.fleet.FleetRepositoryImpl
 import com.nodeseek.app.data.local.BookmarkEntity
 import com.nodeseek.app.data.local.DataStoreBlockedUsersCache
@@ -306,6 +307,10 @@ class EncryptedBackupV2Test {
             cacheFile = File(dir, "fx_cache.json"),
             nowMillisProvider = clockMillis,
         )
+        val alertForwardingStore = AlertForwardingStore(
+            storeFile = File(dir, "alert_forwarding_store.json"),
+            secretCipher = SoftwareSettingsSecretCipher.loadOrCreateFromFile(File(dir, ".alert_sw.key")),
+        )
 
         val journalFile = File(dir, FileBackupRestoreJournalStore.DEFAULT_JOURNAL_FILE_NAME)
         val journalStore: BackupRestoreJournalStore = journalStoreOverride ?: FileBackupRestoreJournalStore(
@@ -388,6 +393,7 @@ class EncryptedBackupV2Test {
                     officialTradeRepository = officialTradeRepository,
                     netBenchHistoryStore = netBenchHistoryStore,
                     exchangeRateRepository = exchangeRateRepository,
+                    alertForwardingStore = alertForwardingStore,
                 ),
                 backupCryptoV2 = cryptoV2,
             )
@@ -1137,4 +1143,117 @@ class EncryptedBackupV2Test {
         assertEquals("ntk_pre_crash_key_123", stack.officialTradeRepository.exportApiKeyForBackup())
         assertFalse(stack.journalFile.exists())
     }
+
+    @Test
+    fun `AlertForwardingStore round-trips via encrypted v2, merges cleanly, validates URLs, rolls back, and tolerates UTF-8 BOM`() =
+        runBlocking {
+            val source = FullTestStack("alerts_source", tempDir, ioScope, server)
+            val target = FullTestStack("alerts_target", tempDir, ioScope, server)
+            val passphrase = "AlertBackupPass!2026"
+
+            source.alertForwardingStore.updateConfig {
+                com.nodeseek.app.domain.alerts.AlertForwardingConfig(
+                    enabled = true,
+                    enabledEvents = setOf(
+                        com.nodeseek.app.domain.alerts.AlertEventCategory.RADAR_HIT,
+                        com.nodeseek.app.domain.alerts.AlertEventCategory.RESTOCK_AVAILABLE,
+                    ),
+                    telegram = com.nodeseek.app.domain.alerts.TelegramForwardConfig(
+                        enabled = true,
+                        botToken = "123456:TG_SUPER_SECRET_TOKEN",
+                        chatId = "-100998877",
+                        disableNotification = true,
+                    ),
+                    bark = com.nodeseek.app.domain.alerts.BarkForwardConfig(
+                        enabled = true,
+                        serverUrl = "https://bark.example.com",
+                        deviceKey = "BARK_SECRET_KEY_99",
+                        group = "AnodeAlerts",
+                    ),
+                    webhook = com.nodeseek.app.domain.alerts.WebhookForwardConfig(
+                        enabled = true,
+                        url = "https://hooks.example.com/anode",
+                        secretHeaderName = "X-Custom-Auth",
+                        secretValue = "WEBHOOK_SECRET_88",
+                        customHeaders = mapOf("X-Env" to "prod"),
+                    ),
+                )
+            }
+
+            val exported = source.backupManager.exportEncryptedFullBackup(passphrase).getOrThrow()
+            assertFalse(exported.rawEnvelopeJson.contains("TG_SUPER_SECRET_TOKEN"))
+            assertFalse(exported.rawEnvelopeJson.contains("BARK_SECRET_KEY_99"))
+            assertFalse(exported.rawEnvelopeJson.contains("WEBHOOK_SECRET_88"))
+
+            // UTF-8 BOM prefix is accepted transparently
+            val bomEnvelope = "\uFEFF" + exported.rawEnvelopeJson
+            assertTrue(target.backupManager.isEncryptedBackupEnvelope(bomEnvelope))
+            val preview = target.backupManager.inspectEncryptedFullBackup(bomEnvelope, passphrase).getOrThrow()
+            assertEquals(3, preview.alertForwardingChannelCount)
+
+            // Pre-seed target with a local custom header, then MERGE
+            target.alertForwardingStore.updateConfig {
+                com.nodeseek.app.domain.alerts.AlertForwardingConfig(
+                    enabled = false,
+                    webhook = com.nodeseek.app.domain.alerts.WebhookForwardConfig(
+                        enabled = false,
+                        url = "https://old.example.com/hook",
+                        customHeaders = mapOf("X-Local" to "keep-me"),
+                    ),
+                )
+            }
+            val merged = target.backupManager.restoreEncryptedFullBackup(
+                rawContent = bomEnvelope,
+                passphrase = passphrase,
+                strategy = RestoreStrategy.MERGE,
+            ).getOrThrow()
+            assertEquals(3, merged.alertForwardingChannelsImported)
+            val restoredAlert = target.alertForwardingStore.ensureLoaded()
+            assertTrue(restoredAlert.enabled)
+            assertEquals("123456:TG_SUPER_SECRET_TOKEN", restoredAlert.telegram.botToken)
+            assertEquals("BARK_SECRET_KEY_99", restoredAlert.bark.deviceKey)
+            assertEquals("https://hooks.example.com/anode", restoredAlert.webhook.url)
+            assertEquals("prod", restoredAlert.webhook.customHeaders["X-Env"])
+            assertEquals("keep-me", restoredAlert.webhook.customHeaders["X-Local"])
+
+            // v1 plaintext backup with UTF-8 BOM also parses cleanly
+            val v1Raw = "\uFEFF" + source.backupManager.exportBackupJson(includeApiKeys = false).getOrThrow()
+            assertTrue(target.backupManager.inspectBackup(v1Raw).isSuccess)
+
+            // MERGE from an older v2 bundle with empty alertForwarding must NOT wipe local channels
+            val emptyAlertSource = FullTestStack("empty_alerts_source", tempDir, ioScope, server)
+            val emptyExport = emptyAlertSource.backupManager.exportEncryptedFullBackup(passphrase).getOrThrow()
+            target.backupManager.restoreEncryptedFullBackup(
+                rawContent = emptyExport.rawEnvelopeJson,
+                passphrase = passphrase,
+                strategy = RestoreStrategy.MERGE,
+            ).getOrThrow()
+            val afterEmptyMerge = target.alertForwardingStore.ensureLoaded()
+            assertTrue(afterEmptyMerge.enabled)
+            assertEquals("123456:TG_SUPER_SECRET_TOKEN", afterEmptyMerge.telegram.botToken)
+
+            // Invalid webhook URL inside v2 payload is rejected upfront before mutating local stores
+            val badBundle = exported.bundle.copy(
+                alertForwarding = exported.bundle.alertForwarding.copy(
+                    webhook = exported.bundle.alertForwarding.webhook.copy(url = "javascript:alert(1)"),
+                ),
+            )
+            val crypto = BackupCryptoV2()
+            val badEnv = crypto.encodeEnvelope(
+                crypto.encrypt(
+                    kotlinx.serialization.json.Json { encodeDefaults = true }.encodeToString(
+                        com.nodeseek.app.domain.backup.NodePulseFullBackupBundle.serializer(),
+                        badBundle,
+                    ),
+                    passphrase,
+                ),
+            )
+            val badResult = target.backupManager.restoreEncryptedFullBackup(
+                rawContent = badEnv,
+                passphrase = passphrase,
+                strategy = RestoreStrategy.OVERWRITE,
+            )
+            assertTrue(badResult.isFailure)
+            assertEquals("123456:TG_SUPER_SECRET_TOKEN", target.alertForwardingStore.ensureLoaded().telegram.botToken)
+        }
 }

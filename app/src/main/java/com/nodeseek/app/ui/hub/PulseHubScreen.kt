@@ -448,7 +448,7 @@ fun PulseHubScreen(
         WebViewSessionSheet(
             onDismiss = {
                 showInternalWebViewSheet = false
-                viewModel.cancelPendingAddAccountIfUnauthenticated()
+                viewModel.onInternalWebViewDismissed()
             },
             onSessionVerified = {
                 showInternalWebViewSheet = false
@@ -1432,6 +1432,8 @@ internal fun HubEmptyPlaceholderCard(
     title: String,
     subtitle: String,
     modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
 ) {
     val isDark = NodePulseThemeTokens.isDark
 
@@ -1478,6 +1480,33 @@ internal fun HubEmptyPlaceholderCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
+        if (!actionLabel.isNullOrBlank() && onAction != null) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = if (isDark) 0.55f else 0.72f))
+                    .border(
+                        width = 0.8.dp,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.32f),
+                        shape = CircleShape,
+                    )
+                    .pulseBouncyClickable(
+                        pressedScale = NodePulseMotion.chipPressScale,
+                        role = Role.Button,
+                        onClick = onAction,
+                    )
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
     }
 }
 

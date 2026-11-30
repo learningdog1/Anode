@@ -124,6 +124,8 @@ data class CreditAnalyticsLoadResult(
     val firstPage: CreditLedgerPage,
     val fetchedEntries: List<CreditLedgerEntry>,
     val analytics: CreditAnalytics30d,
+    val lastFetchedPage: Int = firstPage.currentPage,
+    val hasMorePages: Boolean = firstPage.hasNextPage,
 )
 
 enum class InvitePaymentMethod(val apiValue: String, val label: String) {
@@ -195,38 +197,66 @@ object CreditLedgerAnalytics {
     private const val MAX_LEVEL: Int = 6
     private val BEIJING_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
     private val SQL_DATE_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+    private val SQL_DATE_MINUTE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+    private val ISO_DATE_MINUTE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm")
+    private val COMPACT_OFFSET_REGEX = Regex("""([+-]\d{2})(\d{2})$""")
 
     fun parseLedgerTimestampMillis(raw: String?): Long? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
 
+        // Normalize slash date prefixes ("yyyy/MM/dd...") and compact numeric offsets ("+0800" -> "+08:00")
+        val slashNormalized = if (trimmed.length >= 10 && trimmed[4] == '/' && trimmed[7] == '/') {
+            trimmed.take(10).replace('/', '-') + trimmed.substring(10)
+        } else {
+            trimmed
+        }
+        val offsetNormalized = COMPACT_OFFSET_REGEX.replace(slashNormalized, "$1:$2")
+        val isoOffsetCandidate = if (offsetNormalized.length > 10 && offsetNormalized[10] == ' ') {
+            offsetNormalized.substring(0, 10) + "T" + offsetNormalized.substring(11).replace(" +", "+").replace(" -", "-")
+        } else {
+            offsetNormalized
+        }
+
         // 1. ISO-8601 instant with Z
-        runCatching { Instant.parse(trimmed).toEpochMilli() }.getOrNull()?.let { return it }
+        runCatching { Instant.parse(isoOffsetCandidate).toEpochMilli() }.getOrNull()?.let { return it }
 
-        // 2. ISO-8601 with explicit offset
-        runCatching { OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }.getOrNull()?.let { return it }
+        // 2. ISO-8601 with explicit offset (including normalized "+0800" -> "+08:00")
+        runCatching { OffsetDateTime.parse(isoOffsetCandidate).toInstant().toEpochMilli() }.getOrNull()?.let { return it }
 
-        // 3. SQL Beijing-time string "yyyy-MM-dd HH:mm:ss[.SSS]"
-        val normalizedSql = trimmed.substringBefore('.')
+        // 3. SQL Beijing-time string "yyyy-MM-dd HH:mm:ss[.SSS]" or "yyyy-MM-dd HH:mm"
+        val normalizedSql = slashNormalized.substringBefore('.').trim()
         runCatching {
             LocalDateTime.parse(normalizedSql, SQL_DATE_TIME_FORMATTER)
                 .atZone(BEIJING_ZONE)
                 .toInstant()
                 .toEpochMilli()
         }.getOrNull()?.let { return it }
+        runCatching {
+            LocalDateTime.parse(normalizedSql, SQL_DATE_MINUTE_FORMATTER)
+                .atZone(BEIJING_ZONE)
+                .toInstant()
+                .toEpochMilli()
+        }.getOrNull()?.let { return it }
 
-        // 4. LocalDateTime ISO ("yyyy-MM-ddTHH:mm:ss")
+        // 4. LocalDateTime ISO ("yyyy-MM-ddTHH:mm:ss" or "yyyy-MM-ddTHH:mm")
         runCatching {
             LocalDateTime.parse(normalizedSql, DateTimeFormatter.ISO_LOCAL_DATE_TIME)
                 .atZone(BEIJING_ZONE)
                 .toInstant()
                 .toEpochMilli()
         }.getOrNull()?.let { return it }
+        runCatching {
+            LocalDateTime.parse(normalizedSql, ISO_DATE_MINUTE_FORMATTER)
+                .atZone(BEIJING_ZONE)
+                .toInstant()
+                .toEpochMilli()
+        }.getOrNull()?.let { return it }
 
-        // 5. Date-only string ("yyyy-MM-dd")
-        if (trimmed.length == 10) {
+        // 5. Date-only string ("yyyy-MM-dd" or "yyyy/MM/dd")
+        if (slashNormalized.length == 10) {
             runCatching {
-                LocalDate.parse(trimmed, DateTimeFormatter.ISO_LOCAL_DATE)
+                LocalDate.parse(slashNormalized, DateTimeFormatter.ISO_LOCAL_DATE)
                     .atStartOfDay(BEIJING_ZONE)
                     .toInstant()
                     .toEpochMilli()
@@ -244,9 +274,9 @@ object CreditLedgerAnalytics {
         }
 
         // Fallback date-only prefix if string had trailing tokens
-        if (trimmed.length > 10 && trimmed[4] == '-' && trimmed[7] == '-') {
+        if (slashNormalized.length > 10 && slashNormalized[4] == '-' && slashNormalized[7] == '-') {
             runCatching {
-                LocalDate.parse(trimmed.take(10), DateTimeFormatter.ISO_LOCAL_DATE)
+                LocalDate.parse(slashNormalized.take(10), DateTimeFormatter.ISO_LOCAL_DATE)
                     .atStartOfDay(BEIJING_ZONE)
                     .toInstant()
                     .toEpochMilli()
@@ -374,7 +404,7 @@ object CreditLedgerAnalytics {
                 etaStatus = UpgradeEtaStatus.INSUFFICIENT_DATA
                 estimatedDaysToNextLevel = null
             }
-            netDailyRate <= 0.0 -> {
+            !netDailyRate.isFinite() || netDailyRate <= 0.0 -> {
                 etaStatus = UpgradeEtaStatus.STAGNANT_OR_DECLINING
                 estimatedDaysToNextLevel = null
             }
@@ -383,7 +413,7 @@ object CreditLedgerAnalytics {
                 estimatedDaysToNextLevel = if (coinsRemaining == 0) {
                     0
                 } else {
-                    ceil(coinsRemaining / netDailyRate).toInt().coerceAtLeast(1)
+                    safeEstimatedDays(coinsRemaining, netDailyRate)
                 }
             }
         }
@@ -405,8 +435,8 @@ object CreditLedgerAnalytics {
             val needed = (required - safeCoins).coerceAtLeast(0)
             val estDays = when {
                 unlocked -> 0
-                windowEntries.isNotEmpty() && netDailyRate > 0.0 ->
-                    ceil(needed / netDailyRate).toInt().coerceAtLeast(1)
+                windowEntries.isNotEmpty() && netDailyRate.isFinite() && netDailyRate > 0.0 ->
+                    safeEstimatedDays(needed, netDailyRate)
                 else -> null
             }
             LevelMilestoneEstimate(
@@ -455,5 +485,13 @@ object CreditLedgerAnalytics {
             levelMilestones = levelMilestones,
             dailyTrendBuckets = dailyTrendBuckets,
         )
+    }
+
+    private fun safeEstimatedDays(coinsNeeded: Int, netDailyRate: Double): Int? {
+        if (coinsNeeded <= 0) return 0
+        if (!netDailyRate.isFinite() || netDailyRate <= 0.0) return null
+        val raw = ceil(coinsNeeded.toDouble() / netDailyRate)
+        if (!raw.isFinite() || raw <= 0.0) return null
+        return raw.coerceAtMost(Int.MAX_VALUE.toDouble()).toInt().coerceAtLeast(1)
     }
 }

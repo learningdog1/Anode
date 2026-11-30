@@ -69,6 +69,8 @@ class CommunityToolsRepositoryImpl(
             val cutoffMillis = nowEpochMillis - safeWindowDays.toLong() * 86_400_000L
 
             var firstPage: CreditLedgerPage? = null
+            var lastFetchedPage = 1
+            var lastPageHasNext = false
             val accumulated = mutableListOf<CreditLedgerEntry>()
             var page = 1
 
@@ -116,6 +118,8 @@ class CommunityToolsRepositoryImpl(
                 if (firstPage == null) {
                     firstPage = pageResult
                 }
+                lastFetchedPage = page
+                lastPageHasNext = hasNext && entries.isNotEmpty()
                 accumulated.addAll(entries)
 
                 val oldestTimestamp = entries.mapNotNull { it.createdAtEpochMillis }.minOrNull()
@@ -131,16 +135,21 @@ class CommunityToolsRepositoryImpl(
                 currentPage = 1,
                 hasNextPage = false,
             )
+            val dedupedAccumulated = accumulated.distinctBy {
+                "${it.createdAtRaw}|${it.change}|${it.balance}|${it.reason}"
+            }
             val analytics = CreditLedgerAnalytics.analyze(
-                entries = accumulated,
+                entries = dedupedAccumulated,
                 currentCoins = currentCoins,
                 nowEpochMillis = nowEpochMillis,
                 windowDays = safeWindowDays,
             )
             CreditAnalyticsLoadResult(
                 firstPage = resolvedFirstPage,
-                fetchedEntries = accumulated,
+                fetchedEntries = dedupedAccumulated,
                 analytics = analytics,
+                lastFetchedPage = lastFetchedPage,
+                hasMorePages = lastPageHasNext,
             )
         }
 

@@ -78,6 +78,7 @@ object AppVersionComparator {
         val preStr = if (dashIndex >= 0) withoutBuild.substring(dashIndex + 1) else ""
 
         if (coreStr.isEmpty()) return null
+        if (dashIndex >= 0 && preStr.isBlank()) return null
         val coreSegments = coreStr.split('.')
         if (coreSegments.any { it.isEmpty() || !it.all(Char::isDigit) }) {
             return null
@@ -89,7 +90,7 @@ object AppVersionComparator {
         val prereleaseSegments = if (preStr.isEmpty()) {
             emptyList()
         } else {
-            preStr.split('.').filter { it.isNotEmpty() }
+            preStr.split('.', '-').filter { it.isNotEmpty() }
         }
         return ParsedVersion(
             core = coreNumbers,
@@ -110,7 +111,38 @@ object AppVersionComparator {
             // Numeric identifiers always have lower precedence than non-numeric identifiers.
             isNum1 && !isNum2 -> -1
             !isNum1 && isNum2 -> 1
-            else -> id1.compareTo(id2)
+            else -> compareNaturalAlphanumeric(id1, id2)
         }
+    }
+
+    private fun compareNaturalAlphanumeric(s1: String, s2: String): Int {
+        var i1 = 0
+        var i2 = 0
+        val len1 = s1.length
+        val len2 = s2.length
+        while (i1 < len1 && i2 < len2) {
+            val digit1 = s1[i1].isDigit()
+            val digit2 = s2[i2].isDigit()
+            if (digit1 && digit2) {
+                val start1 = i1
+                while (i1 < len1 && s1[i1].isDigit()) i1++
+                val start2 = i2
+                while (i2 < len2 && s2[i2].isDigit()) i2++
+                val n1 = s1.substring(start1, i1).toBigIntegerOrNull() ?: BigInteger.ZERO
+                val n2 = s2.substring(start2, i2).toBigIntegerOrNull() ?: BigInteger.ZERO
+                val cmp = n1.compareTo(n2)
+                if (cmp != 0) return cmp
+            } else if (!digit1 && !digit2) {
+                val start1 = i1
+                while (i1 < len1 && !s1[i1].isDigit()) i1++
+                val start2 = i2
+                while (i2 < len2 && !s2[i2].isDigit()) i2++
+                val cmp = s1.substring(start1, i1).compareTo(s2.substring(start2, i2), ignoreCase = true)
+                if (cmp != 0) return cmp
+            } else {
+                return if (digit1) -1 else 1
+            }
+        }
+        return (len1 - i1).compareTo(len2 - i2)
     }
 }

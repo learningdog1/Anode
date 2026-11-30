@@ -1,6 +1,7 @@
 package com.nodeseek.app.data.backup
 
 import com.nodeseek.app.data.activity.ActivityPreferencesStore
+import com.nodeseek.app.data.alerts.AlertForwardingStore
 import com.nodeseek.app.data.netbench.NetBenchHistoryStore
 import com.nodeseek.app.data.overseas.OverseasPromoPreferencesStore
 import com.nodeseek.app.data.valuation.ExchangeRateRepository
@@ -32,4 +33,5 @@ data class FullBackupV2Stores(
     val netBenchHistoryStore: NetBenchHistoryStore? = null,
     val exchangeRateRepository: ExchangeRateRepository? = null,
     val benchmarkBaselineRepository: BenchmarkBaselineRepository? = null,
+    val alertForwardingStore: AlertForwardingStore? = null,
 )

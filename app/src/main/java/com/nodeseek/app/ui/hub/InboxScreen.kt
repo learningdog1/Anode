@@ -638,6 +638,7 @@ fun InboxScreen(
                             onOpenTopic(item.topicId, item.floorNumber, item.topicTitle)
                         },
                         onAuthorClick = onOpenUserProfile,
+                        onRetry = { viewModel.refreshAllTabs(silent = false) },
                     )
 
                     InboxTab.MENTIONS -> NotificationListContent(
@@ -653,6 +654,7 @@ fun InboxScreen(
                             onOpenTopic(item.topicId, item.floorNumber, item.topicTitle)
                         },
                         onAuthorClick = onOpenUserProfile,
+                        onRetry = { viewModel.refreshAllTabs(silent = false) },
                     )
 
                     InboxTab.DIRECT_MESSAGES -> DirectMessageThreadListContent(
@@ -667,6 +669,7 @@ fun InboxScreen(
                             onOpenDirectMessage(thread.peerUid, displayName)
                         },
                         onAvatarClick = onOpenUserProfile,
+                        onRetry = { viewModel.refreshAllTabs(silent = false) },
                     )
                 }
             }
@@ -804,6 +807,7 @@ private fun NotificationListContent(
     kindLabel: String,
     onItemClick: (NotificationItem) -> Unit,
     onAuthorClick: (uid: Long, usernameHint: String) -> Unit,
+    onRetry: (() -> Unit)? = null,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -820,6 +824,8 @@ private fun NotificationListContent(
                     icon = emptyIcon,
                     title = if (errorMessage != null) "加载失败" else emptyTitle,
                     subtitle = errorMessage ?: emptySubtitle,
+                    actionLabel = if (errorMessage != null) "重新加载" else null,
+                    onAction = if (errorMessage != null) onRetry else null,
                 )
             }
         } else {
@@ -1006,6 +1012,7 @@ private fun DirectMessageThreadListContent(
     errorMessage: String?,
     onThreadClick: (DirectMessageSummary) -> Unit,
     onAvatarClick: (uid: Long, usernameHint: String) -> Unit,
+    onRetry: (() -> Unit)? = null,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1022,6 +1029,8 @@ private fun DirectMessageThreadListContent(
                     icon = Icons.Rounded.Mail,
                     title = if (errorMessage != null) "加载失败" else "暂无站内私信会话",
                     subtitle = errorMessage ?: "点击右下角按钮搜索成员用户名即可发起一对一私信。",
+                    actionLabel = if (errorMessage != null) "重新加载" else null,
+                    onAction = if (errorMessage != null) onRetry else null,
                 )
             }
         } else {

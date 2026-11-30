@@ -651,13 +651,18 @@ fun NodePulseNavHost(
                         topTopic.topicId != topicId ||
                         topTopic.initialFloor != sanitizedFloor
                     ) {
+                        val replaceSameTopicTop = topTopic != null && topTopic.topicId == topicId
                         navController.navigate(
                             TopicDetailRoute(
                                 topicId = topicId,
                                 initialFloor = sanitizedFloor,
                                 titleHint = titleHint,
                             ),
-                        )
+                        ) {
+                            if (replaceSameTopicTop) {
+                                popUpTo<TopicDetailRoute> { inclusive = true }
+                            }
+                        }
                     }
                 }
             }
@@ -705,13 +710,18 @@ fun NodePulseNavHost(
                             topTopic.topicId != topicId ||
                             topTopic.initialFloor != sanitizedFloor
                         ) {
+                            val replaceSameTopicTop = topTopic != null && topTopic.topicId == topicId
                             navController.navigate(
                                 TopicDetailRoute(
                                     topicId = topicId,
                                     initialFloor = sanitizedFloor,
                                     titleHint = titleHint,
                                 ),
-                            )
+                            ) {
+                                if (replaceSameTopicTop) {
+                                    popUpTo<TopicDetailRoute> { inclusive = true }
+                                }
+                            }
                         }
                     }
                 }
@@ -1045,6 +1055,31 @@ fun NodePulseNavHost(
 
     // Incoming OS / App-Link deep-link handling
     var pendingLuckyDrawSpec by remember { mutableStateOf<LuckyDrawSpec?>(null) }
+    val openCuratedFeed: () -> Unit = remember(selectBoardAndOpenExplore) {
+        {
+            pendingExploreSort = FeedSort.CURATED
+            selectBoardAndOpenExplore("")
+        }
+    }
+    val openCheckInBoard: () -> Unit = remember(navController) {
+        {
+            isDetailPaneMaximized = false
+            navController.navigate(CheckInBoardRoute) {
+                launchSingleTop = true
+            }
+        }
+    }
+    val openInbox: (initialTab: Int) -> Unit = remember(navController) {
+        { initialTab ->
+            isDetailPaneMaximized = false
+            navController.navigate(InboxRoute(initialTab = initialTab.coerceIn(0, 2))) {
+                launchSingleTop = true
+            }
+        }
+    }
+    val openLuckyDrawFromUrl: (NodePulseDeepLink.LuckyDraw) -> Unit = remember {
+        { parsed -> pendingLuckyDrawSpec = parsed.toSpec() }
+    }
     val incomingDeepLinkUri = deepLinkUriFlow?.collectAsStateWithLifecycle()?.value
     LaunchedEffect(incomingDeepLinkUri) {
         val uri = incomingDeepLinkUri ?: return@LaunchedEffect
@@ -1056,24 +1091,19 @@ fun NodePulseNavHost(
                 selectBoardAndOpenExplore(parsed.slug)
             }
             NodePulseDeepLink.CuratedFeed -> {
-                pendingExploreSort = FeedSort.CURATED
-                selectBoardAndOpenExplore("")
+                openCuratedFeed()
             }
             is NodePulseDeepLink.UserSpace -> {
                 navigateToUser(parsed.uid, "")
             }
             NodePulseDeepLink.CheckInBoard -> {
-                navController.navigate(CheckInBoardRoute) {
-                    launchSingleTop = true
-                }
+                openCheckInBoard()
             }
             NodePulseDeepLink.Inbox -> {
-                navController.navigate(InboxRoute(initialTab = 0)) {
-                    launchSingleTop = true
-                }
+                openInbox(0)
             }
             is NodePulseDeepLink.LuckyDraw -> {
-                pendingLuckyDrawSpec = parsed.toSpec()
+                openLuckyDrawFromUrl(parsed)
             }
             null -> Unit
         }
@@ -1591,6 +1621,10 @@ fun NodePulseNavHost(
                     onOpenUserProfile = navigateToUser,
                     onOpenTopic = openTopic,
                     onOpenCategory = selectBoardAndOpenExplore,
+                    onOpenCurated = openCuratedFeed,
+                    onOpenCheckIn = openCheckInBoard,
+                    onOpenInbox = { openInbox(0) },
+                    onOpenLuckyDraw = openLuckyDrawFromUrl,
                 )
             }
 
@@ -1605,6 +1639,10 @@ fun NodePulseNavHost(
                     onOpenDirectMessage = openDirectMessage,
                     onOpenUserProfile = navigateToUser,
                     onOpenCategory = selectBoardAndOpenExplore,
+                    onOpenCurated = openCuratedFeed,
+                    onOpenCheckIn = openCheckInBoard,
+                    onOpenInbox = { openInbox(0) },
+                    onOpenLuckyDraw = openLuckyDrawFromUrl,
                     onOpenInviteAndRulings = openInviteAndRulings,
                     onRequestWebViewAuth = openWebViewAuth,
                 )
@@ -1912,12 +1950,13 @@ fun NodePulseNavHost(
         ) {
             ChallengeVerificationBanner(
                 onVerifyClick = {
-                    val activeTopicRoute = runCatching {
-                        navController.currentBackStackEntry?.toRoute<TopicDetailRoute>()
-                    }.getOrNull()
-                    val activeUserRoute = runCatching {
-                        navController.currentBackStackEntry?.toRoute<UserProfileRoute>()
-                    }.getOrNull()
+                    val currentEntry = navController.currentBackStackEntry
+                    val activeTopicRoute = currentEntry
+                        ?.takeIf { it.destination.hasRoute<TopicDetailRoute>() }
+                        ?.let { entry -> runCatching { entry.toRoute<TopicDetailRoute>() }.getOrNull() }
+                    val activeUserRoute = currentEntry
+                        ?.takeIf { it.destination.hasRoute<UserProfileRoute>() }
+                        ?.let { entry -> runCatching { entry.toRoute<UserProfileRoute>() }.getOrNull() }
                     val targetUrl = when {
                         activeTopicRoute != null && activeTopicRoute.topicId > 0L ->
                             "https://www.nodeseek.com/post-${activeTopicRoute.topicId}-1"
@@ -2082,6 +2121,9 @@ fun NodePulseNavHost(
                 },
                 onSessionVerified = { status ->
                     val composerSlug = pendingComposerSlugAfterAuth
+                    val hadPendingAddAccount = runCatching {
+                        container.multiAccountManager.pendingAddAccountFlow.value
+                    }.getOrDefault(false)
                     pendingComposerSlugAfterAuth = null
                     activeWebViewRequest = null
                     challengeBannerDismissed = false
@@ -2100,6 +2142,10 @@ fun NodePulseNavHost(
                                         initialCategorySlug = composerSlug,
                                     )
                                 )
+                            }
+                        } else if (hadPendingAddAccount && container.sessionRepository.sessionState.value == null) {
+                            runCatching {
+                                container.multiAccountManager.cancelAddAccountIfUnauthenticated()
                             }
                         }
                     }

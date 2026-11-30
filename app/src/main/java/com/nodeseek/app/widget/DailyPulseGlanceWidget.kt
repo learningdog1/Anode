@@ -124,6 +124,7 @@ class CheckInActionCallback : ActionCallback {
             try {
                 val result = container.checkInRepository.checkIn(randomReward = preferRandom)
                 if (result.isSuccess) {
+                    runCatching { container.sessionRepository.refreshSession() }
                     null
                 } else {
                     result.exceptionOrNull()?.message?.trim()?.takeIf { it.isNotEmpty() }

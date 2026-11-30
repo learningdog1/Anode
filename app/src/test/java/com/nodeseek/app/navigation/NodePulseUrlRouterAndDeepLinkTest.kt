@@ -109,4 +109,32 @@ class NodePulseUrlRouterAndDeepLinkTest {
         assertEquals(123L, openedDraw?.postId)
         assertTrue("Native /lucky handler must not invoke external UriHandler", handler.opened.isEmpty())
     }
+
+    @Test
+    fun `DeepLinkParser parses page-less post links, floor anchors, and paginated category URLs`() {
+        assertEquals(
+            NodePulseDeepLink.TopicDetail(topicId = 123L, initialFloor = 0),
+            DeepLinkParser.parseUrl("https://www.nodeseek.com/post-123"),
+        )
+        assertEquals(
+            NodePulseDeepLink.TopicDetail(topicId = 123L, initialFloor = 15),
+            DeepLinkParser.parseUrl("https://nodeseek.com/post-123#15"),
+        )
+        assertEquals(
+            NodePulseDeepLink.TopicDetail(topicId = 123L, initialFloor = 25),
+            DeepLinkParser.parseUrl("https://www.nodeseek.com/post-123-2#25"),
+        )
+        assertEquals(
+            NodePulseDeepLink.TopicDetail(topicId = 123L, initialFloor = 11),
+            DeepLinkParser.parseUrl("https://www.nodeseek.com/post-123-2"),
+        )
+        assertEquals(
+            NodePulseDeepLink.CategoryBoard(slug = "trade"),
+            DeepLinkParser.parseUrl("https://www.nodeseek.com/categories/trade/page-3"),
+        )
+        assertEquals(
+            NodePulseDeepLink.CategoryBoard(slug = ""),
+            DeepLinkParser.parseUrl("https://www.nodeseek.com/categories/all/page-2"),
+        )
+    }
 }

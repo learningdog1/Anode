@@ -60,8 +60,8 @@ sealed interface NodePulseDeepLink {
 object DeepLinkParser {
 
     private val SUPPORTED_HOSTS = setOf("nodeseek.com", "www.nodeseek.com")
-    private val POST_PATH_REGEX = Regex("""^/post-(\d+)-(\d+)(?:\.html)?/?$""", RegexOption.IGNORE_CASE)
-    private val CATEGORY_PATH_REGEX = Regex("""^/categories/([a-zA-Z0-9_-]+)/?$""", RegexOption.IGNORE_CASE)
+    private val POST_PATH_REGEX = Regex("""^/post-(\d+)(?:-(\d+))?(?:\.html)?/?$""", RegexOption.IGNORE_CASE)
+    private val CATEGORY_PATH_REGEX = Regex("""^/categories/([a-zA-Z0-9_-]+)(?:/page-\d+)?/?$""", RegexOption.IGNORE_CASE)
     private val SPACE_PATH_REGEX = Regex("""^/space/(\d+)(?:/.*)?$""", RegexOption.IGNORE_CASE)
     private val FLOOR_FRAGMENT_REGEX = Regex("""^(?:floor-|comment-)?(\d+)$""", RegexOption.IGNORE_CASE)
 
