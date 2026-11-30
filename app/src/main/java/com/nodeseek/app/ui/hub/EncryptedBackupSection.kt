@@ -72,6 +72,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nodeseek.app.domain.backup.BackupManager
 import com.nodeseek.app.domain.backup.EncryptedBackupFileNaming
 import com.nodeseek.app.domain.backup.EncryptedBackupHeader
+import com.nodeseek.app.domain.backup.EncryptedBackupEnvelope
 import com.nodeseek.app.domain.backup.EncryptedBackupPreviewSummary
 import com.nodeseek.app.domain.backup.EncryptedBackupRestoreSummary
 import com.nodeseek.app.domain.backup.RestoreStrategy
@@ -208,6 +209,16 @@ internal class EncryptedBackupViewModel(
         stagedExportPassphrase = null
     }
 
+    fun clearUnlockError() {
+        _uiState.update { cur ->
+            if (cur.unlockErrorMessage != null) cur.copy(unlockErrorMessage = null) else cur
+        }
+    }
+
+    fun reportUiError(message: String) {
+        _events.trySend(message)
+    }
+
     fun exportToUri(
         appContext: Context,
         uri: Uri,
@@ -271,13 +282,23 @@ internal class EncryptedBackupViewModel(
     }
 
     internal fun openUnlockForRawEnvelope(rawContent: String): Boolean {
-        if (!backupManager.isEncryptedBackupEnvelope(rawContent)) {
-            _events.trySend("该文件不是加密完整备份（v2），若为明文 JSON 备份请使用上方「从备份文件恢复」")
+        val cleaned = rawContent.removePrefix("\uFEFF").trim()
+        if (cleaned.isEmpty()) {
+            _events.trySend("备份文件内容为空，请选择有效的 .anodebackup 加密备份文件")
+            return false
+        }
+        if (!backupManager.isEncryptedBackupEnvelope(cleaned)) {
+            val message = if (cleaned.contains(EncryptedBackupEnvelope.FORMAT_MAGIC)) {
+                "加密完整备份文件已损坏或被截断，无法读取文件头"
+            } else {
+                "该文件不是加密完整备份（v2），若为明文 JSON 备份请使用上方「从备份文件恢复」"
+            }
+            _events.trySend(message)
             return false
         }
         _uiState.update {
             it.copy(
-                pendingUnlockRawEnvelope = rawContent,
+                pendingUnlockRawEnvelope = cleaned,
                 unlockErrorMessage = null,
             )
         }
@@ -471,7 +492,7 @@ fun EncryptedBackupSettingsSection(
             EncryptedBackupActionRow(
                 icon = Icons.Rounded.EnhancedEncryption,
                 title = "导出加密完整备份",
-                subtitle = "口令加密导出全部数据：含 v1 核心数据、VPS 账本与探针 Token、补货规则、SSH 保险库（含私钥/密码）、邮箱设置、海外情报/活动偏好与卖家备注",
+                subtitle = "口令加密导出全部数据：含 v1 核心数据、VPS 账本与探针 Token、补货规则、SSH 保险库（含私钥/密码）、邮箱设置、海外情报/活动偏好、告警转发通道、测速基准与卖家备注",
                 actionLabel = if (uiState.isExporting) "加密中" else "导出加密包",
                 loading = uiState.isExporting,
                 enabled = !isBusy,
@@ -496,9 +517,13 @@ fun EncryptedBackupSettingsSection(
                 enabled = !isBusy,
                 isPrimaryAccent = false,
                 onClick = {
-                    openDocumentLauncher.launch(
-                        arrayOf("application/octet-stream", "application/json", "*/*"),
-                    )
+                    runCatching {
+                        openDocumentLauncher.launch(
+                            arrayOf("application/octet-stream", "application/json", "*/*"),
+                        )
+                    }.onFailure {
+                        viewModel.reportUiError("无法打开系统文件选择器，请检查设备文件管理应用是否可用")
+                    }
                 },
             )
         }
@@ -508,7 +533,12 @@ fun EncryptedBackupSettingsSection(
         EncryptedBackupExportPassphraseDialog(
             onConfirmPassphrase = { passphrase ->
                 viewModel.stageExportPassphrase(passphrase)
-                createDocumentLauncher.launch(EncryptedBackupFileNaming.createDefaultFileName())
+                runCatching {
+                    createDocumentLauncher.launch(EncryptedBackupFileNaming.createDefaultFileName())
+                }.onFailure {
+                    viewModel.clearStagedExportPassphrase()
+                    viewModel.reportUiError("无法打开系统文件保存器，请检查设备文件管理应用是否可用")
+                }
             },
             onDismiss = viewModel::dismissExportDialog,
         )
@@ -518,6 +548,7 @@ fun EncryptedBackupSettingsSection(
         EncryptedBackupUnlockDialog(
             isDecrypting = uiState.isDecrypting,
             errorMessage = uiState.unlockErrorMessage,
+            onPassphraseEdited = viewModel::clearUnlockError,
             onUnlock = viewModel::unlockAndInspect,
             onDismiss = viewModel::dismissUnlockDialog,
         )
@@ -744,6 +775,8 @@ private fun EncryptedBackupExportPassphraseDialog(
             )
 
             val displayError = inlineError ?: when {
+                passphrase.isNotEmpty() && passphrase.isBlank() ->
+                    "口令不能仅包含空白字符"
                 passphrase.isNotEmpty() && passphrase.length < EncryptedBackupHeader.MIN_PASSPHRASE_LENGTH ->
                     "还差 ${EncryptedBackupHeader.MIN_PASSPHRASE_LENGTH - passphrase.length} 位（至少 ${EncryptedBackupHeader.MIN_PASSPHRASE_LENGTH} 位）"
                 confirmPassphrase.isNotEmpty() && passphrase != confirmPassphrase ->
@@ -765,6 +798,7 @@ private fun EncryptedBackupExportPassphraseDialog(
 private fun EncryptedBackupUnlockDialog(
     isDecrypting: Boolean,
     errorMessage: String?,
+    onPassphraseEdited: () -> Unit,
     onUnlock: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -803,7 +837,10 @@ private fun EncryptedBackupUnlockDialog(
 
             OutlinedTextField(
                 value = passphrase,
-                onValueChange = { passphrase = it },
+                onValueChange = {
+                    passphrase = it
+                    onPassphraseEdited()
+                },
                 label = { Text("解密口令") },
                 singleLine = true,
                 enabled = !isDecrypting,
@@ -950,8 +987,13 @@ private fun EncryptedBackupRestoreConfirmDialog(
                 )
                 EncryptedPreviewRow(
                     icon = Icons.Rounded.NotificationsActive,
-                    label = "补货监控",
-                    detail = "${summary.restockWatchCount} 条监控规则与轮询配置",
+                    label = "补货监控与外部告警转发",
+                    detail = buildString {
+                        append("${summary.restockWatchCount} 条监控规则与轮询配置")
+                        if (summary.alertForwardingChannelCount > 0) {
+                            append(" · ${summary.alertForwardingChannelCount} 个告警转发通道")
+                        }
+                    },
                 )
                 EncryptedPreviewRow(
                     icon = Icons.Rounded.Mail,
@@ -965,9 +1007,10 @@ private fun EncryptedBackupRestoreConfirmDialog(
                 )
                 EncryptedPreviewRow(
                     icon = Icons.Rounded.Shield,
-                    label = "卖家备注与密钥",
+                    label = "卖家备注、基准与密钥",
                     detail = buildString {
                         append("${summary.sellerNoteCount} 条卖家备注")
+                        if (summary.baselineCount > 0) append(" · ${summary.baselineCount} 条测速基准")
                         if (summary.hasOfficialTradeApiKey) append(" · 含官方交易密钥")
                         if (summary.containsApiKeys) append(" · 含 API 密钥")
                         if (summary.manualFxOverrideCount > 0) append(" · ${summary.manualFxOverrideCount} 项手动汇率")

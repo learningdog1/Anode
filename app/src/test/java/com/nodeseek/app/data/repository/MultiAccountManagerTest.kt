@@ -838,6 +838,59 @@ class MultiAccountManagerTest {
         }
     }
 
+    @Test
+    fun `switchAccount rolls back on UID mismatch, removeAccount clears inactive caches, and signOut clears cross-account caches`() =
+        runTest {
+            val removedUids = mutableListOf<Long>()
+            val customManager = MultiAccountManagerImpl(
+                vault = vault,
+                cookieStore = cookieBridge,
+                sessionRepository = sessionRepository,
+                apiClientProvider = { apiClient },
+                checkInRepository = checkInRepository,
+                bookmarkAndHistoryRepository = bookmarkAndHistoryRepository,
+                forumRepository = forumRepository,
+                externalScope = managerScope,
+                clock = { fakeClock.get() },
+                onAccountRemoved = { removedUid -> removedUids += removedUid },
+            )
+            seedActiveAlice()
+            customManager.initializeAndSyncActiveAccount()
+
+            // Seed mismatched slot: slot uid=3003 carries sess_bob (server resolves uid=2002 != 3003)
+            vault.saveOrUpdateSlot(
+                session = AccountSession(uid = 3003L, username = "Charlie", drumsticks = 100),
+                cookies = listOf(StoredCookieRecord("session", "sess_bob", CookieHostScope.SHARED_DOT_DOMAIN)),
+                status = AccountSlotStatus.READY,
+            )
+
+            val mismatchResult = customManager.switchAccount(3003L)
+            assertTrue(
+                "UID mismatch must fail and roll back cleanly",
+                mismatchResult is com.nodeseek.app.domain.model.AccountSwitchResult.Failure,
+            )
+            assertEquals(1001L, sessionRepository.sessionState.value?.uid)
+            assertEquals(AccountSlotStatus.EXPIRED, vault.getSlot(3003L)?.status)
+            assertEquals(AccountSlotStatus.ACTIVE, vault.getSlot(1001L)?.status)
+
+            // Removing inactive slot 3003 triggers onAccountRemoved(3003L) while keeping Alice active
+            customManager.removeAccount(3003L).getOrThrow()
+            assertEquals(listOf(3003L), removedUids)
+            assertEquals(1001L, sessionRepository.sessionState.value?.uid)
+
+            // Seed check-in & bookmark caches then sign out -> onActiveAccountSignedOut clears caches
+            checkInRepository.getCheckInBoard(page = 1, forceRefresh = true)
+            assertNotNull(checkInRepository.checkInStatus.value)
+            bookmarkAndHistoryRepository.cacheTopicSummaries(
+                listOf(TopicSummary(id = 777L, title = "Cached", categorySlug = "tech", categoryName = "技术", authorName = "Alice")),
+            )
+            assertNotNull(bookmarkAndHistoryRepository.getCachedTopicSummary(777L))
+
+            customManager.onActiveAccountSignedOut(1001L)
+            assertNull(checkInRepository.checkInStatus.value)
+            assertNull(bookmarkAndHistoryRepository.getCachedTopicSummary(777L))
+        }
+
     private class InMemoryWatermarkStore : RadarWatermarkStore {
         private var current = RadarWatermarks()
         override suspend fun getWatermarks(): RadarWatermarks = current

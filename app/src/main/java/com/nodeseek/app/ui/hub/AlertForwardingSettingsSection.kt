@@ -75,6 +75,55 @@ import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
 import com.nodeseek.app.ui.theme.PulseElevation
 import com.nodeseek.app.ui.theme.pulseCard
 import kotlinx.coroutines.launch
+import java.net.URI
+
+internal object AlertForwardingConfigValidator {
+    fun validateTelegram(botToken: String, chatId: String): String? {
+        val token = botToken.trim()
+        val chat = chatId.trim()
+        return when {
+            token.isEmpty() -> "请填写 Telegram Bot Token"
+            !token.contains(':') || token.any { it.isWhitespace() } -> "Bot Token 格式不正确（应为 数字:密钥）"
+            chat.isEmpty() -> "请填写 Chat ID 或频道用户名"
+            chat.any { it.isWhitespace() } -> "Chat ID 不能包含空格"
+            else -> null
+        }
+    }
+
+    fun validateBark(serverUrl: String, deviceKey: String): String? {
+        val effectiveUrl = serverUrl.trim().ifBlank { BarkForwardConfig.DEFAULT_BARK_SERVER_URL }
+        val key = deviceKey.trim()
+        return when {
+            validateHttpUrl(effectiveUrl, "Bark 服务端地址") != null ->
+                validateHttpUrl(effectiveUrl, "Bark 服务端地址")
+            key.isEmpty() -> "请填写 Bark Device Key"
+            key.any { it.isWhitespace() } -> "Device Key 不能包含空格"
+            else -> null
+        }
+    }
+
+    fun validateWebhook(url: String): String? {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return "请填写 Webhook 回调 URL"
+        return validateHttpUrl(trimmed, "Webhook URL")
+    }
+
+    private fun validateHttpUrl(raw: String, label: String): String? {
+        if (raw.any { it.isWhitespace() || it.isISOControl() }) {
+            return "$label 不能包含空格或控制字符"
+        }
+        val uri = runCatching { URI(raw) }.getOrNull()
+            ?: return "$label 格式无效，请输入完整的 http(s):// 地址"
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") {
+            return "$label 仅支持 http:// 或 https:// 协议"
+        }
+        if (uri.host.isNullOrBlank()) {
+            return "$label 缺少有效的域名或主机地址"
+        }
+        return null
+    }
+}
 
 @Composable
 fun AlertForwardingSettingsSection(
@@ -196,10 +245,16 @@ fun AlertForwardingSettingsSection(
                 config = config.telegram,
                 expanded = telegramExpanded,
                 onToggleExpanded = { telegramExpanded = !telegramExpanded },
+                onRequestExpand = { telegramExpanded = true },
                 onSave = { updated ->
                     scope.launch {
                         alertForwarder.updateConfig { it.copy(telegram = updated) }
-                        snackbarHostState.showSnackbar("已保存 Telegram Bot 转发配置")
+                        val hint = when {
+                            !updated.enabled -> "（通道开关未开启）"
+                            !config.enabled -> "（请在上方开启外部推送总开关）"
+                            else -> ""
+                        }
+                        snackbarHostState.showSnackbar("已保存 Telegram Bot 转发配置$hint")
                     }
                 },
             )
@@ -208,10 +263,16 @@ fun AlertForwardingSettingsSection(
                 config = config.bark,
                 expanded = barkExpanded,
                 onToggleExpanded = { barkExpanded = !barkExpanded },
+                onRequestExpand = { barkExpanded = true },
                 onSave = { updated ->
                     scope.launch {
                         alertForwarder.updateConfig { it.copy(bark = updated) }
-                        snackbarHostState.showSnackbar("已保存 Bark 转发配置")
+                        val hint = when {
+                            !updated.enabled -> "（通道开关未开启）"
+                            !config.enabled -> "（请在上方开启外部推送总开关）"
+                            else -> ""
+                        }
+                        snackbarHostState.showSnackbar("已保存 Bark 转发配置$hint")
                     }
                 },
             )
@@ -220,10 +281,16 @@ fun AlertForwardingSettingsSection(
                 config = config.webhook,
                 expanded = webhookExpanded,
                 onToggleExpanded = { webhookExpanded = !webhookExpanded },
+                onRequestExpand = { webhookExpanded = true },
                 onSave = { updated ->
                     scope.launch {
                         alertForwarder.updateConfig { it.copy(webhook = updated) }
-                        snackbarHostState.showSnackbar("已保存 Webhook 转发配置")
+                        val hint = when {
+                            !updated.enabled -> "（通道开关未开启）"
+                            !config.enabled -> "（请在上方开启外部推送总开关）"
+                            else -> ""
+                        }
+                        snackbarHostState.showSnackbar("已保存 Webhook 转发配置$hint")
                     }
                 },
             )
@@ -371,12 +438,14 @@ private fun TelegramChannelEditor(
     config: TelegramForwardConfig,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
+    onRequestExpand: () -> Unit,
     onSave: (TelegramForwardConfig) -> Unit,
 ) {
     var botToken by remember { mutableStateOf(config.botToken) }
     var chatId by remember { mutableStateOf(config.chatId) }
     var silent by remember { mutableStateOf(config.disableNotification) }
     var showToken by remember { mutableStateOf(false) }
+    var validationError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(config) {
         botToken = config.botToken
@@ -402,7 +471,23 @@ private fun TelegramChannelEditor(
             expanded = expanded,
             onToggleExpanded = onToggleExpanded,
             onEnabledChange = { enabled ->
-                onSave(config.copy(enabled = enabled, botToken = botToken.trim(), chatId = chatId.trim(), disableNotification = silent))
+                if (enabled) {
+                    val error = AlertForwardingConfigValidator.validateTelegram(botToken, chatId)
+                    if (error != null) {
+                        validationError = error
+                        onRequestExpand()
+                        return@ChannelAccordionHeader
+                    }
+                }
+                validationError = null
+                onSave(
+                    config.copy(
+                        enabled = enabled,
+                        botToken = botToken.trim(),
+                        chatId = chatId.trim(),
+                        disableNotification = silent,
+                    ),
+                )
             },
         )
 
@@ -417,10 +502,14 @@ private fun TelegramChannelEditor(
             ) {
                 OutlinedTextField(
                     value = botToken,
-                    onValueChange = { botToken = it },
+                    onValueChange = {
+                        botToken = it
+                        validationError = null
+                    },
                     label = { Text("Bot Token") },
                     placeholder = { Text("123456:ABC-DEF...") },
                     singleLine = true,
+                    isError = validationError != null && botToken.trim().let { it.isEmpty() || !it.contains(':') },
                     visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     trailingIcon = {
@@ -435,12 +524,23 @@ private fun TelegramChannelEditor(
                 )
                 OutlinedTextField(
                     value = chatId,
-                    onValueChange = { chatId = it },
+                    onValueChange = {
+                        chatId = it
+                        validationError = null
+                    },
                     label = { Text("Chat ID / 频道用户名") },
                     placeholder = { Text("例如 123456789 或 @my_channel") },
                     singleLine = true,
+                    isError = validationError != null && chatId.trim().isEmpty(),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (validationError != null) {
+                    Text(
+                        text = validationError.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -451,6 +551,12 @@ private fun TelegramChannelEditor(
                 }
                 OutlinedButton(
                     onClick = {
+                        val error = AlertForwardingConfigValidator.validateTelegram(botToken, chatId)
+                        if (error != null) {
+                            validationError = error
+                            return@OutlinedButton
+                        }
+                        validationError = null
                         onSave(
                             config.copy(
                                 botToken = botToken.trim(),
@@ -472,12 +578,14 @@ private fun BarkChannelEditor(
     config: BarkForwardConfig,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
+    onRequestExpand: () -> Unit,
     onSave: (BarkForwardConfig) -> Unit,
 ) {
     var serverUrl by remember { mutableStateOf(config.serverUrl) }
     var deviceKey by remember { mutableStateOf(config.deviceKey) }
     var group by remember { mutableStateOf(config.group) }
     var showKey by remember { mutableStateOf(false) }
+    var validationError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(config) {
         serverUrl = config.serverUrl
@@ -503,6 +611,15 @@ private fun BarkChannelEditor(
             expanded = expanded,
             onToggleExpanded = onToggleExpanded,
             onEnabledChange = { enabled ->
+                if (enabled) {
+                    val error = AlertForwardingConfigValidator.validateBark(serverUrl, deviceKey)
+                    if (error != null) {
+                        validationError = error
+                        onRequestExpand()
+                        return@ChannelAccordionHeader
+                    }
+                }
+                validationError = null
                 onSave(
                     config.copy(
                         enabled = enabled,
@@ -525,18 +642,26 @@ private fun BarkChannelEditor(
             ) {
                 OutlinedTextField(
                     value = serverUrl,
-                    onValueChange = { serverUrl = it },
+                    onValueChange = {
+                        serverUrl = it
+                        validationError = null
+                    },
                     label = { Text("Bark 服务端地址") },
                     placeholder = { Text(BarkForwardConfig.DEFAULT_BARK_SERVER_URL) },
                     singleLine = true,
+                    isError = validationError?.contains("服务端地址") == true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = deviceKey,
-                    onValueChange = { deviceKey = it },
+                    onValueChange = {
+                        deviceKey = it
+                        validationError = null
+                    },
                     label = { Text("Device Key") },
                     singleLine = true,
+                    isError = validationError?.contains("Device Key") == true,
                     visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     trailingIcon = {
@@ -556,8 +681,21 @@ private fun BarkChannelEditor(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (validationError != null) {
+                    Text(
+                        text = validationError.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 OutlinedButton(
                     onClick = {
+                        val error = AlertForwardingConfigValidator.validateBark(serverUrl, deviceKey)
+                        if (error != null) {
+                            validationError = error
+                            return@OutlinedButton
+                        }
+                        validationError = null
                         onSave(
                             config.copy(
                                 serverUrl = serverUrl.trim().ifBlank { BarkForwardConfig.DEFAULT_BARK_SERVER_URL },
@@ -579,12 +717,14 @@ private fun WebhookChannelEditor(
     config: WebhookForwardConfig,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
+    onRequestExpand: () -> Unit,
     onSave: (WebhookForwardConfig) -> Unit,
 ) {
     var url by remember { mutableStateOf(config.url) }
     var secretHeaderName by remember { mutableStateOf(config.secretHeaderName) }
     var secretValue by remember { mutableStateOf(config.secretValue) }
     var showSecret by remember { mutableStateOf(false) }
+    var validationError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(config) {
         url = config.url
@@ -610,6 +750,15 @@ private fun WebhookChannelEditor(
             expanded = expanded,
             onToggleExpanded = onToggleExpanded,
             onEnabledChange = { enabled ->
+                if (enabled) {
+                    val error = AlertForwardingConfigValidator.validateWebhook(url)
+                    if (error != null) {
+                        validationError = error
+                        onRequestExpand()
+                        return@ChannelAccordionHeader
+                    }
+                }
+                validationError = null
                 onSave(
                     config.copy(
                         enabled = enabled,
@@ -632,10 +781,14 @@ private fun WebhookChannelEditor(
             ) {
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { url = it },
+                    onValueChange = {
+                        url = it
+                        validationError = null
+                    },
                     label = { Text("Webhook URL") },
                     placeholder = { Text("https://example.com/hooks/anode") },
                     singleLine = true,
+                    isError = validationError != null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -664,8 +817,21 @@ private fun WebhookChannelEditor(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (validationError != null) {
+                    Text(
+                        text = validationError.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 OutlinedButton(
                     onClick = {
+                        val error = AlertForwardingConfigValidator.validateWebhook(url)
+                        if (error != null) {
+                            validationError = error
+                            return@OutlinedButton
+                        }
+                        validationError = null
                         onSave(
                             config.copy(
                                 url = url.trim(),

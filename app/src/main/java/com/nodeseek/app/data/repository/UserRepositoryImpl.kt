@@ -218,8 +218,16 @@ class UserRepositoryImpl(
             }
         }
 
+    private fun isSessionUnchanged(startUid: Long, startGeneration: Long): Boolean {
+        val currentUid = sessionRepository.sessionState.value?.uid ?: 0L
+        return currentUid == startUid &&
+            sessionRepository.currentSessionGeneration() == startGeneration
+    }
+
     override suspend fun getBlockedUsers(): Result<List<FloorAuthor>> =
         runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
+            val startUid = sessionRepository.sessionState.value?.uid ?: 0L
+            val startGeneration = sessionRepository.currentSessionGeneration()
             val users = apiClientProvider().listBlockedUsers().data.map { blocked ->
                 FloorAuthor(
                     uid = blocked.blockMemberId,
@@ -227,20 +235,30 @@ class UserRepositoryImpl(
                     avatarUrl = avatarUrlForUid(blocked.blockMemberId),
                 )
             }
-            blockedUsersCache?.replaceAll(users)
+            if (isSessionUnchanged(startUid, startGeneration)) {
+                blockedUsersCache?.replaceAll(users)
+            }
             users
         }
 
     override suspend fun blockUserByName(username: String): Result<Unit> =
         runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
+            val startUid = sessionRepository.sessionState.value?.uid ?: 0L
+            val startGeneration = sessionRepository.currentSessionGeneration()
             apiClientProvider().blockUserByName(username)
-            blockedUsersCache?.recordBlockedByName(username)
+            if (isSessionUnchanged(startUid, startGeneration)) {
+                blockedUsersCache?.recordBlockedByName(username)
+            }
         }
 
     override suspend fun unblockUserById(targetUid: Long): Result<Unit> =
         runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
+            val startUid = sessionRepository.sessionState.value?.uid ?: 0L
+            val startGeneration = sessionRepository.currentSessionGeneration()
             apiClientProvider().unblockUserById(targetUid)
-            blockedUsersCache?.removeByUid(targetUid)
+            if (isSessionUnchanged(startUid, startGeneration)) {
+                blockedUsersCache?.removeByUid(targetUid)
+            }
         }
 
     companion object {

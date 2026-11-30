@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -86,6 +87,8 @@ class UserProfileViewModel(
 
     private val internalState = MutableStateFlow(InternalState())
     private var refreshJob: Job? = null
+    private var connectionsJob: Job? = null
+    private var sessionContextGeneration: Long = 0L
 
     private val _events = Channel<String>(Channel.BUFFERED)
     val events = _events.receiveAsFlow()
@@ -147,6 +150,31 @@ class UserProfileViewModel(
 
     init {
         refresh()
+        viewModelScope.launch {
+            container.sessionRepository.sessionState
+                .map { it?.uid ?: 0L }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    sessionContextGeneration += 1L
+                    connectionsJob?.cancel()
+                    internalState.update { state ->
+                        state.copy(
+                            profile = state.profile?.copy(
+                                isFollowedByViewer = null,
+                                isBlockedByViewer = false,
+                            ),
+                            isUpdatingRelation = false,
+                            isSavingProfile = false,
+                            showEditDialog = false,
+                            connectionsDialogTitle = null,
+                            connectionsList = emptyList(),
+                            isLoadingConnections = false,
+                        )
+                    }
+                    refresh()
+                }
+        }
         viewModelScope.launch {
             container.sessionRepository.authVerifiedEpoch
                 .drop(1)
@@ -450,7 +478,9 @@ class UserProfileViewModel(
 
     fun showOwnConnections(following: Boolean) {
         if (container.sessionRepository.sessionState.value?.uid != uid) return
-        viewModelScope.launch {
+        val expectedGeneration = sessionContextGeneration
+        connectionsJob?.cancel()
+        connectionsJob = viewModelScope.launch {
             internalState.update {
                 it.copy(
                     connectionsDialogTitle = if (following) "我的关注" else "我的粉丝",
@@ -460,18 +490,30 @@ class UserProfileViewModel(
             }
             container.userRepository.getConnections(following = following)
                 .onSuccess { users ->
+                    if (sessionContextGeneration != expectedGeneration ||
+                        container.sessionRepository.sessionState.value?.uid != uid
+                    ) {
+                        return@onSuccess
+                    }
                     internalState.update {
                         it.copy(connectionsList = users, isLoadingConnections = false)
                     }
                 }
                 .onFailure {
+                    if (sessionContextGeneration != expectedGeneration) return@onFailure
                     internalState.update { it.copy(isLoadingConnections = false) }
                 }
         }
     }
 
     fun dismissConnectionsDialog() {
-        internalState.update { it.copy(connectionsDialogTitle = null) }
+        connectionsJob?.cancel()
+        internalState.update {
+            it.copy(
+                connectionsDialogTitle = null,
+                isLoadingConnections = false,
+            )
+        }
     }
 
     companion object {

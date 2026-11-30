@@ -14,6 +14,7 @@ import com.nodeseek.app.domain.backup.RestoreStrategy
 import com.nodeseek.app.domain.model.FloorAuthor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -247,5 +248,49 @@ class EncryptedBackupUiTest {
             advanceUntilIdle()
             assertNull(vm.uiState.value.pendingRestore)
             assertFalse(vm.uiState.value.isRestoring)
+        }
+
+    @Test
+    fun `EncryptedBackupViewModel distinguishes corrupted v2 archive from v1 JSON and clears unlock error on edit`() =
+        runTest(testDispatcher) {
+            val strictManager = object : BackupManager {
+                override suspend fun exportBackupJson(includeApiKeys: Boolean) = Result.failure<String>(UnsupportedOperationException())
+                override suspend fun exportBundle(includeApiKeys: Boolean) = Result.failure<NodePulseBackupBundle>(UnsupportedOperationException())
+                override suspend fun exportBackupPayload(includeApiKeys: Boolean) = Result.failure<BackupExportPayload>(UnsupportedOperationException())
+                override suspend fun inspectBackup(rawJson: String) = Result.failure<BackupPreviewSummary>(UnsupportedOperationException())
+                override suspend fun restoreBackup(rawJson: String, strategy: RestoreStrategy) = Result.failure<BackupRestoreSummary>(UnsupportedOperationException())
+                override fun isEncryptedBackupEnvelope(rawContent: String): Boolean =
+                    com.nodeseek.app.data.backup.BackupCryptoV2.isEncryptedEnvelope(rawContent)
+                override suspend fun inspectEncryptedFullBackup(rawContent: String, passphrase: String) =
+                    Result.failure<EncryptedBackupPreviewSummary>(
+                        EncryptedBackupException(
+                            kind = EncryptedBackupErrorKind.WRONG_PASSPHRASE_OR_TAMPERED,
+                            message = "口令错误",
+                        ),
+                    )
+                override suspend fun restoreEncryptedFullBackup(rawContent: String, passphrase: String, strategy: RestoreStrategy) =
+                    Result.failure<EncryptedBackupRestoreSummary>(UnsupportedOperationException())
+            }
+
+            val vm = EncryptedBackupViewModel(strictManager, ioDispatcher = testDispatcher)
+            val events = mutableListOf<String>()
+            val collector = launch { vm.events.collect { events += it } }
+
+            // 1. Truncated/corrupted v2 archive reports corrupted message (not plaintext v1 hint)
+            assertFalse(vm.openUnlockForRawEnvelope("""{"format":"ANODE_ENCRYPTED_BACKUP","header":{"""))
+            advanceUntilIdle()
+            assertTrue(events.last().contains("已损坏或被截断"))
+
+            // 2. BOM-prefixed valid v2 envelope is accepted
+            assertTrue(vm.openUnlockForRawEnvelope("\uFEFF{\"format\":\"ANODE_ENCRYPTED_BACKUP\"}"))
+            vm.unlockAndInspect("wrong")
+            advanceUntilIdle()
+            assertEquals("口令错误", vm.uiState.value.unlockErrorMessage)
+
+            // 3. Editing passphrase clears unlockErrorMessage
+            vm.clearUnlockError()
+            assertNull(vm.uiState.value.unlockErrorMessage)
+
+            collector.cancel()
         }
 }

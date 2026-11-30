@@ -6,7 +6,9 @@ import com.nodeseek.app.data.local.SettingsRepositoryImpl
 import com.nodeseek.app.data.local.normalizeBlockedUserList
 import com.nodeseek.app.data.netbench.NetBenchReportPreferences
 import com.nodeseek.app.data.trust.OfficialTradeKeyStore
+import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.backup.ActivityBackupDto
+import com.nodeseek.app.domain.backup.AlertForwardingBackupDto
 import com.nodeseek.app.domain.backup.AppSettingsBackupDto
 import com.nodeseek.app.domain.backup.BackupExportPayload
 import com.nodeseek.app.domain.backup.BackupManager
@@ -472,6 +474,7 @@ class BackupManagerImpl(
                     manualFxOverrideCount = bundle.valuation.manualFxOverridesToCny.size,
                     targetSyncAccount = currentSignedInTargetAccount(),
                     baselineCount = bundle.benchmarkBaselines.size,
+                    alertForwardingChannelCount = bundle.alertForwarding.configuredChannelCount(),
                 ),
             )
         } catch (ce: CancellationException) {
@@ -556,6 +559,7 @@ class BackupManagerImpl(
             var reachedNetBench = false
             var reachedValuation = false
             var reachedBaselines = false
+            var reachedAlertForwarding = false
 
             val radarResult = try {
                 // ── Core v1 stores ──
@@ -715,6 +719,22 @@ class BackupManagerImpl(
                     )
                 }
 
+                fullBackupStores.alertForwardingStore?.let { store ->
+                    coroutineContext.ensureActive()
+                    reachedAlertForwarding = true
+                    val incomingAlertConfig = bundle.alertForwarding.toDomain()
+                    store.updateConfig { current ->
+                        if (replaceExisting) {
+                            incomingAlertConfig
+                        } else {
+                            mergeAlertForwardingConfig(
+                                current = current,
+                                incoming = incomingAlertConfig,
+                            )
+                        }
+                    }
+                }
+
                 // Commit point: remove the rollback journal now that ALL local stores have succeeded.
                 withContext(NonCancellable) {
                     restoreJournalStore.clear()
@@ -742,6 +762,7 @@ class BackupManagerImpl(
                         rollbackNetBench = reachedNetBench,
                         rollbackValuation = reachedValuation,
                         rollbackBaselines = reachedBaselines,
+                        rollbackAlertForwarding = reachedAlertForwarding,
                         primaryError = t,
                     )
                 }
@@ -796,6 +817,7 @@ class BackupManagerImpl(
                     officialTradeApiKeyImported = bundle.trust.officialTradeApiKey.isNotBlank(),
                     manualFxOverridesImported = bundle.valuation.manualFxOverridesToCny.size,
                     baselinesImported = bundle.benchmarkBaselines.size,
+                    alertForwardingChannelsImported = bundle.alertForwarding.configuredChannelCount(),
                 ),
             )
         }
@@ -923,6 +945,20 @@ class BackupManagerImpl(
             cleanedFxOverrides[currency.code] = rawRate.trim()
         }
 
+        // Validate external alert forwarding URLs upfront BEFORE mutating any local store.
+        val barkUrl = bundle.alertForwarding.bark.serverUrl.trim()
+        if (barkUrl.isNotEmpty() && !isValidHttpUrlForBackup(barkUrl)) {
+            return Result.failure(
+                IllegalArgumentException("备份文件包含无效的 Bark 服务端地址：$barkUrl"),
+            )
+        }
+        val webhookUrl = bundle.alertForwarding.webhook.url.trim()
+        if (webhookUrl.isNotEmpty() && !isValidHttpUrlForBackup(webhookUrl)) {
+            return Result.failure(
+                IllegalArgumentException("备份文件包含无效的 Webhook 回调地址：$webhookUrl"),
+            )
+        }
+
         val normalizedBundle = bundle.copy(
             settings = corePlan.settings,
             trust = bundle.trust.copy(
@@ -981,6 +1017,10 @@ class BackupManagerImpl(
         val benchmarkBaselines = fullBackupStores.benchmarkBaselineRepository
             ?.exportForBackup()
             .orEmpty()
+        val alertForwardingDto = fullBackupStores.alertForwardingStore
+            ?.ensureLoaded()
+            ?.toBackupDto()
+            ?: AlertForwardingBackupDto()
 
         return NodePulseFullBackupBundle(
             schemaVersion = NodePulseFullBackupBundle.CURRENT_SCHEMA_VERSION,
@@ -1023,6 +1063,7 @@ class BackupManagerImpl(
                 manualFxOverridesToCny = manualFxOverrides,
             ),
             benchmarkBaselines = benchmarkBaselines,
+            alertForwarding = alertForwardingDto,
         )
     }
 
@@ -1053,6 +1094,7 @@ class BackupManagerImpl(
         rollbackNetBench: Boolean,
         rollbackValuation: Boolean,
         rollbackBaselines: Boolean = false,
+        rollbackAlertForwarding: Boolean = false,
         primaryError: Throwable?,
     ): Boolean {
         val coreClean = rollbackCoreStoresOnlyLocked(
@@ -1200,6 +1242,16 @@ class BackupManagerImpl(
             }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
         }
 
+        val alertStore = fullBackupStores.alertForwardingStore
+        val alertForwardingClean = if (!rollbackAlertForwarding || alertStore == null) {
+            true
+        } else {
+            runCatching {
+                val restoredAlertConfig = snapshot.alertForwarding.toDomain()
+                alertStore.updateConfig { restoredAlertConfig }
+            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
+        }
+
         val allClean = coreClean &&
             fleetClean &&
             restockClean &&
@@ -1212,7 +1264,8 @@ class BackupManagerImpl(
             officialTradeClean &&
             netBenchClean &&
             valuationClean &&
-            baselinesClean
+            baselinesClean &&
+            alertForwardingClean
 
         if (allClean) {
             runCatching { restoreJournalStore.clear() }
@@ -1410,6 +1463,7 @@ class BackupManagerImpl(
                         rollbackNetBench = true,
                         rollbackValuation = true,
                         rollbackBaselines = true,
+                        rollbackAlertForwarding = true,
                         primaryError = null,
                     )
                 } else {
@@ -1614,11 +1668,50 @@ class BackupManagerImpl(
         val drafts: List<EditorDraft>,
     )
 
+    private fun mergeAlertForwardingConfig(
+        current: AlertForwardingConfig,
+        incoming: AlertForwardingConfig,
+    ): AlertForwardingConfig {
+        val incomingHasTelegram = incoming.telegram.botToken.isNotBlank() && incoming.telegram.chatId.isNotBlank()
+        val incomingHasBark = incoming.bark.deviceKey.isNotBlank()
+        val incomingHasWebhook = incoming.webhook.url.isNotBlank()
+        val incomingHasAnyChannel = incomingHasTelegram || incomingHasBark || incomingHasWebhook
+
+        val mergedTelegram = if (incomingHasTelegram) incoming.telegram else current.telegram
+        val mergedBark = if (incomingHasBark) incoming.bark else current.bark
+        val mergedWebhook = if (incomingHasWebhook) {
+            incoming.webhook.copy(
+                customHeaders = current.webhook.customHeaders + incoming.webhook.customHeaders,
+            )
+        } else {
+            current.webhook
+        }
+        val mergedEvents = if (incomingHasAnyChannel || incoming.enabled) {
+            current.enabledEvents + incoming.enabledEvents
+        } else {
+            current.enabledEvents
+        }
+        return AlertForwardingConfig(
+            enabled = current.enabled || incoming.enabled,
+            enabledEvents = mergedEvents,
+            telegram = mergedTelegram,
+            bark = mergedBark,
+            webhook = mergedWebhook,
+        )
+    }
+
+    private fun isValidHttpUrlForBackup(rawUrl: String): Boolean {
+        if (rawUrl.any { it.isWhitespace() || it.isISOControl() }) return false
+        val uri = runCatching { java.net.URI(rawUrl) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase()
+        return (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+    }
+
     private fun parseAndPrepareBundle(
         rawJson: String,
         fallbackNowMillis: Long,
     ): Result<PreparedBackupPlan> {
-        val trimmed = rawJson.trim()
+        val trimmed = rawJson.removePrefix("\uFEFF").trim()
         if (trimmed.isEmpty()) {
             return Result.failure(IllegalArgumentException("备份文件内容为空"))
         }

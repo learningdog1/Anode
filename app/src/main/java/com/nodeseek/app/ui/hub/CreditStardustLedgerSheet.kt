@@ -302,12 +302,9 @@ class CreditStardustLedgerViewModel(
                         creditLoadedOnce = true
                         // Preserve deduplicated fetched entries up to firstPage + additional pages
                         val dedupEntries = loaded.fetchedEntries.ifEmpty { loaded.firstPage.entries }
-                        val lastFetchedPage = ((dedupEntries.size - 1).coerceAtLeast(0) / 20) + 1
-                        val hasMoreAfterFetched = if (dedupEntries.size > loaded.firstPage.entries.size) {
-                            dedupEntries.size < loaded.firstPage.totalCount && lastFetchedPage < 100
-                        } else {
-                            loaded.firstPage.hasNextPage
-                        }
+                            .distinctBy { "${it.createdAtRaw}|${it.change}|${it.balance}|${it.reason}" }
+                        val lastFetchedPage = loaded.lastFetchedPage.coerceAtLeast(1)
+                        val hasMoreAfterFetched = loaded.hasMorePages
                         _uiState.update { cur ->
                             if (gen != ledgerGeneration || cur.targetUid != expectedUid) {
                                 cur
@@ -368,13 +365,17 @@ class CreditStardustLedgerViewModel(
                             if (gen != ledgerGeneration || cur.targetUid != expectedUid) {
                                 cur
                             } else {
-                                val merged = cur.creditEntries + pageResult.entries
+                                val merged = (cur.creditEntries + pageResult.entries)
+                                    .distinctBy { "${it.createdAtRaw}|${it.change}|${it.balance}|${it.reason}" }
+                                val addedNewItems = merged.size > cur.creditEntries.size
                                 cur.copy(
                                     isLoadingMoreCredit = false,
                                     creditEntries = merged,
                                     creditPage = pageResult.currentPage,
                                     creditTotalCount = maxOf(cur.creditTotalCount, pageResult.totalCount),
-                                    creditHasNextPage = pageResult.hasNextPage,
+                                    creditHasNextPage = pageResult.hasNextPage &&
+                                        pageResult.entries.isNotEmpty() &&
+                                        addedNewItems,
                                     creditError = null,
                                 )
                             }
@@ -781,7 +782,14 @@ fun CreditStardustLedgerSheet(
                                     CreditLedgerEntryRow(entry = entry)
                                 }
 
-                                if (uiState.creditHasNextPage || uiState.isLoadingMoreCredit) {
+                                if (uiState.creditError != null && !uiState.isLoadingMoreCredit) {
+                                    item(key = "credit_load_more_error") {
+                                        LedgerErrorBlock(
+                                            message = uiState.creditError.orEmpty(),
+                                            onRetry = viewModel::loadMoreCredit,
+                                        )
+                                    }
+                                } else if (uiState.creditHasNextPage || uiState.isLoadingMoreCredit) {
                                     item(key = "credit_load_more") {
                                         LedgerLoadMoreButton(
                                             isLoading = uiState.isLoadingMoreCredit,
@@ -830,7 +838,14 @@ fun CreditStardustLedgerSheet(
                                 )
                             }
 
-                            if (uiState.stardustHasMore || uiState.isLoadingMoreStardust) {
+                            if (uiState.stardustError != null && !uiState.isLoadingMoreStardust) {
+                                item(key = "stardust_load_more_error") {
+                                    LedgerErrorBlock(
+                                        message = uiState.stardustError.orEmpty(),
+                                        onRetry = viewModel::loadMoreStardust,
+                                    )
+                                }
+                            } else if (uiState.stardustHasMore || uiState.isLoadingMoreStardust) {
                                 item(key = "stardust_load_more") {
                                     LedgerLoadMoreButton(
                                         isLoading = uiState.isLoadingMoreStardust,

@@ -815,6 +815,63 @@ class AppUpdateTest {
         }
     }
 
+    @Test
+    fun `AppVersionComparator handles case-insensitive and natural prerelease tags and rejects dangling hyphens`() {
+        assertTrue(AppVersionComparator.isNewer("v1.1.0-RC.1", "v1.1.0-beta.1"))
+        assertTrue(AppVersionComparator.isNewer("v1.1.0-beta10", "v1.1.0-beta2"))
+        assertTrue(AppVersionComparator.isNewer("v1.1.0-rc-10", "v1.1.0-rc-2"))
+        assertTrue(AppVersionComparator.isNewer("v1.1.0-alpha", "v1.1.0-1"))
+        assertFalse(AppVersionComparator.isNewer("v1.1.0-1", "v1.1.0-alpha"))
+        assertFalse(AppVersionComparator.isNewer("v1.0.0-", "1.0.0"))
+        assertEquals(0, AppVersionComparator.compare("v1.0.0-beta.1+build.1", "1.0.0-beta.1+build.9"))
+    }
+
+    @Test
+    fun `checkForUpdatesOnLaunch awaits DataStore settings hydration before deciding auto-check`() = runBlocking {
+        val loadedGate = kotlinx.coroutines.CompletableDeferred<com.nodeseek.app.domain.model.AppSettings>()
+        val baseSettingsRepo = FakeSettingsRepository()
+        val delayedSettingsRepo = object : com.nodeseek.app.domain.repository.SettingsRepository by baseSettingsRepo {
+            override suspend fun awaitLoadedSettings(): com.nodeseek.app.domain.model.AppSettings =
+                loadedGate.await()
+        }
+        // Default settings.value has autoCheckUpdates=true before DataStore loads!
+        assertTrue(delayedSettingsRepo.settings.value.autoCheckUpdates)
+
+        val fakeInstaller = FakeApkInstallerGateway(canInstall = true)
+        val cacheFile = File(tempRoot, "update_cache_cold.json")
+        val apkDir = File(tempRoot, "apk_cache_cold").apply { mkdirs() }
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val client = GitHubReleaseClient(
+                apiBaseUrl = server.url("/"),
+                owner = "learningdog1",
+                repo = "Anode",
+                allowLoopbackHttp = true,
+            )
+            val manager = AppUpdateManagerImpl(
+                releaseClient = client,
+                settingsRepository = delayedSettingsRepo,
+                installer = fakeInstaller,
+                cacheFile = cacheFile,
+                apkDirectory = apkDir,
+                externalScope = managerScope,
+                currentVersionName = "1.0.0",
+                currentVersionCode = 1,
+            )
+
+            val initialCount = server.requestCount
+            manager.checkForUpdatesOnLaunch()
+            kotlinx.coroutines.delay(50L)
+            // Hydrate persisted preference: autoCheckUpdates = false
+            loadedGate.complete(com.nodeseek.app.domain.model.AppSettings(autoCheckUpdates = false))
+            kotlinx.coroutines.delay(150L)
+
+            assertEquals("Must not trigger network request when hydrated autoCheckUpdates is false", initialCount, server.requestCount)
+        } finally {
+            managerScope.cancel()
+        }
+    }
+
     private fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(Locale.ROOT, it) }

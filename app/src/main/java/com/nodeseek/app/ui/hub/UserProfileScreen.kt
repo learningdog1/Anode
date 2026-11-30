@@ -108,6 +108,7 @@ import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.model.FloorAuthor
 import com.nodeseek.app.domain.model.UserProfile
 import com.nodeseek.app.domain.model.UserReplyExcerpt
+import com.nodeseek.app.navigation.NodePulseDeepLink
 import com.nodeseek.app.navigation.openNodeSeekOrExternalUrl
 import com.nodeseek.app.ui.components.FloorNumberPill
 import com.nodeseek.app.ui.components.MarkdownRenderer
@@ -154,6 +155,10 @@ fun UserProfileScreen(
     onOpenDirectMessage: ((peerUid: Long, peerName: String) -> Unit)? = null,
     onOpenUserProfile: ((uid: Long, usernameHint: String) -> Unit)? = null,
     onOpenCategory: ((slug: String) -> Unit)? = null,
+    onOpenCurated: (() -> Unit)? = null,
+    onOpenCheckIn: (() -> Unit)? = null,
+    onOpenInbox: (() -> Unit)? = null,
+    onOpenLuckyDraw: ((NodePulseDeepLink.LuckyDraw) -> Unit)? = null,
     onOpenInviteAndRulings: ((initialTab: Int) -> Unit)? = null,
     onRequestWebViewAuth: ((url: String, requireSignedIn: Boolean) -> Unit)? = null,
     previewUiState: UserProfileUiState? = null,
@@ -181,6 +186,10 @@ fun UserProfileScreen(
         onOpenTopic,
         onOpenUserProfile,
         onOpenCategory,
+        onOpenCurated,
+        onOpenCheckIn,
+        onOpenInbox,
+        onOpenLuckyDraw,
         uriHandler,
     ) {
         { url ->
@@ -190,6 +199,10 @@ fun UserProfileScreen(
                 onOpenTopic = onOpenTopic,
                 onOpenUser = onOpenUserProfile,
                 onOpenCategory = onOpenCategory,
+                onOpenCurated = onOpenCurated,
+                onOpenCheckIn = onOpenCheckIn,
+                onOpenInbox = onOpenInbox,
+                onOpenLuckyDraw = onOpenLuckyDraw,
             )
         }
     }

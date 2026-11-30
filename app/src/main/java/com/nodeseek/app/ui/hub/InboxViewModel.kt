@@ -18,6 +18,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -121,9 +124,38 @@ class InboxViewModel(
 
     private var refreshJob: Job? = null
     private var lastRefreshCompletedAtMs: Long = 0L
+    private var sessionContextGeneration: Long = 0L
 
     init {
         refreshAllTabs(silent = false)
+        viewModelScope.launch {
+            container.sessionRepository.sessionState
+                .map { it?.uid ?: 0L }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { nextUid ->
+                    sessionContextGeneration += 1L
+                    refreshJob?.cancel()
+                    refreshJob = null
+                    searchUsersJob?.cancel()
+                    searchUsersJob = null
+                    lastRefreshCompletedAtMs = 0L
+                    localState.update {
+                        it.copy(
+                            isRefreshing = nextUid > 0L,
+                            isMarkingAllRead = false,
+                            errorMessage = null,
+                            showNewMessageDialog = false,
+                            userSearchResults = emptyList(),
+                            isSearchingUsers = false,
+                            userSearchError = null,
+                        )
+                    }
+                    if (nextUid > 0L) {
+                        refreshAllTabs(silent = false)
+                    }
+                }
+        }
     }
 
     fun selectTab(tab: InboxTab) {
@@ -135,6 +167,7 @@ class InboxViewModel(
         if (!silent) {
             refreshJob?.cancel()
         }
+        val expectedGen = sessionContextGeneration
         refreshJob = viewModelScope.launch {
             if (!silent) {
                 localState.update { it.copy(isRefreshing = true, errorMessage = null) }
@@ -159,6 +192,7 @@ class InboxViewModel(
                 countDeferred.await()
                 Triple(replies, mentions, threads)
             }
+            if (sessionContextGeneration != expectedGen) return@launch
 
             lastRefreshCompletedAtMs = System.currentTimeMillis()
             val firstError = repliesResult.exceptionOrNull()
@@ -219,12 +253,18 @@ class InboxViewModel(
         if (item.isRead) return
         viewModelScope.launch {
             container.inboxRepository.markNotificationsRead(item.kind, ids = listOf(item.id))
+                .onFailure { error ->
+                    _events.trySend(error.message ?: "标记已读失败")
+                }
         }
     }
 
     fun markThreadRead(peerUid: Long) {
         viewModelScope.launch {
             container.inboxRepository.markThreadRead(peerUid)
+                .onFailure { error ->
+                    _events.trySend(error.message ?: "标记私信已读失败")
+                }
         }
     }
 

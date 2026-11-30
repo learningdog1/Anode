@@ -106,6 +106,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -200,11 +201,15 @@ import com.nodeseek.app.ui.theme.pulsePressScale
 import com.nodeseek.app.ui.theme.withTabularNumbers
 import com.nodeseek.app.ui.update.formatUpdateByteSize
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -286,9 +291,31 @@ class SettingsViewModel(
 
     private val transient = MutableStateFlow(TransientState())
     private val contentFilterPresetMutex = Mutex()
+    private var blockedUsersJob: Job? = null
+    private var blockedUsersSessionGeneration: Long = 0L
 
     private val _events = Channel<String>(Channel.BUFFERED)
     val events = _events.receiveAsFlow()
+
+    init {
+        viewModelScope.launch {
+            container.sessionRepository.sessionState
+                .map { it?.uid ?: 0L }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    blockedUsersSessionGeneration += 1L
+                    blockedUsersJob?.cancel()
+                    transient.update {
+                        it.copy(
+                            blockedUsers = emptyList(),
+                            isLoadingBlockedUsers = false,
+                            showBlockedUsersDialog = false,
+                        )
+                    }
+                }
+        }
+    }
 
     val uiState: StateFlow<SettingsUiState> = combine(
         container.settingsRepository.settings,
@@ -697,15 +724,28 @@ class SettingsViewModel(
     }
 
     fun openBlockedUsersManager() {
+        val expectedUid = container.sessionRepository.sessionState.value?.uid ?: 0L
+        if (expectedUid <= 0L) {
+            _events.trySend("请先登录后再管理屏蔽名单")
+            return
+        }
+        val expectedGen = blockedUsersSessionGeneration
         transient.update { it.copy(showBlockedUsersDialog = true, isLoadingBlockedUsers = true) }
-        viewModelScope.launch {
+        blockedUsersJob?.cancel()
+        blockedUsersJob = viewModelScope.launch {
             container.userRepository.getBlockedUsers()
                 .onSuccess { list ->
+                    if (blockedUsersSessionGeneration != expectedGen ||
+                        (container.sessionRepository.sessionState.value?.uid ?: 0L) != expectedUid
+                    ) {
+                        return@onSuccess
+                    }
                     transient.update {
                         it.copy(blockedUsers = list, isLoadingBlockedUsers = false)
                     }
                 }
                 .onFailure { error ->
+                    if (blockedUsersSessionGeneration != expectedGen) return@onFailure
                     transient.update { it.copy(isLoadingBlockedUsers = false) }
                     _events.trySend(error.message ?: "无法加载屏蔽名单")
                 }
@@ -713,35 +753,58 @@ class SettingsViewModel(
     }
 
     fun dismissBlockedUsersManager() {
-        transient.update { it.copy(showBlockedUsersDialog = false) }
+        blockedUsersJob?.cancel()
+        transient.update { it.copy(showBlockedUsersDialog = false, isLoadingBlockedUsers = false) }
     }
 
     fun addBlockedUser(username: String) {
         val trimmed = username.trim().removePrefix("@")
         if (trimmed.isEmpty()) return
+        val expectedUid = container.sessionRepository.sessionState.value?.uid ?: 0L
+        val expectedGen = blockedUsersSessionGeneration
         viewModelScope.launch {
             container.userRepository.blockUserByName(trimmed)
                 .onSuccess {
+                    if (blockedUsersSessionGeneration != expectedGen ||
+                        (container.sessionRepository.sessionState.value?.uid ?: 0L) != expectedUid
+                    ) {
+                        return@onSuccess
+                    }
                     _events.trySend("已将 $trimmed 加入屏蔽名单")
                     container.userRepository.getBlockedUsers()
-                        .onSuccess { list -> transient.update { it.copy(blockedUsers = list) } }
+                        .onSuccess { list ->
+                            if (blockedUsersSessionGeneration == expectedGen &&
+                                (container.sessionRepository.sessionState.value?.uid ?: 0L) == expectedUid
+                            ) {
+                                transient.update { it.copy(blockedUsers = list) }
+                            }
+                        }
                 }
                 .onFailure { error ->
+                    if (blockedUsersSessionGeneration != expectedGen) return@onFailure
                     _events.trySend(error.message ?: "添加屏蔽用户失败")
                 }
         }
     }
 
     fun unblockUser(user: FloorAuthor) {
+        val expectedUid = container.sessionRepository.sessionState.value?.uid ?: 0L
+        val expectedGen = blockedUsersSessionGeneration
         viewModelScope.launch {
             container.userRepository.unblockUserById(user.uid)
                 .onSuccess {
+                    if (blockedUsersSessionGeneration != expectedGen ||
+                        (container.sessionRepository.sessionState.value?.uid ?: 0L) != expectedUid
+                    ) {
+                        return@onSuccess
+                    }
                     transient.update { s ->
                         s.copy(blockedUsers = s.blockedUsers.filterNot { it.uid == user.uid })
                     }
                     _events.trySend("已解除对 ${user.username} 的屏蔽")
                 }
                 .onFailure { error ->
+                    if (blockedUsersSessionGeneration != expectedGen) return@onFailure
                     _events.trySend(error.message ?: "解除屏蔽失败")
                 }
         }
@@ -3418,6 +3481,10 @@ private fun HomeCardScaleControlBlock(
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val pct = (value * 100f).roundToInt()
+    val latestSnappedValueRef = remember { FloatArray(1) { value } }
+    SideEffect {
+        latestSnappedValueRef[0] = value
+    }
 
     Column(
         modifier = Modifier
@@ -3461,10 +3528,11 @@ private fun HomeCardScaleControlBlock(
                     valueRange.start,
                     valueRange.endInclusive,
                 )
+                latestSnappedValueRef[0] = snapped
                 onValueChange(snapped)
             },
             onValueChangeFinished = {
-                onValueCommit(value)
+                onValueCommit(latestSnappedValueRef[0])
             },
             valueRange = valueRange,
             modifier = Modifier.fillMaxWidth(),
@@ -3509,6 +3577,7 @@ private fun HomeCardScaleControlBlock(
                             indication = LocalIndication.current,
                             role = Role.Button,
                             onClick = {
+                                latestSnappedValueRef[0] = presetScale
                                 onValueChange(presetScale)
                                 onValueCommit(presetScale)
                             },

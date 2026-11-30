@@ -225,4 +225,37 @@ class EconomyModelsAndAnalyticsTest {
         assertEquals(-1250, commaExpense.change)
         assertEquals(750, commaExpense.balance)
     }
+
+    @Test
+    fun `parseLedgerTimestampMillis handles minute-only, slash dates, and compact offsets and guards tiny daily rates`() {
+        val expectedMinute = Instant.parse("2026-11-24T00:35:00Z").toEpochMilli()
+        assertEquals(expectedMinute, CreditLedgerAnalytics.parseLedgerTimestampMillis("2026-11-24 08:35"))
+        assertEquals(expectedMinute, CreditLedgerAnalytics.parseLedgerTimestampMillis("2026/11/24 08:35:00"))
+        assertEquals(expectedMinute, CreditLedgerAnalytics.parseLedgerTimestampMillis("2026/11/24 08:35"))
+        assertEquals(expectedMinute, CreditLedgerAnalytics.parseLedgerTimestampMillis("2026-11-24T08:35:00+0800"))
+        assertEquals(expectedMinute, CreditLedgerAnalytics.parseLedgerTimestampMillis("2026-11-24 08:35:00 +0800"))
+
+        val now = Instant.parse("2026-11-25T00:00:00Z").toEpochMilli()
+        // Zero net change -> STAGNANT_OR_DECLINING (not divide-by-zero)
+        val zeroNet = CreditLedgerAnalytics.analyze(
+            entries = listOf(
+                makeEntry(5, 105, "每日签到奖励", "2026-11-24 08:00:00"),
+                makeEntry(-5, 100, "给评论加鸡腿", "2026-11-24 09:00:00"),
+            ),
+            currentCoins = 100,
+            nowEpochMillis = now,
+        )
+        assertEquals(UpgradeEtaStatus.STAGNANT_OR_DECLINING, zeroNet.upgradeEta.status)
+        assertNull(zeroNet.upgradeEta.estimatedDaysToNextLevel)
+
+        // Very small positive rate over large window stays finite and positive without Int overflow
+        val tinyPositive = CreditLedgerAnalytics.analyze(
+            entries = listOf(makeEntry(1, 101, "每日签到奖励", "2026-11-24 08:00:00")),
+            currentCoins = 0,
+            nowEpochMillis = now,
+            windowDays = 1_000_000,
+        )
+        assertEquals(UpgradeEtaStatus.ESTIMATED, tinyPositive.upgradeEta.status)
+        assertTrue((tinyPositive.upgradeEta.estimatedDaysToNextLevel ?: 0) > 0)
+    }
 }

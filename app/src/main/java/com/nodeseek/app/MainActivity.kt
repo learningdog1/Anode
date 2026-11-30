@@ -180,6 +180,9 @@ class MainActivity : ComponentActivity() {
                     }
                     val preferRandom = container.settingsRepository.awaitLoadedSettings().preferRandomCheckIn
                     val result = container.checkInRepository.checkIn(preferRandom)
+                    if (result.isSuccess) {
+                        runCatching { container.sessionRepository.refreshSession() }
+                    }
                     GlanceWidgetUpdater.updateAll(applicationContext)
                     val message = result.fold(
                         onSuccess = { status ->

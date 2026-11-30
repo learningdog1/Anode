@@ -85,11 +85,15 @@ import com.nodeseek.app.ui.theme.pulseCard
 import com.nodeseek.app.ui.theme.pulseGlassSurface
 import com.nodeseek.app.ui.theme.pulseHeroCard
 import com.nodeseek.app.ui.theme.withTabularNumbers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -109,6 +113,7 @@ data class CheckInBoardUiState(
     val isRefreshing: Boolean = false,
     val isLoadingMore: Boolean = false,
     val isCheckingIn: Boolean = false,
+    val checkingInRandomMode: Boolean? = null,
     val errorMessage: String? = null,
 )
 
@@ -127,10 +132,14 @@ class CheckInBoardViewModel(
         val isRefreshing: Boolean = false,
         val isLoadingMore: Boolean = false,
         val isCheckingIn: Boolean = false,
+        val checkingInRandomMode: Boolean? = null,
         val errorMessage: String? = null,
     )
 
     private val boardState = MutableStateFlow(BoardState(isRefreshing = true))
+    private var boardGeneration: Long = 0L
+    private var loadJob: Job? = null
+    private var checkInJob: Job? = null
 
     private val _events = Channel<String>(Channel.BUFFERED)
     val events = _events.receiveAsFlow()
@@ -154,6 +163,7 @@ class CheckInBoardViewModel(
             isRefreshing = board.isRefreshing,
             isLoadingMore = board.isLoadingMore,
             isCheckingIn = board.isCheckingIn,
+            checkingInRandomMode = board.checkingInRandomMode,
             errorMessage = board.errorMessage,
         )
     }.stateIn(
@@ -164,30 +174,81 @@ class CheckInBoardViewModel(
 
     init {
         refresh()
+        viewModelScope.launch {
+            container.sessionRepository.sessionState
+                .map { it?.uid ?: 0L }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    boardGeneration += 1L
+                    loadJob?.cancel()
+                    checkInJob?.cancel()
+                    boardState.update {
+                        it.copy(
+                            hasCheckedInToday = false,
+                            todayGain = null,
+                            todayOrder = null,
+                            isCheckingIn = false,
+                            checkingInRandomMode = null,
+                            isLoadingMore = false,
+                            errorMessage = null,
+                        )
+                    }
+                    refresh()
+                }
+        }
     }
 
     fun refresh() {
-        viewModelScope.launch {
-            boardState.update { it.copy(isRefreshing = true, errorMessage = null) }
-            loadPage(page = 1, append = false, forceRefresh = true)
+        val expectedUid = container.sessionRepository.sessionState.value?.uid ?: 0L
+        val expectedGen = boardGeneration
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
+            boardState.update { it.copy(isRefreshing = true, isLoadingMore = false, errorMessage = null) }
+            loadPage(
+                page = 1,
+                append = false,
+                forceRefresh = true,
+                expectedUid = expectedUid,
+                expectedGen = expectedGen,
+            )
         }
     }
 
     fun loadNextPage() {
         val current = boardState.value
         if (current.isLoadingMore || current.isRefreshing || !current.hasNextPage) return
-        viewModelScope.launch {
+        val expectedUid = container.sessionRepository.sessionState.value?.uid ?: 0L
+        val expectedGen = boardGeneration
+        loadJob = viewModelScope.launch {
             boardState.update { it.copy(isLoadingMore = true) }
-            loadPage(page = current.currentPage + 1, append = true, forceRefresh = false)
+            loadPage(
+                page = current.currentPage + 1,
+                append = true,
+                forceRefresh = false,
+                expectedUid = expectedUid,
+                expectedGen = expectedGen,
+            )
         }
     }
 
-    private suspend fun loadPage(page: Int, append: Boolean, forceRefresh: Boolean) {
+    private suspend fun loadPage(
+        page: Int,
+        append: Boolean,
+        forceRefresh: Boolean,
+        expectedUid: Long,
+        expectedGen: Long,
+    ) {
         container.checkInRepository.getCheckInBoard(
             page = page,
             forceRefresh = forceRefresh && !append,
         )
             .onSuccess { status ->
+                if (boardGeneration != expectedGen ||
+                    (container.sessionRepository.sessionState.value?.uid ?: 0L) != expectedUid
+                ) {
+                    return@onSuccess
+                }
                 boardState.update { state ->
                     val merged = if (append) {
                         (state.members + status.leaderboard).distinctBy { "${it.rank}_${it.uid}" }
@@ -213,7 +274,7 @@ class CheckInBoardViewModel(
                         totalCheckedInUsers = status.totalCheckedInUsers,
                         members = merged,
                         currentPage = page,
-                        hasNextPage = status.hasNextPage,
+                        hasNextPage = status.hasNextPage && (!append || merged.size > state.members.size),
                         isRefreshing = false,
                         isLoadingMore = false,
                         errorMessage = null,
@@ -221,6 +282,7 @@ class CheckInBoardViewModel(
                 }
             }
             .onFailure { error ->
+                if (boardGeneration != expectedGen) return@onFailure
                 boardState.update {
                     it.copy(
                         isRefreshing = false,
@@ -233,12 +295,41 @@ class CheckInBoardViewModel(
 
     fun checkIn(randomReward: Boolean) {
         if (boardState.value.isCheckingIn) return
-        viewModelScope.launch {
+        val session = container.sessionRepository.sessionState.value
+        if (session == null) {
+            _events.trySend("请先登录 NodeSeek 账号后再签到")
+            return
+        }
+        val expectedUid = session.uid
+        val expectedGen = boardGeneration
+        checkInJob = viewModelScope.launch {
             container.settingsRepository.setPreferRandomCheckIn(randomReward)
-            boardState.update { it.copy(isCheckingIn = true) }
+            boardState.update {
+                it.copy(
+                    isCheckingIn = true,
+                    checkingInRandomMode = randomReward,
+                )
+            }
             container.checkInRepository.checkIn(randomReward = randomReward)
                 .onSuccess { status ->
-                    boardState.update { it.copy(isCheckingIn = false) }
+                    if (boardGeneration != expectedGen ||
+                        (container.sessionRepository.sessionState.value?.uid ?: 0L) != expectedUid
+                    ) {
+                        return@onSuccess
+                    }
+                    boardState.update { state ->
+                        state.copy(
+                            hasCheckedInToday = status.hasCheckedInToday,
+                            todayGain = status.todayGain ?: state.todayGain,
+                            todayOrder = status.todayOrder ?: state.todayOrder,
+                            totalCheckedInUsers = status.totalCheckedInUsers.takeIf { it > 0 }
+                                ?: state.totalCheckedInUsers,
+                            members = status.leaderboard.ifEmpty { state.members },
+                            isCheckingIn = false,
+                            checkingInRandomMode = null,
+                            errorMessage = null,
+                        )
+                    }
                     val gainText = when (val gain = status.todayGain) {
                         null -> "签到完成"
                         0 -> "0 鸡腿"
@@ -246,10 +337,22 @@ class CheckInBoardViewModel(
                     }
                     _events.trySend(status.message?.takeIf { it.isNotBlank() } ?: "签到成功：$gainText")
                     container.sessionRepository.refreshSession()
-                    loadPage(page = 1, append = false, forceRefresh = true)
+                    loadPage(
+                        page = 1,
+                        append = false,
+                        forceRefresh = true,
+                        expectedUid = expectedUid,
+                        expectedGen = expectedGen,
+                    )
                 }
                 .onFailure { error ->
-                    boardState.update { it.copy(isCheckingIn = false) }
+                    if (boardGeneration != expectedGen) return@onFailure
+                    boardState.update {
+                        it.copy(
+                            isCheckingIn = false,
+                            checkingInRandomMode = null,
+                        )
+                    }
                     _events.trySend(error.message ?: "签到失败，请稍后重试")
                 }
         }
@@ -388,6 +491,8 @@ fun CheckInBoardScreen(
                             icon = Icons.Rounded.EmojiEvents,
                             title = "未能加载签到榜",
                             subtitle = uiState.errorMessage ?: "请检查登录状态或网络连接后下拉刷新。",
+                            actionLabel = "重新加载",
+                            onAction = viewModel::refresh,
                         )
                     }
                 } else {
@@ -672,12 +777,20 @@ private fun CheckInSummaryBanner(
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shield,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp),
-                        )
+                        if (uiState.isCheckingIn && uiState.checkingInRandomMode == false) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "固定 +5 鸡腿",
@@ -704,7 +817,7 @@ private fun CheckInSummaryBanner(
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (uiState.isCheckingIn) {
+                        if (uiState.isCheckingIn && uiState.checkingInRandomMode != false) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp,

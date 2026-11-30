@@ -45,6 +45,7 @@ class MultiAccountManagerImpl(
     private val externalScope: CoroutineScope,
     private val clock: () -> Long = System::currentTimeMillis,
     private val settingsRepository: SettingsRepository? = null,
+    private val onAccountRemoved: (suspend (Long) -> Unit)? = null,
 ) : MultiAccountManager {
 
     private val mutex = Mutex()
@@ -174,12 +175,22 @@ class MultiAccountManagerImpl(
                 if (refreshResult.isSuccess) {
                     val verified = refreshResult.getOrNull()
                     if (verified != null && verified.uid > 0L) {
-                        val liveCookies = cookieStore.exportAccountCookies().ifEmpty { targetCookies }
-                        vault.saveOrUpdateSlot(verified, liveCookies, AccountSlotStatus.ACTIVE)
-                        _pendingAddAccountFlow.value = false
-                        pendingRollbackUid = null
-                        sessionRepository.notifyAuthContextChanged()
-                        AccountSwitchResult.Switched(verified)
+                        if (verified.uid != targetUid) {
+                            vault.markStatus(targetUid, AccountSlotStatus.EXPIRED)
+                            rollbackAfterExpiredTargetLocked(rollbackSession, rollbackCookies)
+                            _pendingAddAccountFlow.value = false
+                            pendingRollbackUid = null
+                            AccountSwitchResult.Failure(
+                                message = "切换账号校验异常（返回账号 #${verified.uid} 与目标 #${targetUid} 不一致），已恢复原账号状态",
+                            )
+                        } else {
+                            val liveCookies = cookieStore.exportAccountCookies().ifEmpty { targetCookies }
+                            vault.saveOrUpdateSlot(verified, liveCookies, AccountSlotStatus.ACTIVE)
+                            _pendingAddAccountFlow.value = false
+                            pendingRollbackUid = null
+                            sessionRepository.notifyAuthContextChanged()
+                            AccountSwitchResult.Switched(verified)
+                        }
                     } else {
                         vault.markStatus(targetUid, AccountSlotStatus.EXPIRED)
                         val expiredRollbackSession = rollbackSession?.takeIf { it.uid != targetUid }
@@ -344,6 +355,7 @@ class MultiAccountManagerImpl(
                     val activeUid = sessionRepository.sessionState.value?.uid
                     vault.removeSlot(uid)
                     settingsRepository?.setHomepageCategoryOrder(uid, emptyList())
+                    runCatching { onAccountRemoved?.invoke(uid) }
                     if (pendingRollbackUid == uid) {
                         pendingRollbackUid = null
                         _pendingAddAccountFlow.value = false
@@ -371,6 +383,7 @@ class MultiAccountManagerImpl(
             isInternalTransition = true
             try {
                 vault.ensureLoaded()
+                clearCrossAccountCaches()
                 if (signedOutUid != null && signedOutUid > 0L) {
                     vault.removeSlot(signedOutUid)
                 }

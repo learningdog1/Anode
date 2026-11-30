@@ -947,11 +947,11 @@ class InboxRepositoryImpl(
                 }
                 if (serverUnreadIds.isEmpty()) {
                     serverUnreadMessageIdsByPeer.remove(peerUid)
-                    if (response != null && conversation.any { it.senderUid != viewerUid }) {
+                    if (response != null && (conversation.any { it.senderUid != viewerUid } || hadUnreadBefore)) {
                         // Server confirmed all incoming messages in this conversation are viewed.
                         rawThreads = rawThreads.map { summary ->
-                            if (summary.peerUid == peerUid && !summary.isRead) {
-                                summary.copy(isRead = true)
+                            if (summary.peerUid == peerUid && (!summary.isRead || summary.unreadCount > 0)) {
+                                summary.copy(isRead = true, unreadCount = 0)
                             } else {
                                 summary
                             }

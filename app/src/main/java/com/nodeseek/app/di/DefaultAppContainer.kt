@@ -245,6 +245,11 @@ class DefaultAppContainer(
                     runCatching { awayDigestStore.clearForAccount(uid) }
                 }
             }
+            sessionRepo.onSignedOutCallback = {
+                checkInRepository.clearCachedStatus()
+                bookmarkAndHistoryRepository.clearMemoryCache()
+                forumRepositoryImpl.clearRssFallbackCache()
+            }
         }
     }
 
@@ -304,6 +309,10 @@ class DefaultAppContainer(
             forumRepository = forumRepository,
             externalScope = applicationScope,
             settingsRepository = settingsRepository,
+            onAccountRemoved = { removedUid ->
+                runCatching { blockedUsersCache.clearForUid(removedUid) }
+                runCatching { awayDigestStore.clearForAccount(removedUid) }
+            },
         )
     }
 
@@ -564,6 +573,7 @@ class DefaultAppContainer(
                 netBenchHistoryStore = netBenchHistoryStore,
                 exchangeRateRepository = exchangeRateRepository,
                 benchmarkBaselineRepository = benchmarkBaselineRepository,
+                alertForwardingStore = alertForwardingStore,
             ),
         )
     }
@@ -895,6 +905,7 @@ class DefaultAppContainer(
                 fleetRepository.assetsFlow.drop(1).map { },
                 checkInRepository.checkInStatus.drop(1).map { },
                 radarRepository.unreadAlertCountFlow.drop(1).map { },
+                radarRepository.pollingSettingsFlow.drop(1).map { },
                 sessionRepository.sessionState.drop(1).map { },
                 settingsRepository.settings
                     .map { it.preferRandomCheckIn to it.seekMailApiKey }

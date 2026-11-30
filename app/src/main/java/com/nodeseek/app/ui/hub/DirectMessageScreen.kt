@@ -33,7 +33,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Mail
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -83,6 +85,7 @@ import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.model.DirectMessage
 import com.nodeseek.app.domain.model.EditorDraft
+import com.nodeseek.app.navigation.NodePulseDeepLink
 import com.nodeseek.app.navigation.openNodeSeekOrExternalUrl
 import com.nodeseek.app.ui.components.MarkdownRenderer
 import com.nodeseek.app.ui.components.PulseAvatar
@@ -109,12 +112,29 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.time.Instant
+
+enum class PendingDirectMessageState {
+    SENDING,
+    SENT_PENDING_SYNC,
+    FAILED,
+}
+
+data class PendingDirectMessage(
+    val localId: Long,
+    val content: String,
+    val isMarkdown: Boolean,
+    val state: PendingDirectMessageState,
+    val errorMessage: String? = null,
+    val createdAtIso: String = "",
+)
 
 data class DirectMessageUiState(
     val peerUid: Long,
     val peerName: String,
     val currentUid: Long = 0L,
     val messages: List<DirectMessage> = emptyList(),
+    val pendingMessages: List<PendingDirectMessage> = emptyList(),
     val draftText: String = "",
     val isMarkdownMode: Boolean = false,
     val isLoading: Boolean = true,
@@ -149,18 +169,53 @@ class DirectMessageViewModel(
 
     private var draftSaveJob: Job? = null
     private var refreshJob: Job? = null
+    private var sendJob: Job? = null
+    private var sessionGeneration: Long = 0L
+    private var lastObservedUid: Long = Long.MIN_VALUE
+    private var pendingLocalIdCounter: Long = 0L
 
     init {
         viewModelScope.launch {
             container.sessionRepository.sessionState.collect { session ->
                 val uid = session?.uid ?: 0L
-                _uiState.update { it.copy(currentUid = uid) }
-                if (peerUid > 0L) {
+                val isFirstEmission = lastObservedUid == Long.MIN_VALUE
+                val uidChanged = !isFirstEmission && uid != lastObservedUid
+                lastObservedUid = uid
+
+                if (uidChanged) {
+                    sessionGeneration += 1L
+                    draftSaveJob?.cancel()
+                    draftSaveJob = null
+                    refreshJob?.cancel()
+                    refreshJob = null
+                    sendJob?.cancel()
+                    sendJob = null
+                    _uiState.update {
+                        it.copy(
+                            currentUid = uid,
+                            messages = emptyList(),
+                            pendingMessages = emptyList(),
+                            draftText = "",
+                            isMarkdownMode = false,
+                            isLoading = uid > 0L,
+                            isSending = false,
+                            errorMessage = if (uid > 0L) null else "请先登录账号后查看私信对话",
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(currentUid = uid) }
+                }
+
+                if (peerUid > 0L && uid > 0L) {
+                    val expectedGen = sessionGeneration
                     val existingDraft = container.draftRepository.getDraft(
                         accountUid = uid,
                         draftKey = draftKey,
                     )
-                    if (existingDraft != null && _uiState.value.draftText.isEmpty()) {
+                    if (expectedGen == sessionGeneration &&
+                        existingDraft != null &&
+                        _uiState.value.draftText.isEmpty()
+                    ) {
                         _uiState.update {
                             it.copy(
                                 draftText = existingDraft.markdownContent,
@@ -168,6 +223,10 @@ class DirectMessageViewModel(
                             )
                         }
                     }
+                }
+
+                if (uidChanged && uid > 0L) {
+                    refreshConversation(silent = false)
                 }
             }
         }
@@ -186,8 +245,10 @@ class DirectMessageViewModel(
 
     private fun scheduleDraftSave() {
         draftSaveJob?.cancel()
+        val expectedGen = sessionGeneration
         draftSaveJob = viewModelScope.launch {
             delay(300)
+            if (expectedGen != sessionGeneration) return@launch
             val snapshot = _uiState.value
             if (snapshot.draftText.isBlank()) {
                 container.draftRepository.deleteDraft(snapshot.currentUid, draftKey)
@@ -210,37 +271,62 @@ class DirectMessageViewModel(
         if (!silent) {
             refreshJob?.cancel()
         }
+        val expectedGen = sessionGeneration
+        val expectedUid = _uiState.value.currentUid
         refreshJob = viewModelScope.launch {
             if (!silent) {
                 _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             }
             container.inboxRepository.getConversation(peerUid)
                 .onSuccess { list ->
+                    if (expectedGen != sessionGeneration ||
+                        (container.sessionRepository.sessionState.value?.uid ?: 0L) != expectedUid
+                    ) {
+                        return@onSuccess
+                    }
                     val sorted = normalizeDirectMessages(list)
                     val detectedSystemThread = peerUid <= 0L ||
                         (sorted.isNotEmpty() && sorted.all { it.isSystem })
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { state ->
+                        val outgoingTailContents = sorted
+                            .filter { state.currentUid != 0L && it.senderUid == state.currentUid }
+                            .takeLast(12)
+                            .map { it.body.trim() }
+                            .toSet()
+                        val remainingPending = state.pendingMessages.filter { pending ->
+                            when (pending.state) {
+                                PendingDirectMessageState.SENT_PENDING_SYNC -> {
+                                    pending.content.trim() !in outgoingTailContents &&
+                                        sorted.size <= state.messages.size
+                                }
+                                PendingDirectMessageState.SENDING,
+                                PendingDirectMessageState.FAILED -> true
+                            }
+                        }
+                        state.copy(
                             messages = sorted,
+                            pendingMessages = remainingPending,
                             isLoading = false,
                             errorMessage = null,
                             isSystemThread = detectedSystemThread,
-                            peerName = if (it.peerName.isBlank()) {
+                            peerName = if (state.peerName.isBlank()) {
                                 if (detectedSystemThread) "系统通知" else "用户 #$peerUid"
                             } else {
-                                it.peerName
+                                state.peerName
                             },
                         )
                     }
                     val currentUid = _uiState.value.currentUid
-                    val unreadIncomingIds = sorted
-                        .filter { msg ->
-                            !msg.isRead && (currentUid == 0L || msg.senderUid != currentUid)
-                        }
+                    val unreadIncoming = sorted.filter { msg ->
+                        !msg.isRead && (currentUid == 0L || msg.senderUid != currentUid)
+                    }
+                    val unreadIncomingIds = unreadIncoming
                         .map { it.id }
+                        .filter { it > 0L }
                     if (unreadIncomingIds.isNotEmpty()) {
                         container.inboxRepository.markMessagesRead(unreadIncomingIds)
-                    } else if (container.inboxRepository.messageThreads.value.any {
+                    } else if (unreadIncoming.isNotEmpty() ||
+                        container.inboxRepository.messageThreads.value.any {
                             it.peerUid == peerUid && !it.isRead
                         }
                     ) {
@@ -250,12 +336,19 @@ class DirectMessageViewModel(
                     }
                 }
                 .onFailure { error ->
+                    if (expectedGen != sessionGeneration) return@onFailure
+                    val message = error.message?.takeIf { it.isNotBlank() } ?: "无法加载私信对话"
                     if (!silent) {
+                        val hasExistingMessages = _uiState.value.messages.isNotEmpty() ||
+                            _uiState.value.pendingMessages.isNotEmpty()
                         _uiState.update {
                             it.copy(
                                 isLoading = false,
-                                errorMessage = error.message ?: "无法加载私信对话",
+                                errorMessage = if (hasExistingMessages) null else message,
                             )
+                        }
+                        if (hasExistingMessages) {
+                            _events.trySend(message)
                         }
                     }
                 }
@@ -271,25 +364,130 @@ class DirectMessageViewModel(
         val content = snapshot.draftText.trim()
         if (content.isEmpty() || snapshot.isSending) return
 
-        viewModelScope.launch {
-            _uiState.update { it.copy(isSending = true) }
+        val localId = ++pendingLocalIdCounter
+        val optimistic = PendingDirectMessage(
+            localId = localId,
+            content = content,
+            isMarkdown = snapshot.isMarkdownMode,
+            state = PendingDirectMessageState.SENDING,
+            createdAtIso = Instant.now().toString(),
+        )
+        draftSaveJob?.cancel()
+        _uiState.update {
+            it.copy(
+                draftText = "",
+                isSending = true,
+                pendingMessages = it.pendingMessages + optimistic,
+            )
+        }
+        dispatchSendPendingMessage(
+            localId = localId,
+            content = content,
+            isMarkdown = snapshot.isMarkdownMode,
+            accountUid = snapshot.currentUid,
+            expectedGen = sessionGeneration,
+        )
+    }
+
+    fun retryPendingMessage(localId: Long) {
+        val state = _uiState.value
+        if (state.isSending) return
+        val failed = state.pendingMessages.firstOrNull {
+            it.localId == localId && it.state == PendingDirectMessageState.FAILED
+        } ?: return
+
+        _uiState.update { cur ->
+            cur.copy(
+                isSending = true,
+                pendingMessages = cur.pendingMessages.map { item ->
+                    if (item.localId == localId) {
+                        item.copy(
+                            state = PendingDirectMessageState.SENDING,
+                            errorMessage = null,
+                        )
+                    } else {
+                        item
+                    }
+                },
+            )
+        }
+        dispatchSendPendingMessage(
+            localId = localId,
+            content = failed.content,
+            isMarkdown = failed.isMarkdown,
+            accountUid = state.currentUid,
+            expectedGen = sessionGeneration,
+        )
+    }
+
+    fun dismissPendingMessage(localId: Long, restoreToDraft: Boolean = true) {
+        val target = _uiState.value.pendingMessages.firstOrNull { it.localId == localId } ?: return
+        _uiState.update { cur ->
+            val nextDraft = if (restoreToDraft && cur.draftText.isBlank()) {
+                target.content
+            } else {
+                cur.draftText
+            }
+            cur.copy(
+                draftText = nextDraft,
+                pendingMessages = cur.pendingMessages.filterNot { it.localId == localId },
+            )
+        }
+        if (restoreToDraft) {
+            scheduleDraftSave()
+        }
+    }
+
+    private fun dispatchSendPendingMessage(
+        localId: Long,
+        content: String,
+        isMarkdown: Boolean,
+        accountUid: Long,
+        expectedGen: Long,
+    ) {
+        sendJob = viewModelScope.launch {
             container.inboxRepository.sendDirectMessage(
                 receiverUid = peerUid,
                 content = content,
-                isMarkdown = snapshot.isMarkdownMode,
+                isMarkdown = isMarkdown,
             ).onSuccess {
-                draftSaveJob?.cancel()
-                container.draftRepository.deleteDraft(snapshot.currentUid, draftKey)
-                _uiState.update {
-                    it.copy(
-                        draftText = "",
+                if (expectedGen != sessionGeneration) return@onSuccess
+                container.draftRepository.deleteDraft(accountUid, draftKey)
+                _uiState.update { cur ->
+                    cur.copy(
                         isSending = false,
+                        pendingMessages = cur.pendingMessages.map { item ->
+                            if (item.localId == localId) {
+                                item.copy(
+                                    state = PendingDirectMessageState.SENT_PENDING_SYNC,
+                                    errorMessage = null,
+                                )
+                            } else {
+                                item
+                            }
+                        },
                     )
                 }
                 refreshConversation(silent = true)
             }.onFailure { error ->
-                _uiState.update { it.copy(isSending = false) }
-                _events.trySend(error.message ?: "发送私信失败")
+                if (expectedGen != sessionGeneration) return@onFailure
+                val errMsg = error.message?.takeIf { it.isNotBlank() } ?: "发送私信失败"
+                _uiState.update { cur ->
+                    cur.copy(
+                        isSending = false,
+                        pendingMessages = cur.pendingMessages.map { item ->
+                            if (item.localId == localId) {
+                                item.copy(
+                                    state = PendingDirectMessageState.FAILED,
+                                    errorMessage = errMsg,
+                                )
+                            } else {
+                                item
+                            }
+                        },
+                    )
+                }
+                _events.trySend(errMsg)
             }
         }
     }
@@ -317,6 +515,10 @@ fun DirectMessageScreen(
     modifier: Modifier = Modifier,
     onOpenTopic: ((topicId: Long, initialFloor: Int, titleHint: String) -> Unit)? = null,
     onOpenCategory: ((slug: String) -> Unit)? = null,
+    onOpenCurated: (() -> Unit)? = null,
+    onOpenCheckIn: (() -> Unit)? = null,
+    onOpenInbox: (() -> Unit)? = null,
+    onOpenLuckyDraw: ((NodePulseDeepLink.LuckyDraw) -> Unit)? = null,
     previewUiState: DirectMessageUiState? = null,
     viewModel: DirectMessageViewModel = viewModel(
         key = "dm_$peerUid",
@@ -357,6 +559,10 @@ fun DirectMessageScreen(
         onOpenTopic,
         onOpenUserProfile,
         onOpenCategory,
+        onOpenCurated,
+        onOpenCheckIn,
+        onOpenInbox,
+        onOpenLuckyDraw,
         uriHandler,
     ) {
         { url ->
@@ -366,6 +572,10 @@ fun DirectMessageScreen(
                 onOpenTopic = onOpenTopic,
                 onOpenUser = onOpenUserProfile,
                 onOpenCategory = onOpenCategory,
+                onOpenCurated = onOpenCurated,
+                onOpenCheckIn = onOpenCheckIn,
+                onOpenInbox = onOpenInbox,
+                onOpenLuckyDraw = onOpenLuckyDraw,
             )
         }
     }
@@ -381,21 +591,23 @@ fun DirectMessageScreen(
     }
 
     val lastMessageId = uiState.messages.lastOrNull()?.id
-    LaunchedEffect(uiState.messages.size, lastMessageId) {
-        val messages = uiState.messages
-        if (messages.isEmpty()) return@LaunchedEffect
-        val targetIndex = messages.lastIndex + 1
+    val lastPendingId = uiState.pendingMessages.lastOrNull()?.localId
+    val totalMessageCount = uiState.messages.size + uiState.pendingMessages.size
+    LaunchedEffect(totalMessageCount, lastMessageId, lastPendingId) {
+        if (totalMessageCount == 0) return@LaunchedEffect
+        val targetIndex = totalMessageCount
         if (!hasPerformedInitialScroll) {
             hasPerformedInitialScroll = true
-            lastObservedMessageCount = messages.size
+            lastObservedMessageCount = totalMessageCount
             listState.scrollToItem(targetIndex)
             return@LaunchedEffect
         }
-        val appended = messages.size > lastObservedMessageCount
-        lastObservedMessageCount = messages.size
+        val appended = totalMessageCount > lastObservedMessageCount
+        lastObservedMessageCount = totalMessageCount
         if (!appended) return@LaunchedEffect
-        val lastMsg = messages.last()
-        val isOwnMessage = uiState.currentUid != 0L && lastMsg.senderUid == uiState.currentUid
+        val lastMsg = uiState.messages.lastOrNull()
+        val isOwnMessage = uiState.pendingMessages.isNotEmpty() ||
+            (lastMsg != null && uiState.currentUid != 0L && lastMsg.senderUid == uiState.currentUid)
         val layoutInfo = listState.layoutInfo
         val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
         val isNearBottom = layoutInfo.totalItemsCount <= 1 ||
@@ -576,11 +788,11 @@ fun DirectMessageScreen(
                     ),
             )
 
-            if (uiState.isLoading && uiState.messages.isEmpty()) {
+            if (uiState.isLoading && uiState.messages.isEmpty() && uiState.pendingMessages.isEmpty()) {
                 DirectMessageSkeletonList(
                     modifier = Modifier.fillMaxSize(),
                 )
-            } else if (uiState.messages.isEmpty()) {
+            } else if (uiState.messages.isEmpty() && uiState.pendingMessages.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -599,6 +811,12 @@ fun DirectMessageScreen(
                             "收到点赞、鸡腿、星辰等站内互动通知时会显示在这里。"
                         } else {
                             "支持纯文本与 Markdown 排版，未发送内容会自动保存为本地草稿。"
+                        },
+                        actionLabel = if (uiState.errorMessage != null) "重新加载" else null,
+                        onAction = if (uiState.errorMessage != null) {
+                            { viewModel.refreshConversation(silent = false) }
+                        } else {
+                            null
                         },
                     )
                 }
@@ -679,6 +897,52 @@ fun DirectMessageScreen(
                             )
                         }
                     }
+
+                    if (uiState.pendingMessages.isNotEmpty()) {
+                        itemsIndexed(
+                            items = uiState.pendingMessages,
+                            key = { _, pending -> "dm_pending_${pending.localId}" },
+                        ) { pendingIndex, pending ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = if (pendingIndex == 0 && uiState.messages.isNotEmpty()) 10.dp else 4.dp),
+                                horizontalAlignment = Alignment.End,
+                            ) {
+                                DirectMessageBubble(
+                                    message = DirectMessage(
+                                        id = -pending.localId,
+                                        senderUid = uiState.currentUid,
+                                        receiverUid = peerUid,
+                                        body = pending.content,
+                                        isMarkdown = pending.isMarkdown,
+                                        createdAtIso = pending.createdAtIso,
+                                        isRead = true,
+                                    ),
+                                    peerName = displayPeerName,
+                                    peerAvatarUrl = peerAvatarUrl,
+                                    isSystemThread = false,
+                                    isOutgoing = true,
+                                    isFirstInGroup = pendingIndex == 0,
+                                    isLastInGroup = pendingIndex == uiState.pendingMessages.lastIndex,
+                                    showTimestamp = false,
+                                    onMentionClick = handleMarkdownMentionClick,
+                                    onUrlClick = handleMarkdownUrlClick,
+                                )
+                                PendingDirectMessageStatusRow(
+                                    pending = pending,
+                                    isSendingAny = uiState.isSending,
+                                    onRetry = { viewModel.retryPendingMessage(pending.localId) },
+                                    onRestoreAndDismiss = {
+                                        viewModel.dismissPendingMessage(
+                                            localId = pending.localId,
+                                            restoreToDraft = true,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -700,6 +964,111 @@ fun DirectMessageScreen(
             onDismiss = { showSellerTrustSheet = false },
             repository = appContainer.sellerTrustRepository,
         )
+    }
+}
+
+@Composable
+private fun PendingDirectMessageStatusRow(
+    pending: PendingDirectMessage,
+    isSendingAny: Boolean,
+    onRetry: () -> Unit,
+    onRestoreAndDismiss: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.padding(top = 4.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        when (pending.state) {
+            PendingDirectMessageState.SENDING -> {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.6.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "发送中…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            PendingDirectMessageState.SENT_PENDING_SYNC -> {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = "已发送，同步中…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            PendingDirectMessageState.FAILED -> {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = pending.errorMessage?.takeIf { it.isNotBlank() } ?: "发送失败",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 180.dp),
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.errorContainer)
+                        .pulseBouncyClickable(
+                            enabled = !isSendingAny,
+                            pressedScale = NodePulseMotion.chipPressScale,
+                            role = Role.Button,
+                            onClick = onRetry,
+                        )
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = "重试",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .pulseBouncyClickable(
+                            pressedScale = NodePulseMotion.chipPressScale,
+                            role = Role.Button,
+                            onClick = onRestoreAndDismiss,
+                        )
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "撤回草稿",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = "退回草稿",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

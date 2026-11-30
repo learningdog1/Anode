@@ -770,9 +770,9 @@ private fun ContentBlockRuleEditorSheet(
             null
         }
     }
-    val canSave = pattern.isNotBlank() && regexSyntaxError == null
-    val sampleMatches = remember(sampleTitle, pattern, matchMode, regexSyntaxError) {
-        if (pattern.isBlank() || regexSyntaxError != null) {
+    val canSave = pattern.isNotBlank() && regexSyntaxError == null && validationError == null
+    val sampleMatches = remember(sampleTitle, pattern, matchMode, regexSyntaxError, validationError) {
+        if (pattern.isBlank() || regexSyntaxError != null || validationError != null) {
             false
         } else {
             ContentFilterEngine.testRuleMatch(sampleTitle, pattern, matchMode)
@@ -808,7 +808,7 @@ private fun ContentBlockRuleEditorSheet(
                 } else {
                     "例如：求购、AFF、代购"
                 },
-                isError = regexSyntaxError != null,
+                isError = regexSyntaxError != null || validationError != null,
                 supportingContent = when {
                     regexSyntaxError != null -> {
                         {

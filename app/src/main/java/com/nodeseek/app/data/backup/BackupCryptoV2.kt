@@ -127,7 +127,7 @@ class BackupCryptoV2(
      * Parses and validates an [EncryptedBackupEnvelope] header without decrypting the payload.
      */
     fun parseEnvelope(rawEnvelopeJson: String): EncryptedBackupEnvelope {
-        val trimmed = rawEnvelopeJson.trim()
+        val trimmed = rawEnvelopeJson.removePrefix("\uFEFF").trim()
         if (trimmed.isEmpty()) {
             throw EncryptedBackupException(
                 kind = EncryptedBackupErrorKind.INVALID_FORMAT,
@@ -384,7 +384,7 @@ class BackupCryptoV2(
          * envelope (as opposed to a v1 plaintext JSON backup).
          */
         fun isEncryptedEnvelope(rawContent: String): Boolean {
-            val trimmed = rawContent.trim()
+            val trimmed = rawContent.removePrefix("\uFEFF").trim()
             if (!trimmed.startsWith("{") || !trimmed.contains(EncryptedBackupEnvelope.FORMAT_MAGIC)) {
                 return false
             }

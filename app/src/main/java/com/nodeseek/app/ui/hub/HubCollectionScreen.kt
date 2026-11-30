@@ -75,6 +75,7 @@ import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.pulseBouncyClickable
 import com.nodeseek.app.ui.theme.pulseGlassSurface
 import com.nodeseek.app.ui.theme.withTabularNumbers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -187,6 +188,9 @@ class HubCollectionViewModel(
         return container.bookmarkAndHistoryRepository.getOfflineBookmarkSnapshot(topicId) != null
     }
 
+    private var serverBookmarksJob: Job? = null
+    private var serverBookmarksGeneration: Long = 0L
+
     init {
         viewModelScope.launch {
             container.bookmarkAndHistoryRepository.observeLocalBookmarks().collect { list ->
@@ -206,17 +210,18 @@ class HubCollectionViewModel(
                 val nextUid = session?.uid ?: 0L
                 if (nextUid != lastUid) {
                     lastUid = nextUid
+                    serverBookmarksGeneration += 1L
+                    serverBookmarksJob?.cancel()
+                    transientState.update {
+                        it.copy(
+                            serverBookmarks = emptyList(),
+                            serverBookmarksPage = 1,
+                            hasMoreServerBookmarks = false,
+                            isLoadingServerBookmarks = session != null,
+                        )
+                    }
                     if (session != null) {
                         refreshServerBookmarks(showSpinner = true)
-                    } else {
-                        transientState.update {
-                            it.copy(
-                                serverBookmarks = emptyList(),
-                                serverBookmarksPage = 1,
-                                hasMoreServerBookmarks = false,
-                                isLoadingServerBookmarks = false,
-                            )
-                        }
                     }
                 }
             }
@@ -228,14 +233,27 @@ class HubCollectionViewModel(
     }
 
     fun refreshAll() {
-        viewModelScope.launch {
+        val currentSession = container.sessionRepository.sessionState.value
+        if (currentSession == null) {
+            transientState.update { it.copy(isRefreshing = false) }
+            return
+        }
+        val expectedUid = currentSession.uid
+        val expectedGen = serverBookmarksGeneration
+        serverBookmarksJob?.cancel()
+        serverBookmarksJob = viewModelScope.launch {
             transientState.update { it.copy(isRefreshing = true) }
             try {
-                if (container.sessionRepository.sessionState.value != null) {
-                    loadServerBookmarksPage(page = 1, append = false)
-                }
+                loadServerBookmarksPage(
+                    page = 1,
+                    append = false,
+                    expectedUid = expectedUid,
+                    expectedGen = expectedGen,
+                )
             } finally {
-                transientState.update { it.copy(isRefreshing = false) }
+                if (serverBookmarksGeneration == expectedGen) {
+                    transientState.update { it.copy(isRefreshing = false) }
+                }
             }
         }
     }
@@ -243,9 +261,16 @@ class HubCollectionViewModel(
     fun loadMoreServerBookmarks() {
         val current = transientState.value
         if (current.isLoadingServerBookmarks || !current.hasMoreServerBookmarks) return
-        if (container.sessionRepository.sessionState.value == null) return
-        viewModelScope.launch {
-            loadServerBookmarksPage(page = current.serverBookmarksPage + 1, append = true)
+        val session = container.sessionRepository.sessionState.value ?: return
+        val expectedUid = session.uid
+        val expectedGen = serverBookmarksGeneration
+        serverBookmarksJob = viewModelScope.launch {
+            loadServerBookmarksPage(
+                page = current.serverBookmarksPage + 1,
+                append = true,
+                expectedUid = expectedUid,
+                expectedGen = expectedGen,
+            )
         }
     }
 
@@ -330,21 +355,37 @@ class HubCollectionViewModel(
     }
 
     private fun refreshServerBookmarks(showSpinner: Boolean) {
-        viewModelScope.launch {
+        val session = container.sessionRepository.sessionState.value ?: return
+        val expectedUid = session.uid
+        val expectedGen = serverBookmarksGeneration
+        serverBookmarksJob?.cancel()
+        serverBookmarksJob = viewModelScope.launch {
             if (showSpinner) {
                 transientState.update { it.copy(isLoadingServerBookmarks = true) }
             }
-            loadServerBookmarksPage(page = 1, append = false)
+            loadServerBookmarksPage(
+                page = 1,
+                append = false,
+                expectedUid = expectedUid,
+                expectedGen = expectedGen,
+            )
         }
     }
 
     private suspend fun loadServerBookmarksPage(
         page: Int,
         append: Boolean,
+        expectedUid: Long,
+        expectedGen: Long,
     ) {
         transientState.update { it.copy(isLoadingServerBookmarks = true) }
         container.bookmarkAndHistoryRepository.getServerBookmarks(page)
             .onSuccess { (items, hasNext) ->
+                if (serverBookmarksGeneration != expectedGen ||
+                    container.sessionRepository.sessionState.value?.uid != expectedUid
+                ) {
+                    return@onSuccess
+                }
                 transientState.update { s ->
                     val merged = if (append) {
                         (s.serverBookmarks + items).distinctBy { it.id }
@@ -360,6 +401,7 @@ class HubCollectionViewModel(
                 }
             }
             .onFailure {
+                if (serverBookmarksGeneration != expectedGen) return@onFailure
                 transientState.update { it.copy(isLoadingServerBookmarks = false) }
             }
     }

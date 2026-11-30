@@ -741,9 +741,27 @@ class PulseHubViewModel(
 
     fun cancelPendingAddAccountIfUnauthenticated() {
         viewModelScope.launch {
+            val wasPendingAddAccount = multiAccountManager.pendingAddAccountFlow.value
+            val hadSessionBefore = container.sessionRepository.sessionState.value != null
             val restored = multiAccountManager.cancelAddAccountIfUnauthenticated()
-            if (restored != null) {
+            if (wasPendingAddAccount && !hadSessionBefore && restored != null) {
                 _events.trySend("已取消添加账号，恢复至 ${restored.username}")
+            }
+        }
+    }
+
+    fun onInternalWebViewDismissed() {
+        viewModelScope.launch {
+            val wasPendingAddAccount = multiAccountManager.pendingAddAccountFlow.value
+            val updatedSession = container.sessionRepository.onWebViewDismissed().getOrNull()
+            if (updatedSession != null) {
+                container.inboxRepository.refreshUnreadCount()
+                _events.trySend("已连接账号：${updatedSession.username}")
+            } else if (wasPendingAddAccount && container.sessionRepository.sessionState.value == null) {
+                val restored = multiAccountManager.cancelAddAccountIfUnauthenticated()
+                if (restored != null) {
+                    _events.trySend("已取消添加账号，恢复至 ${restored.username}")
+                }
             }
         }
     }
@@ -890,25 +908,29 @@ class PulseHubViewModel(
 
     fun onWebViewAuthCompleted() {
         viewModelScope.launch {
-            container.sessionRepository.onWebViewAuthCompleted()
-                .onSuccess { session ->
-                    if (session != null) {
-                        _events.trySend("已连接账号：${session.username}")
-                        val expectedUid = session.uid
-                        val expectedGen = telemetryGeneration
-                        if (isCurrentTelemetryContext(expectedUid, expectedGen)) {
-                            activeTelemetryJob?.cancel()
-                            activeTelemetryJob = viewModelScope.launch {
-                                loadSignedInTelemetry(
-                                    expectedUid = expectedUid,
-                                    expectedGen = expectedGen,
-                                    resetBookmarks = true,
-                                    forceCheckInRefresh = true,
-                                )
-                            }
-                        }
+            val wasPendingAddAccount = multiAccountManager.pendingAddAccountFlow.value
+            val session = container.sessionRepository.onWebViewAuthCompleted().getOrNull()
+            if (session != null) {
+                _events.trySend("已连接账号：${session.username}")
+                val expectedUid = session.uid
+                val expectedGen = telemetryGeneration
+                if (isCurrentTelemetryContext(expectedUid, expectedGen)) {
+                    activeTelemetryJob?.cancel()
+                    activeTelemetryJob = viewModelScope.launch {
+                        loadSignedInTelemetry(
+                            expectedUid = expectedUid,
+                            expectedGen = expectedGen,
+                            resetBookmarks = true,
+                            forceCheckInRefresh = true,
+                        )
                     }
                 }
+            } else if (wasPendingAddAccount && container.sessionRepository.sessionState.value == null) {
+                val restored = multiAccountManager.cancelAddAccountIfUnauthenticated()
+                if (restored != null) {
+                    _events.trySend("未检测到新登录状态，已恢复至 ${restored.username}")
+                }
+            }
         }
     }
 

@@ -1,6 +1,11 @@
 package com.nodeseek.app.domain.backup
 
 import com.nodeseek.app.domain.activity.ActivityMonitorSettings
+import com.nodeseek.app.domain.alerts.AlertEventCategory
+import com.nodeseek.app.domain.alerts.AlertForwardingConfig
+import com.nodeseek.app.domain.alerts.BarkForwardConfig
+import com.nodeseek.app.domain.alerts.TelegramForwardConfig
+import com.nodeseek.app.domain.alerts.WebhookForwardConfig
 import com.nodeseek.app.domain.baseline.BenchmarkBaselineSnapshot
 import com.nodeseek.app.domain.fleet.FleetAssetType
 import com.nodeseek.app.domain.fleet.FleetMonitorSettings
@@ -122,6 +127,7 @@ data class NodePulseFullBackupBundle(
     val netBench: NetBenchBackupDto = NetBenchBackupDto(),
     val valuation: ValuationBackupDto = ValuationBackupDto(),
     val benchmarkBaselines: List<BenchmarkBaselineSnapshot> = emptyList(),
+    val alertForwarding: AlertForwardingBackupDto = AlertForwardingBackupDto(),
 ) {
     fun toCoreV1Bundle(): NodePulseBackupBundle = NodePulseBackupBundle(
         schemaVersion = NodePulseBackupBundle.CURRENT_SCHEMA_VERSION,
@@ -462,6 +468,115 @@ data class ValuationBackupDto(
     val manualFxOverridesToCny: Map<String, String> = emptyMap(),
 )
 
+@Serializable
+data class TelegramForwardBackupDto(
+    val enabled: Boolean = false,
+    val botToken: String = "",
+    val chatId: String = "",
+    val disableNotification: Boolean = false,
+)
+
+@Serializable
+data class BarkForwardBackupDto(
+    val enabled: Boolean = false,
+    val serverUrl: String = BarkForwardConfig.DEFAULT_BARK_SERVER_URL,
+    val deviceKey: String = "",
+    val sound: String = "",
+    val group: String = "Anode",
+    val isArchive: Boolean = true,
+)
+
+@Serializable
+data class WebhookForwardBackupDto(
+    val enabled: Boolean = false,
+    val url: String = "",
+    val secretHeaderName: String = WebhookForwardConfig.DEFAULT_SECRET_HEADER,
+    val secretValue: String = "",
+    val customHeaders: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class AlertForwardingBackupDto(
+    val enabled: Boolean = false,
+    val enabledEvents: Set<String> = AlertEventCategory.entries.map { it.name }.toSet(),
+    val telegram: TelegramForwardBackupDto = TelegramForwardBackupDto(),
+    val bark: BarkForwardBackupDto = BarkForwardBackupDto(),
+    val webhook: WebhookForwardBackupDto = WebhookForwardBackupDto(),
+) {
+    fun configuredChannelCount(): Int {
+        var count = 0
+        if (telegram.botToken.isNotBlank() && telegram.chatId.isNotBlank()) count += 1
+        if (bark.deviceKey.isNotBlank()) count += 1
+        if (webhook.url.isNotBlank()) count += 1
+        return count
+    }
+
+    fun toDomain(): AlertForwardingConfig {
+        val parsedEvents = enabledEvents
+            .mapNotNull { raw ->
+                runCatching { AlertEventCategory.valueOf(raw.trim().uppercase()) }.getOrNull()
+            }
+            .toSet()
+        return AlertForwardingConfig(
+            enabled = enabled,
+            enabledEvents = parsedEvents,
+            telegram = TelegramForwardConfig(
+                enabled = telegram.enabled,
+                botToken = telegram.botToken.trim(),
+                chatId = telegram.chatId.trim(),
+                disableNotification = telegram.disableNotification,
+            ),
+            bark = BarkForwardConfig(
+                enabled = bark.enabled,
+                serverUrl = bark.serverUrl.trim().ifBlank { BarkForwardConfig.DEFAULT_BARK_SERVER_URL },
+                deviceKey = bark.deviceKey.trim(),
+                sound = bark.sound.trim(),
+                group = bark.group.trim().ifBlank { "Anode" },
+                isArchive = bark.isArchive,
+            ),
+            webhook = WebhookForwardConfig(
+                enabled = webhook.enabled,
+                url = webhook.url.trim(),
+                secretHeaderName = webhook.secretHeaderName.trim()
+                    .ifBlank { WebhookForwardConfig.DEFAULT_SECRET_HEADER },
+                secretValue = webhook.secretValue.trim(),
+                customHeaders = webhook.customHeaders.entries
+                    .mapNotNull { (k, v) ->
+                        val cleanKey = k.trim()
+                        if (cleanKey.isEmpty() || v.isEmpty()) null else cleanKey to v
+                    }
+                    .toMap(),
+            ),
+        )
+    }
+}
+
+fun AlertForwardingConfig.toBackupDto(): AlertForwardingBackupDto = AlertForwardingBackupDto(
+    enabled = enabled,
+    enabledEvents = enabledEvents.map { it.name }.toSet(),
+    telegram = TelegramForwardBackupDto(
+        enabled = telegram.enabled,
+        botToken = telegram.botToken,
+        chatId = telegram.chatId,
+        disableNotification = telegram.disableNotification,
+    ),
+    bark = BarkForwardBackupDto(
+        enabled = bark.enabled,
+        serverUrl = bark.serverUrl,
+        deviceKey = bark.deviceKey,
+        sound = bark.sound,
+        group = bark.group,
+        isArchive = bark.isArchive,
+    ),
+    webhook = WebhookForwardBackupDto(
+        enabled = webhook.enabled,
+        url = webhook.url,
+        secretHeaderName = webhook.secretHeaderName,
+        secretValue = webhook.secretValue,
+        customHeaders = webhook.customHeaders,
+    ),
+)
+
 data class EncryptedBackupExportPayload(
     val bundle: NodePulseFullBackupBundle,
     val envelope: EncryptedBackupEnvelope,
@@ -503,6 +618,7 @@ data class EncryptedBackupPreviewSummary(
     val manualFxOverrideCount: Int,
     val targetSyncAccount: BackupSyncTargetAccount? = null,
     val baselineCount: Int = 0,
+    val alertForwardingChannelCount: Int = 0,
 )
 
 data class EncryptedBackupRestoreSummary(
@@ -530,6 +646,7 @@ data class EncryptedBackupRestoreSummary(
     val officialTradeApiKeyImported: Boolean,
     val manualFxOverridesImported: Int,
     val baselinesImported: Int = 0,
+    val alertForwardingChannelsImported: Int = 0,
 ) {
     val hasPendingRemoteBlockSync: Boolean
         get() = pendingRemoteBlockUsers.isNotEmpty()
