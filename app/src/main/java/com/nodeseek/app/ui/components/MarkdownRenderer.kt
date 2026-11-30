@@ -123,6 +123,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -1889,12 +1890,13 @@ private fun NodeSeekTabsCard(
             thickness = 0.8.dp,
         )
 
+        val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val tabBodyHorizontalPaddingPx = with(density) { 14.dp.roundToPx() * 2 }
             val tabTargetWidthPx = if (constraints.hasBoundedWidth && constraints.maxWidth > 0) {
                 (constraints.maxWidth - tabBodyHorizontalPaddingPx).coerceAtLeast(1)
             } else {
-                (context.resources.displayMetrics.widthPixels - with(density) { 64.dp.roundToPx() }).coerceAtLeast(1)
+                with(density) { (screenWidthDp - 64.dp).roundToPx() }.coerceAtLeast(1)
             }
 
             LaunchedEffect(imageLoader, prefetchTargets, tabTargetWidthPx) {
@@ -6069,6 +6071,9 @@ private fun parseBlocksInternal(
             val tabItems = mutableListOf<MdTabItem>()
             var currentTitle: String? = null
             val currentLines = mutableListOf<String>()
+            val rawInnerLines = mutableListOf<String>()
+            var activeFenceChar = '\u0000'
+            var activeFenceLen = 0
 
             fun flushTab() {
                 val title = currentTitle
@@ -6083,24 +6088,56 @@ private fun parseBlocksInternal(
             }
 
             while (i < lines.size) {
-                val inner = lines[i].trim()
+                val rawLine = lines[i]
+                val inner = rawLine.trim()
+                if (activeFenceLen > 0) {
+                    if (isClosingFence(inner, activeFenceChar, activeFenceLen)) {
+                        activeFenceChar = '\u0000'
+                        activeFenceLen = 0
+                    }
+                    rawInnerLines += rawLine
+                    if (currentTitle != null) {
+                        currentLines += rawLine
+                    }
+                    i++
+                    continue
+                }
+                val fenceOpen = parseOpeningFence(inner)
+                if (fenceOpen != null) {
+                    activeFenceChar = fenceOpen.first
+                    activeFenceLen = fenceOpen.second
+                    rawInnerLines += rawLine
+                    if (currentTitle != null) {
+                        currentLines += rawLine
+                    }
+                    i++
+                    continue
+                }
                 if (inner == "::::") {
                     i++
                     break
                 }
-                if (inner.startsWith("::: tab-item")) {
+                rawInnerLines += rawLine
+                if (inner.startsWith("::: tab-item") || inner.startsWith(":::tab-item")) {
                     flushTab()
-                    currentTitle = inner.removePrefix("::: tab-item").trim().ifBlank { "选项 ${tabItems.size + 1}" }
+                    val stripped = if (inner.startsWith("::: tab-item")) {
+                        inner.removePrefix("::: tab-item")
+                    } else {
+                        inner.removePrefix(":::tab-item")
+                    }
+                    currentTitle = stripped.trim().ifBlank { "选项 ${tabItems.size + 1}" }
                 } else if (inner == ":::") {
                     flushTab()
                 } else if (currentTitle != null) {
-                    currentLines += lines[i]
+                    currentLines += rawLine
                 }
                 i++
             }
             flushTab()
             if (tabItems.isNotEmpty()) {
                 result += MdBlock.TabsContainer(tabItems)
+            } else if (rawInnerLines.isNotEmpty()) {
+                result += parseBlocksInternal(rawInnerLines, referenceLinks, depth + 1)
             }
             continue
         }
@@ -6455,7 +6492,7 @@ private fun splitPipeRow(line: String): List<String> {
     val cells = mutableListOf<String>()
     val current = StringBuilder()
     var i = 0
-    var inBackticks = false
+    var activeBacktickRunLen = 0
     while (i < trimmed.length) {
         val ch = trimmed[i]
         if (ch == '\\' && i + 1 < trimmed.length && trimmed[i + 1] == '|') {
@@ -6464,12 +6501,19 @@ private fun splitPipeRow(line: String): List<String> {
             continue
         }
         if (ch == '`') {
-            inBackticks = !inBackticks
-            current.append(ch)
-            i++
+            var runEnd = i
+            while (runEnd < trimmed.length && trimmed[runEnd] == '`') runEnd++
+            val runLen = runEnd - i
+            current.append(trimmed, i, runEnd)
+            activeBacktickRunLen = when {
+                activeBacktickRunLen == 0 -> runLen
+                activeBacktickRunLen == runLen -> 0
+                else -> activeBacktickRunLen
+            }
+            i = runEnd
             continue
         }
-        if (ch == '|' && !inBackticks) {
+        if (ch == '|' && activeBacktickRunLen == 0) {
             cells += current.toString().trim()
             current.clear()
             i++

@@ -112,6 +112,7 @@ data class TopicComposerUiState(
     val pollCreateError: String? = null,
     val pendingLuckyDrawSpec: LuckyDrawSpec? = null,
     val showApiKeyDialog: Boolean = false,
+    val hasPendingUploadImage: Boolean = false,
     val pendingPrivacyImage: PendingComposerImage? = null,
     val pendingCoinConfirm: PendingComposerCoinConfirm? = null,
 ) {
@@ -158,6 +159,7 @@ private data class InternalComposerState(
     val pollCreateError: String? = null,
     val pendingLuckyDrawSpec: LuckyDrawSpec? = null,
     val showApiKeyDialog: Boolean = false,
+    val hasPendingUploadImage: Boolean = false,
     val pendingPrivacyImage: PendingComposerImage? = null,
     val pendingCoinConfirm: PendingComposerCoinConfirm? = null,
 ) {
@@ -209,6 +211,9 @@ class TopicComposerViewModel(
     val events = _events.receiveAsFlow()
 
     private var draftSaveJob: Job? = null
+    private var editLoadJob: Job? = null
+    @Volatile
+    private var hasUserEditedSinceInit: Boolean = false
     @Volatile
     private var hasPendingDraftFlush: Boolean = false
     private var pendingImage: PendingComposerImage? = null
@@ -288,6 +293,7 @@ class TopicComposerViewModel(
             pollCreateError = state.pollCreateError,
             pendingLuckyDrawSpec = state.pendingLuckyDrawSpec,
             showApiKeyDialog = state.showApiKeyDialog,
+            hasPendingUploadImage = state.hasPendingUploadImage,
             pendingPrivacyImage = state.pendingPrivacyImage,
             pendingCoinConfirm = state.pendingCoinConfirm,
         )
@@ -349,6 +355,13 @@ class TopicComposerViewModel(
             }
 
             internalState.update { state ->
+                if (hasUserEditedSinceInit ||
+                    state.hasPublished ||
+                    state.title.isNotBlank() ||
+                    state.markdownContent.isNotBlank()
+                ) {
+                    return@update state
+                }
                 state.copy(
                     title = draft.title,
                     markdownContent = draft.markdownContent,
@@ -362,7 +375,8 @@ class TopicComposerViewModel(
 
     fun loadTopicForEditing(targetTopicId: Long? = editTopicId) {
         val resolvedTopicId = targetTopicId ?: return
-        viewModelScope.launch {
+        editLoadJob?.cancel()
+        editLoadJob = viewModelScope.launch {
             internalState.update {
                 it.copy(isLoadingInitialTopic = true, loadError = null)
             }
@@ -433,11 +447,13 @@ class TopicComposerViewModel(
     }
 
     fun onTitleChanged(newTitle: String) {
+        hasUserEditedSinceInit = true
         internalState.update { it.copy(title = newTitle) }
         scheduleAutoSaveDraft()
     }
 
     fun onMarkdownChanged(newMarkdown: String) {
+        hasUserEditedSinceInit = true
         internalState.update { it.copy(markdownContent = newMarkdown) }
         scheduleAutoSaveDraft()
     }
@@ -450,6 +466,7 @@ class TopicComposerViewModel(
 
         if (isAdminOnlyCategorySlug(normalized)) return
 
+        hasUserEditedSinceInit = true
         internalState.update {
             it.copy(
                 selectedCategorySlug = normalized,
@@ -460,6 +477,7 @@ class TopicComposerViewModel(
     }
 
     fun selectRequiredViewLevel(level: Int) {
+        hasUserEditedSinceInit = true
         internalState.update {
             it.copy(
                 requiredViewLevel = level,
@@ -494,6 +512,7 @@ class TopicComposerViewModel(
     }
 
     fun clearDraftOrReset() {
+        hasUserEditedSinceInit = true
         draftSaveJob?.cancel()
         hasPendingDraftFlush = false
         viewModelScope.launch {
@@ -538,7 +557,6 @@ class TopicComposerViewModel(
 
     override fun onCleared() {
         flushDraftNow()
-        super.onCleared()
     }
 
     private fun scheduleAutoSaveDraft() {
@@ -875,7 +893,7 @@ class TopicComposerViewModel(
                 mimeType = mimeType,
                 fileName = fileName,
             )
-            internalState.update { it.copy(showApiKeyDialog = true) }
+            internalState.update { it.copy(showApiKeyDialog = true, hasPendingUploadImage = true) }
             return
         }
         routeImageThroughPrivacyEditor(bytes = bytes, mimeType = mimeType, fileName = fileName)
@@ -886,12 +904,17 @@ class TopicComposerViewModel(
     }
 
     fun openApiKeyDialog() {
-        internalState.update { it.copy(showApiKeyDialog = true) }
+        internalState.update {
+            it.copy(
+                showApiKeyDialog = true,
+                hasPendingUploadImage = pendingImage != null,
+            )
+        }
     }
 
     fun dismissApiKeyDialog() {
         pendingImage = null
-        internalState.update { it.copy(showApiKeyDialog = false) }
+        internalState.update { it.copy(showApiKeyDialog = false, hasPendingUploadImage = false) }
     }
 
     fun saveApiKeyAndUpload(rawKey: String) {
@@ -902,15 +925,17 @@ class TopicComposerViewModel(
         }
         viewModelScope.launch {
             container.settingsRepository.setNodeImageApiKey(trimmed)
-            internalState.update { it.copy(showApiKeyDialog = false) }
             val queued = pendingImage
             pendingImage = null
+            internalState.update { it.copy(showApiKeyDialog = false, hasPendingUploadImage = false) }
             if (queued != null) {
                 routeImageThroughPrivacyEditor(
                     bytes = queued.bytes,
                     mimeType = queued.mimeType,
                     fileName = queued.fileName,
                 )
+            } else {
+                _events.trySend(TopicComposerUiEvent.ShowMessage("NodeImage API Key 已保存"))
             }
         }
     }

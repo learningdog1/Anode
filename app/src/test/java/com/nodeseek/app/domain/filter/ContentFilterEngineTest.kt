@@ -298,6 +298,14 @@ class ContentFilterEngineTest {
         assertNotNull(ContentFilterEngine.validateRegex("(a+){2,10}"))
         assertNotNull(ContentFilterEngine.validateRegex("a".repeat(257)))
 
+        // Ambiguous/overlapping repeating alternations are rejected while disjoint alternations pass
+        assertNotNull(ContentFilterEngine.validateRegex("(a|a)+$"))
+        assertNotNull(ContentFilterEngine.validateRegex("(a|aa)+$"))
+        assertNotNull(ContentFilterEngine.validateRegex("(.|a)+$"))
+        assertNotNull(ContentFilterEngine.validateRegex("""(\w|a)+"""))
+        assertNotNull(ContentFilterEngine.validateRegex("(a|)+"))
+        assertNull(ContentFilterEngine.validateRegex("(foo|bar)+"))
+
         // Unsafe regex stored in config is safely skipped without backtracking hang
         val unsafeConfig = ContentFilterConfig(
             isEnabled = true,
@@ -317,5 +325,33 @@ class ContentFilterEngineTest {
                 includeBlockedTopics = false,
             ),
         )
+    }
+
+    @Test
+    fun `blockedUsers filter hides blocked authors even when keyword filter is disabled and respects includeBlockedTopics`() {
+        val blocked = listOf(
+            com.nodeseek.app.domain.model.FloorAuthor(uid = 99L, username = "SpamBot"),
+            com.nodeseek.app.domain.model.FloorAuthor(uid = 0L, username = "NoUidTroll"),
+        )
+        val disabledConfig = ContentFilterConfig(isEnabled = false)
+        val byUidTopic = sampleTopic(id = 1L, title = "正常标题").copy(authorId = 99L, authorName = "RenamedUser")
+        val byNameTopic = sampleTopic(id = 2L, title = "正常标题 2").copy(authorId = null, authorName = "nouidtroll")
+        val cleanTopic = sampleTopic(id = 3L, title = "正常标题 3").copy(authorId = 7L, authorName = "Alice")
+
+        val filtered = ContentFilterEngine.filterTopics(
+            topics = listOf(byUidTopic, byNameTopic, cleanTopic),
+            config = disabledConfig,
+            includeBlockedTopics = false,
+            blockedUsers = blocked,
+        )
+        assertEquals(listOf(3L), filtered.map { it.id })
+
+        val bypassed = ContentFilterEngine.filterTopics(
+            topics = listOf(byUidTopic, byNameTopic, cleanTopic),
+            config = disabledConfig,
+            includeBlockedTopics = true,
+            blockedUsers = blocked,
+        )
+        assertEquals(listOf(1L, 2L, 3L), bypassed.map { it.id })
     }
 }

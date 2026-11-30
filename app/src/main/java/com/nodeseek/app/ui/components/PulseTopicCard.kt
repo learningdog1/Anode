@@ -40,6 +40,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -229,7 +230,11 @@ fun resolvePulseTopicCardMetrics(
         // and matches the avatar's horizontal edge inset for any (fontScale, cardScale) pair.
         bookmarkTouchWidth = innerHorizontal * 2 + bookmarkIconSize,
         bookmarkTouchHeight = innerVertical * 2 + authorRowMinHeight,
-        bookmarkEndClearance = bookmarkIconSize + 8.dp,
+        // Row 1 sits inset by innerHorizontal from the card edge while the bookmark box spans
+        // bookmarkTouchWidth from the outer right edge, encroaching (innerHorizontal + bookmarkIconSize)
+        // into Row 1; add +2.dp safety clearance so timestamp never collides with the bookmark hit box
+        // at any (fontScale, cardScale) pair up to 130%.
+        bookmarkEndClearance = bookmarkIconSize + maxOf(8.dp, innerHorizontal + 2.dp),
         titleFontSizeSp = titleFontSizeSp,
         titleLineHeightSp = titleLineHeightSp,
         footerPillMinHeight = footerPillMinHeight,
@@ -500,161 +505,174 @@ fun PulseTopicCard(
             Spacer(modifier = Modifier.height(metrics.titleToFooterSpacing))
 
             // ── Row 3: Telemetry Footer + Floor Resume + Plain Category Tag ──
-            Row(
+            val showRightCategoryTag = showEngagementMetrics && hasCategoryTag
+            val hasTrailingFooter = resumeBadgeText != null || showRightCategoryTag
+            TopicCardFooterLayout(
+                horizontalGap = metrics.footerHorizontalGap,
+                verticalGap = metrics.footerVerticalGap,
+                minLeadingInlineWidth = (96f * metrics.fontScale).coerceIn(72f, 128f).dp,
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(metrics.footerHorizontalGap),
-            ) {
-                FlowRow(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(metrics.footerHorizontalGap),
-                    verticalArrangement = Arrangement.spacedBy(metrics.footerVerticalGap),
-                ) {
-                    if (showEngagementMetrics) {
-                        HeatCommentPill(
-                            replyCount = topic.replyCount,
-                            viewCount = topic.viewCount,
-                            isHotOverride = topic.isHot,
-                            compact = true,
-                            minHeight = metrics.footerPillMinHeight,
-                            horizontalPadding = metrics.footerPillHorizontalPad,
-                            verticalPadding = metrics.footerPillVerticalPad,
-                            iconSize = metrics.footerIconSize,
-                            iconTextGap = metrics.footerPillIconGap,
-                            textStyle = footerPillTextStyle.withTabularNumbers(),
-                            modifier = Modifier.align(Alignment.CenterVertically),
-                        )
-
-                        if (topic.viewCount > 0) {
-                            Row(
-                                modifier = Modifier
-                                    .align(Alignment.CenterVertically)
-                                    .heightIn(min = metrics.footerPillMinHeight),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(metrics.footerPillIconGap),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Visibility,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                                    modifier = Modifier.size(metrics.viewIconSize),
-                                )
-                                Text(
-                                    text = formatCompactCount(topic.viewCount),
-                                    style = footerMetricTextStyle.withTabularNumbers(),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    } else if (hasCategoryTag) {
-                        PulseCardCategoryTag(
-                            categorySlug = topic.categorySlug,
-                            categoryName = topic.categoryName,
-                            isRead = topic.isRead,
-                            metrics = metrics,
-                            onCategoryClick = onCategoryClick,
-                            modifier = Modifier.align(Alignment.CenterVertically),
-                        )
-                    }
-
-                    if (topic.isPinned) {
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.CenterVertically)
-                                .heightIn(min = metrics.footerPillMinHeight)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f))
-                                .padding(
-                                    horizontal = metrics.footerPillHorizontalPad,
-                                    vertical = metrics.footerPillVerticalPad,
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(metrics.footerPillIconGap),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PushPin,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.size(metrics.footerIconSize),
-                            )
-                            Text(
-                                text = "置顶",
-                                style = footerPillTextStyle,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    if ((topic.requiredViewLevel ?: 0) > 0) {
-                        AccessLockChip(
-                            requiredLevel = topic.requiredViewLevel ?: 0,
-                            compact = true,
-                            minHeight = metrics.footerPillMinHeight,
-                            horizontalPadding = metrics.footerPillHorizontalPad,
-                            verticalPadding = metrics.footerPillVerticalPad,
-                            cornerRadius = metrics.footerBadgeCornerRadius,
-                            iconSize = metrics.footerIconSize,
-                            textStyle = footerPillTextStyle.withTabularNumbers(),
-                            modifier = Modifier.align(Alignment.CenterVertically),
-                        )
-                    }
-                }
-
-                val showRightCategoryTag = showEngagementMetrics && hasCategoryTag
-                if (resumeBadgeText != null || showRightCategoryTag) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                leading = {
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(metrics.footerHorizontalGap),
+                        verticalArrangement = Arrangement.spacedBy(metrics.footerVerticalGap),
                     ) {
-                        if (resumeBadgeText != null) {
-                            val resumeShape = RoundedCornerShape(metrics.footerBadgeCornerRadius)
-                            Row(
-                                modifier = Modifier
-                                    .heightIn(min = metrics.footerPillMinHeight)
-                                    .clip(resumeShape)
-                                    .background(
-                                        MaterialTheme.colorScheme.primaryContainer.copy(
-                                            alpha = if (isDark) 0.40f else 0.58f,
-                                        ),
-                                    )
-                                    .border(
-                                        width = 0.7.dp,
-                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                                        shape = resumeShape,
-                                    )
-                                    .padding(
-                                        horizontal = metrics.footerPillHorizontalPad,
-                                        vertical = metrics.footerPillVerticalPad,
-                                    ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = resumeBadgeText,
-                                    style = footerPillTextStyle.withTabularNumbers(),
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                        if (showEngagementMetrics) {
+                            HeatCommentPill(
+                                replyCount = topic.replyCount,
+                                viewCount = topic.viewCount,
+                                isHotOverride = topic.isHot,
+                                compact = true,
+                                minHeight = metrics.footerPillMinHeight,
+                                horizontalPadding = metrics.footerPillHorizontalPad,
+                                verticalPadding = metrics.footerPillVerticalPad,
+                                iconSize = metrics.footerIconSize,
+                                iconTextGap = metrics.footerPillIconGap,
+                                textStyle = footerPillTextStyle.withTabularNumbers(),
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            )
 
-                        if (showRightCategoryTag) {
+                            if (topic.viewCount > 0) {
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterVertically)
+                                        .heightIn(min = metrics.footerPillMinHeight),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(metrics.footerPillIconGap),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Visibility,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                        modifier = Modifier.size(metrics.viewIconSize),
+                                    )
+                                    Text(
+                                        text = formatCompactCount(topic.viewCount),
+                                        style = footerMetricTextStyle.withTabularNumbers(),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        } else if (hasCategoryTag) {
                             PulseCardCategoryTag(
                                 categorySlug = topic.categorySlug,
                                 categoryName = topic.categoryName,
                                 isRead = topic.isRead,
                                 metrics = metrics,
                                 onCategoryClick = onCategoryClick,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            )
+                        }
+
+                        if (topic.isPinned) {
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .heightIn(min = metrics.footerPillMinHeight)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f))
+                                    .padding(
+                                        horizontal = metrics.footerPillHorizontalPad,
+                                        vertical = metrics.footerPillVerticalPad,
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(metrics.footerPillIconGap),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PushPin,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(metrics.footerIconSize),
+                                )
+                                Text(
+                                    text = "置顶",
+                                    style = footerPillTextStyle,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        if ((topic.requiredViewLevel ?: 0) > 0) {
+                            AccessLockChip(
+                                requiredLevel = topic.requiredViewLevel ?: 0,
+                                compact = true,
+                                minHeight = metrics.footerPillMinHeight,
+                                horizontalPadding = metrics.footerPillHorizontalPad,
+                                verticalPadding = metrics.footerPillVerticalPad,
+                                cornerRadius = metrics.footerBadgeCornerRadius,
+                                iconSize = metrics.footerIconSize,
+                                textStyle = footerPillTextStyle.withTabularNumbers(),
+                                modifier = Modifier.align(Alignment.CenterVertically),
                             )
                         }
                     }
-                }
-            }
+                },
+                trailing = if (hasTrailingFooter) {
+                    {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(
+                                space = metrics.footerHorizontalGap,
+                                alignment = Alignment.End,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(metrics.footerVerticalGap),
+                        ) {
+                            if (resumeBadgeText != null) {
+                                val resumeShape = RoundedCornerShape(metrics.footerBadgeCornerRadius)
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterVertically)
+                                        .heightIn(min = metrics.footerPillMinHeight)
+                                        .clip(resumeShape)
+                                        .background(
+                                            MaterialTheme.colorScheme.primaryContainer.copy(
+                                                alpha = if (isDark) 0.40f else 0.58f,
+                                            ),
+                                        )
+                                        .border(
+                                            width = 0.7.dp,
+                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                                            shape = resumeShape,
+                                        )
+                                        .padding(
+                                            horizontal = metrics.footerPillHorizontalPad,
+                                            vertical = metrics.footerPillVerticalPad,
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = resumeBadgeText,
+                                        style = footerPillTextStyle.withTabularNumbers(),
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            if (showRightCategoryTag) {
+                                PulseCardCategoryTag(
+                                    categorySlug = topic.categorySlug,
+                                    categoryName = topic.categoryName,
+                                    isRead = topic.isRead,
+                                    metrics = metrics,
+                                    onCategoryClick = onCategoryClick,
+                                    modifier = Modifier.align(Alignment.CenterVertically),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
         }
 
         if (onBookmarkToggle != null) {
@@ -693,6 +711,88 @@ fun PulseTopicCard(
                         MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
                     },
                     modifier = Modifier.size(metrics.bookmarkIconSize),
+                )
+            }
+        }
+    }
+}
+
+internal fun shouldWrapTopicCardFooterTrailing(
+    maxWidthPx: Int,
+    trailingWidthPx: Int,
+    horizontalGapPx: Int,
+    minLeadingInlineWidthPx: Int,
+): Boolean {
+    if (maxWidthPx <= 0 || trailingWidthPx <= 0) return false
+    val remainingForLeading = maxWidthPx - trailingWidthPx - horizontalGapPx
+    return remainingForLeading < minLeadingInlineWidthPx || trailingWidthPx > (maxWidthPx * 0.56f).toInt()
+}
+
+/**
+ * Single-pass responsive two-slot footer layout for [PulseTopicCard]:
+ * keeps [leading] metrics and [trailing] badges bottom-aligned on one row when room permits,
+ * and drops [trailing] onto a clean right-aligned second row at large font scales (up to 130%)
+ * or narrow dual-pane widths so neither side is ever crushed or clipped.
+ */
+@Composable
+private fun TopicCardFooterLayout(
+    horizontalGap: Dp,
+    verticalGap: Dp,
+    minLeadingInlineWidth: Dp,
+    leading: @Composable () -> Unit,
+    trailing: (@Composable () -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    Layout(
+        content = {
+            leading()
+            if (trailing != null) {
+                trailing()
+            }
+        },
+        modifier = modifier,
+    ) { measurables, constraints ->
+        val maxWidth = constraints.maxWidth
+        val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+        if (measurables.isEmpty()) {
+            return@Layout layout(maxWidth.coerceAtLeast(0), 0) {}
+        }
+        if (measurables.size == 1 || maxWidth == androidx.compose.ui.unit.Constraints.Infinity) {
+            val leadingPlaceable = measurables[0].measure(childConstraints)
+            val width = if (maxWidth != androidx.compose.ui.unit.Constraints.Infinity) maxWidth else leadingPlaceable.width
+            return@Layout layout(width, leadingPlaceable.height) {
+                leadingPlaceable.placeRelative(0, 0)
+            }
+        }
+        val gapPx = horizontalGap.roundToPx()
+        val vGapPx = verticalGap.roundToPx()
+        val minLeadingPx = minLeadingInlineWidth.roundToPx()
+        val trailingPlaceable = measurables[1].measure(childConstraints.copy(maxWidth = maxWidth))
+        val wrapTrailing = shouldWrapTopicCardFooterTrailing(
+            maxWidthPx = maxWidth,
+            trailingWidthPx = trailingPlaceable.width,
+            horizontalGapPx = gapPx,
+            minLeadingInlineWidthPx = minLeadingPx,
+        )
+        if (!wrapTrailing) {
+            val leadingMaxWidth = (maxWidth - trailingPlaceable.width - gapPx).coerceAtLeast(0)
+            val leadingPlaceable = measurables[0].measure(childConstraints.copy(maxWidth = leadingMaxWidth))
+            val totalHeight = maxOf(leadingPlaceable.height, trailingPlaceable.height)
+            layout(maxWidth, totalHeight) {
+                leadingPlaceable.placeRelative(0, totalHeight - leadingPlaceable.height)
+                trailingPlaceable.placeRelative(
+                    x = (maxWidth - trailingPlaceable.width).coerceAtLeast(0),
+                    y = totalHeight - trailingPlaceable.height,
+                )
+            }
+        } else {
+            val leadingPlaceable = measurables[0].measure(childConstraints.copy(maxWidth = maxWidth))
+            val totalHeight = leadingPlaceable.height + vGapPx + trailingPlaceable.height
+            layout(maxWidth, totalHeight) {
+                leadingPlaceable.placeRelative(0, 0)
+                trailingPlaceable.placeRelative(
+                    x = (maxWidth - trailingPlaceable.width).coerceAtLeast(0),
+                    y = leadingPlaceable.height + vGapPx,
                 )
             }
         }

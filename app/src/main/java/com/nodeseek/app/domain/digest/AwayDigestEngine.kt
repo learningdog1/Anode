@@ -5,6 +5,7 @@ import com.nodeseek.app.domain.filter.ContentFilterConfig
 import com.nodeseek.app.domain.filter.ContentFilterEngine
 import com.nodeseek.app.domain.model.AppSettings
 import com.nodeseek.app.domain.model.AwayDigestTriggerMode
+import com.nodeseek.app.domain.model.FloorAuthor
 import com.nodeseek.app.domain.model.TopicSummary
 import java.time.Instant
 import java.time.LocalDateTime
@@ -341,6 +342,43 @@ object AwayDigestEngine {
         return total
     }
 
+    internal fun mergeTopicCandidate(
+        existing: TopicSummary,
+        incoming: TopicSummary,
+    ): TopicSummary {
+        val existingTs = parseTopicTimestampMillis(existing.lastActivityIso)
+        val incomingTs = parseTopicTimestampMillis(incoming.lastActivityIso)
+        val mergedActivityIso = when {
+            existing.lastActivityIso.isBlank() -> incoming.lastActivityIso
+            incoming.lastActivityIso.isBlank() -> existing.lastActivityIso
+            existingTs != null && incomingTs != null ->
+                if (incomingTs > existingTs) incoming.lastActivityIso else existing.lastActivityIso
+            existingTs == null && incomingTs != null -> incoming.lastActivityIso
+            else -> existing.lastActivityIso
+        }
+        return existing.copy(
+            title = existing.title.ifBlank { incoming.title },
+            categorySlug = existing.categorySlug.ifBlank { incoming.categorySlug },
+            categoryName = existing.categoryName.ifBlank { incoming.categoryName },
+            authorId = existing.authorId?.takeIf { it > 0L } ?: incoming.authorId?.takeIf { it > 0L },
+            authorName = existing.authorName.ifBlank { incoming.authorName },
+            authorAvatarUrl = existing.authorAvatarUrl.ifBlank { incoming.authorAvatarUrl },
+            authorLevel = existing.authorLevel ?: incoming.authorLevel,
+            requiredViewLevel = existing.requiredViewLevel ?: incoming.requiredViewLevel,
+            viewCount = maxOf(existing.viewCount, incoming.viewCount),
+            replyCount = maxOf(existing.replyCount, incoming.replyCount),
+            drumstickCount = maxOf(existing.drumstickCount, incoming.drumstickCount),
+            isRead = existing.isRead || incoming.isRead,
+            lastReadFloor = existing.lastReadFloor ?: incoming.lastReadFloor,
+            isBookmarked = existing.isBookmarked || incoming.isBookmarked,
+            isPinned = existing.isPinned || incoming.isPinned,
+            isLocked = existing.isLocked || incoming.isLocked,
+            lastReplierName = existing.lastReplierName?.takeIf { it.isNotBlank() }
+                ?: incoming.lastReplierName?.takeIf { it.isNotBlank() },
+            lastActivityIso = mergedActivityIso,
+        )
+    }
+
     /**
      * Pre-sorts unread away-window candidates using feed-level signals so bounded detail enrichment
      * (`getTopicDetail`) prioritizes the most promising candidates first.
@@ -356,6 +394,7 @@ object AwayDigestEngine {
         reopenedAtMillis: Long,
         limit: Int,
         minAllowedTopicId: Long? = null,
+        blockedUsers: Collection<FloorAuthor> = emptyList(),
     ): List<TopicSummary> {
         if (candidates.isEmpty() || limit <= 0) return emptyList()
         val contentFiltered = ContentFilterEngine.filterTopics(
@@ -363,6 +402,7 @@ object AwayDigestEngine {
             config = filterConfig,
             includeBlockedTopics = includeBlockedTopics,
             activeBoardSlug = "",
+            blockedUsers = blockedUsers,
         )
         return contentFiltered
             .asSequence()
@@ -416,6 +456,7 @@ object AwayDigestEngine {
         maxDigestItems: Int = 10,
         minAllowedTopicId: Long? = null,
         unverifiedCreationTopicIds: Set<Long> = emptySet(),
+        blockedUsers: Collection<FloorAuthor> = emptyList(),
     ): RankedAwayDigestResult {
         if (candidates.isEmpty()) {
             return RankedAwayDigestResult(
@@ -429,19 +470,10 @@ object AwayDigestEngine {
         for (candidate in candidates) {
             if (candidate.id <= 0L || candidate.isPinned) continue
             val existing = deduped[candidate.id]
-            if (existing == null) {
-                deduped[candidate.id] = candidate
+            deduped[candidate.id] = if (existing == null) {
+                candidate
             } else {
-                deduped[candidate.id] = existing.copy(
-                    viewCount = maxOf(existing.viewCount, candidate.viewCount),
-                    replyCount = maxOf(existing.replyCount, candidate.replyCount),
-                    drumstickCount = maxOf(existing.drumstickCount, candidate.drumstickCount),
-                    isRead = existing.isRead || candidate.isRead,
-                    isBookmarked = existing.isBookmarked || candidate.isBookmarked,
-                    categorySlug = existing.categorySlug.ifBlank { candidate.categorySlug },
-                    categoryName = existing.categoryName.ifBlank { candidate.categoryName },
-                    lastActivityIso = existing.lastActivityIso.ifBlank { candidate.lastActivityIso },
-                )
+                mergeTopicCandidate(existing, candidate)
             }
         }
 
@@ -450,6 +482,7 @@ object AwayDigestEngine {
             config = filterConfig,
             includeBlockedTopics = includeBlockedTopics,
             activeBoardSlug = "",
+            blockedUsers = blockedUsers,
         )
 
         var skippedRead = 0

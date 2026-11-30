@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.nodeseek.app.data.local.BlockedUsersCache
 import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.domain.filter.ContentFilterConfig
 import com.nodeseek.app.domain.filter.ContentFilterEngine
@@ -23,6 +24,7 @@ import com.nodeseek.app.domain.repository.SettingsRepository
 import com.nodeseek.app.domain.repository.UserRepository
 import com.nodeseek.app.ui.explore.enrichWithLocalState
 import com.nodeseek.app.ui.explore.isWebVerificationNeeded
+import com.nodeseek.app.ui.explore.mergeBlockedUsersLists
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -64,6 +66,7 @@ data class BoardsUiState(
     val searchErrorMessage: String? = null,
     val searchNextPageError: String? = null,
     val isSearchChallengeRequired: Boolean = false,
+    val filteredOutSearchTopicCount: Int = 0,
     val snackbarMessage: String? = null,
 ) {
     val matchingCategories: List<Category>
@@ -105,11 +108,22 @@ private data class InternalBoardsState(
     val snackbarMessage: String? = null,
 )
 
+private data class BoardsBookmarkedSnapshot(
+    val ids: Set<Long>,
+    val isLoaded: Boolean,
+)
+
+private data class BoardsReadSnapshot(
+    val entries: Map<Long, ReadHistoryEntry> = emptyMap(),
+    val isLoaded: Boolean = false,
+)
+
 private data class BoardsLocalOverlay(
     val session: AccountSession?,
-    val bookmarkedIds: Set<Long>,
-    val readMap: Map<Long, ReadHistoryEntry>,
+    val bookmarkedSnapshot: BoardsBookmarkedSnapshot,
+    val readSnapshot: BoardsReadSnapshot,
     val filterConfig: ContentFilterConfig,
+    val blockedUsers: List<FloorAuthor>,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -120,6 +134,7 @@ class BoardsViewModel(
     private val bookmarkAndHistoryRepository: BookmarkAndHistoryRepository,
     private val settingsRepository: SettingsRepository,
     private val contentFilterRepository: ContentFilterRepository,
+    private val blockedUsersCache: BlockedUsersCache? = null,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(InternalBoardsState())
@@ -130,23 +145,33 @@ class BoardsViewModel(
         .map { list -> list.ifEmpty { Category.DEFAULT_CATEGORIES } }
         .stateIn(viewModelScope, SharingStarted.Lazily, Category.DEFAULT_CATEGORIES)
 
-    private val cachedBookmarkedIds = MutableStateFlow(
-        (bookmarkAndHistoryRepository.observeBookmarkedIds() as? StateFlow<Set<Long>>)?.value
-            ?: emptySet(),
+    private val cachedBookmarkedSnapshot = MutableStateFlow(
+        (bookmarkAndHistoryRepository.observeBookmarkedIds() as? StateFlow<Set<Long>>)?.let {
+            BoardsBookmarkedSnapshot(ids = it.value, isLoaded = true)
+        } ?: BoardsBookmarkedSnapshot(ids = emptySet(), isLoaded = false),
     )
 
-    @Volatile
-    private var hasReceivedBookmarkedIds =
-        bookmarkAndHistoryRepository.observeBookmarkedIds() is StateFlow<*>
-
-    private val readStateMapFlow = _state
+    private val readSnapshotFlow = _state
         .map { s -> s.rawSearchTopics.mapTo(HashSet()) { it.id } }
         .distinctUntilChanged()
         .flatMapLatest { ids ->
-            if (ids.isEmpty()) flowOf(emptyMap())
+            if (ids.isEmpty()) flowOf(BoardsReadSnapshot(emptyMap(), isLoaded = false))
             else bookmarkAndHistoryRepository.observeReadStateMap(ids)
+                .map { BoardsReadSnapshot(entries = it, isLoaded = true) }
         }
-        .stateIn(viewModelScope, SharingStarted.Lazily, emptyMap())
+        .stateIn(viewModelScope, SharingStarted.Lazily, BoardsReadSnapshot())
+
+    private val blockedUsersFlow: StateFlow<List<FloorAuthor>> = combine(
+        forumRepository.observeBlockedUsers(),
+        sessionRepository.sessionState
+            .map { it?.uid ?: 0L }
+            .distinctUntilChanged()
+            .flatMapLatest { uid ->
+                blockedUsersCache?.observeBlockedUsersForUid(uid) ?: flowOf(emptyList())
+            },
+    ) { repoBlocked, cacheBlocked ->
+        mergeBlockedUsersLists(repoBlocked, cacheBlocked)
+    }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     val uiState: StateFlow<BoardsUiState> = combine(
         _state,
@@ -155,20 +180,30 @@ class BoardsViewModel(
         settingsRepository.recentSearchQueries,
         combine(
             sessionRepository.sessionState,
-            cachedBookmarkedIds,
-            readStateMapFlow,
+            cachedBookmarkedSnapshot,
+            readSnapshotFlow,
             contentFilterRepository.config,
-        ) { session, bookmarks, reads, filterConfig ->
+            blockedUsersFlow,
+        ) { session, bookmarks, reads, filterConfig, blockedUsers ->
             BoardsLocalOverlay(
                 session = session,
-                bookmarkedIds = bookmarks,
-                readMap = reads,
+                bookmarkedSnapshot = bookmarks,
+                readSnapshot = reads,
                 filterConfig = filterConfig,
+                blockedUsers = blockedUsers,
             )
         },
     ) { s, categories, settings, recentQueries, overlay ->
         val includeBlocked = settings.includeBlockedTopics
         val filterConfig = overlay.filterConfig
+        val filteredTopics = ContentFilterEngine.filterTopics(
+            topics = s.rawSearchTopics,
+            config = filterConfig,
+            includeBlockedTopics = includeBlocked,
+            activeBoardSlug = s.searchCategoryFilterSlug,
+            blockedUsers = overlay.blockedUsers,
+        )
+        val filteredOutCount = (s.rawSearchTopics.size - filteredTopics.size).coerceAtLeast(0)
         BoardsUiState(
             categories = categories,
             recentSearchQueries = recentQueries,
@@ -178,12 +213,14 @@ class BoardsViewModel(
             searchScope = s.searchScope,
             searchCategoryFilterSlug = s.searchCategoryFilterSlug,
             searchSort = s.searchSort,
-            searchTopics = ContentFilterEngine.filterTopics(
-                topics = s.rawSearchTopics,
-                config = filterConfig,
-                includeBlockedTopics = includeBlocked,
-                activeBoardSlug = s.searchCategoryFilterSlug,
-            ).map { it.enrichWithLocalState(overlay.bookmarkedIds, overlay.readMap) },
+            searchTopics = filteredTopics.map {
+                it.enrichWithLocalState(
+                    bookmarkedIds = overlay.bookmarkedSnapshot.ids,
+                    readMap = overlay.readSnapshot.entries,
+                    authoritativeBookmarks = overlay.bookmarkedSnapshot.isLoaded,
+                    authoritativeReadMap = overlay.readSnapshot.isLoaded,
+                )
+            },
             searchUsers = s.searchUsers,
             isSearching = s.isSearching,
             isSearchingNextPage = s.isSearchingNextPage,
@@ -192,6 +229,7 @@ class BoardsViewModel(
             searchErrorMessage = s.searchErrorMessage,
             searchNextPageError = s.searchNextPageError,
             isSearchChallengeRequired = s.isSearchChallengeRequired,
+            filteredOutSearchTopicCount = filteredOutCount,
             snackbarMessage = s.snackbarMessage,
         )
     }.stateIn(viewModelScope, SharingStarted.Lazily, BoardsUiState())
@@ -199,8 +237,7 @@ class BoardsViewModel(
     init {
         viewModelScope.launch {
             bookmarkAndHistoryRepository.observeBookmarkedIds().collect { ids ->
-                cachedBookmarkedIds.value = ids
-                hasReceivedBookmarkedIds = true
+                cachedBookmarkedSnapshot.value = BoardsBookmarkedSnapshot(ids = ids, isLoaded = true)
             }
         }
         viewModelScope.launch {
@@ -236,14 +273,26 @@ class BoardsViewModel(
 
     fun selectSearchScope(scope: SearchScope) {
         if (_state.value.searchScope == scope) return
+        val hasInput = _state.value.queryInput.isNotBlank()
+        if (!hasInput) {
+            searchJob?.cancel()
+            searchJob = null
+        }
         _state.update {
             it.copy(
                 searchScope = scope,
+                submittedQuery = if (hasInput) it.submittedQuery else "",
+                rawSearchTopics = if (hasInput) it.rawSearchTopics else emptyList(),
+                searchUsers = if (hasInput) it.searchUsers else emptyList(),
+                searchHasNextPage = if (hasInput) it.searchHasNextPage else false,
+                isSearching = false,
+                isSearchingNextPage = false,
                 searchErrorMessage = null,
                 searchNextPageError = null,
+                isSearchChallengeRequired = false,
             )
         }
-        if (_state.value.queryInput.isNotBlank()) {
+        if (hasInput) {
             submitSearch()
         }
     }
@@ -302,17 +351,18 @@ class BoardsViewModel(
     }
 
     private suspend fun isTopicBookmarked(topic: TopicSummary): Boolean {
+        val snapshot = cachedBookmarkedSnapshot.value
+        if (snapshot.isLoaded) return topic.id in snapshot.ids
         if (topic.isBookmarked) return true
-        if (topic.id in cachedBookmarkedIds.value) return true
         val liveIds = (bookmarkAndHistoryRepository.observeBookmarkedIds() as? StateFlow<Set<Long>>)?.value
-        if (liveIds?.contains(topic.id) == true) return true
-        if (!hasReceivedBookmarkedIds) {
-            val emittedIds = bookmarkAndHistoryRepository.observeBookmarkedIds().firstOrNull()
-            if (emittedIds != null) {
-                cachedBookmarkedIds.value = emittedIds
-                hasReceivedBookmarkedIds = true
-                if (topic.id in emittedIds) return true
-            }
+        if (liveIds != null) {
+            cachedBookmarkedSnapshot.value = BoardsBookmarkedSnapshot(ids = liveIds, isLoaded = true)
+            return topic.id in liveIds
+        }
+        val emittedIds = bookmarkAndHistoryRepository.observeBookmarkedIds().firstOrNull()
+        if (emittedIds != null) {
+            cachedBookmarkedSnapshot.value = BoardsBookmarkedSnapshot(ids = emittedIds, isLoaded = true)
+            return topic.id in emittedIds
         }
         return bookmarkAndHistoryRepository.getOfflineBookmarkSnapshot(topic.id) != null
     }
@@ -328,10 +378,14 @@ class BoardsViewModel(
                     detailSnapshot = null,
                     syncedWithServer = false,
                 )
-                cachedBookmarkedIds.update { it + topic.id }
+                cachedBookmarkedSnapshot.update {
+                    BoardsBookmarkedSnapshot(ids = it.ids + topic.id, isLoaded = true)
+                }
             } else {
                 bookmarkAndHistoryRepository.removeLocalBookmark(topic.id)
-                cachedBookmarkedIds.update { it - topic.id }
+                cachedBookmarkedSnapshot.update {
+                    BoardsBookmarkedSnapshot(ids = it.ids - topic.id, isLoaded = true)
+                }
             }
             if (isSignedIn) {
                 bookmarkAndHistoryRepository.setTopicBookmarked(topic.id, targetBookmarked)
@@ -417,7 +471,13 @@ class BoardsViewModel(
                     onSuccess = { users ->
                         _state.update {
                             it.copy(
-                                searchUsers = users.distinctBy { member -> member.uid },
+                                searchUsers = users.distinctBy { member ->
+                                    if (member.uid > 0L) {
+                                        "u:${member.uid}"
+                                    } else {
+                                        "n:${member.username.trim().lowercase()}"
+                                    }
+                                },
                                 isSearching = false,
                                 isSearchingNextPage = false,
                                 searchHasNextPage = false,
@@ -494,6 +554,7 @@ class BoardsViewModel(
     companion object {
         fun factory(
             container: AppContainer,
+            blockedUsersCache: BlockedUsersCache? = null,
         ): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 BoardsViewModel(
@@ -503,6 +564,7 @@ class BoardsViewModel(
                     bookmarkAndHistoryRepository = container.bookmarkAndHistoryRepository,
                     settingsRepository = container.settingsRepository,
                     contentFilterRepository = container.contentFilterRepository,
+                    blockedUsersCache = blockedUsersCache,
                 )
             }
         }

@@ -371,4 +371,60 @@ class TopicLongImageRendererTest {
             )
         }
     }
+
+    @Test
+    fun `splitCodeBlockNode preserves ANSI SGR state across page boundaries and preview sampleSize caps height`() {
+        val deterministicMeasurer = object : LongImageTextMeasurer {
+            override fun measureTextHeightDp(
+                text: String,
+                widthDp: Float,
+                textSp: Float,
+                bold: Boolean,
+                monospace: Boolean,
+                lineSpacingMult: Float,
+            ): Float = estimateJvmTextHeightDp(text, widthDp, textSp, lineSpacingMult)
+        }
+
+        // Open bright green ANSI foreground on line 1 without resetting across 90 lines so split occurs across pages
+        val ansiLines = buildString {
+            appendLine("```ansi")
+            appendLine("\u001B[1;32mLine 1 starts bold green")
+            for (i in 2..90) {
+                appendLine("Line $i continues bold green output with enough text to wrap nicely across lines")
+            }
+            appendLine("\u001B[0mDone")
+            appendLine("```")
+        }
+        val request = TopicLongImageRequest(
+            topicId = 777L,
+            title = "ANSI Multi-Page Continuity",
+            categorySlug = "tech",
+            categoryName = "技术",
+            targetFloor = sampleOpeningFloor().copy(markdownBody = ansiLines),
+            topicUrl = "https://www.nodeseek.com/post-777-1",
+            includeQrCode = true,
+        )
+
+        val slices = TopicLongImageRenderer.planPages(
+            request = request,
+            measurer = deterministicMeasurer,
+            maxPageHeightDp = 950f,
+        )
+        val codeChunks = slices.flatMap { it.blocks }.map { it.node }.filterIsInstance<LongImageRenderNode.CodeBlock>()
+        assertTrue("Expected ANSI code block to split into multiple chunks, got ${codeChunks.size}", codeChunks.size >= 2)
+        assertEquals(com.nodeseek.app.ui.components.AnsiSgrState.Default, codeChunks.first().initialAnsiState)
+        assertTrue(
+            "Continuation ANSI chunk must carry bold state across page split",
+            codeChunks[1].initialAnsiState.isBold,
+        )
+        assertNotNull(
+            "Continuation ANSI chunk must carry green foreground across page split",
+            codeChunks[1].initialAnsiState.fg,
+        )
+
+        // Preview bitmap sample size stays power-of-2 and keeps decoded preview height <= 3600px
+        assertEquals(1, computeLongImagePreviewSampleSize(3200))
+        assertEquals(2, computeLongImagePreviewSampleSize(4500))
+        assertEquals(4, computeLongImagePreviewSampleSize(11200))
+    }
 }

@@ -22,6 +22,7 @@ import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.TextUtils
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.ImageSpan
@@ -122,6 +123,7 @@ internal sealed interface LongImageRenderNode {
         val lines: List<String>,
         val isAnsi: Boolean,
         val truncatedOmittedLines: Int = 0,
+        val initialAnsiState: AnsiSgrState = AnsiSgrState.Default,
     ) : LongImageRenderNode
 
     data class ListBlock(
@@ -252,6 +254,7 @@ object TopicLongImageRenderer {
     private const val CONTENT_WIDTH_DP = LOGICAL_WIDTH_DP - (OUTER_INSET_DP + CARD_PAD_H_DP) * 2f
     private const val BLOCK_GAP_DP = 10f
     private const val CONTINUATION_HEADER_DP = 44f
+    private const val FOOTER_TOP_GAP_DP = 12f
     private const val QR_FOOTER_HEIGHT_DP = 124f
     private const val SIMPLE_FOOTER_HEIGHT_DP = 44f
 
@@ -315,7 +318,7 @@ object TopicLongImageRenderer {
     ): List<LongImagePageSlice> {
         val plan = buildPresentationPlan(request)
         val effectiveMaxPage = maxPageHeightDp.coerceAtLeast(900f)
-        val footerReserve = if (plan.qrMatrix != null) QR_FOOTER_HEIGHT_DP else SIMPLE_FOOTER_HEIGHT_DP
+        val footerReserve = FOOTER_TOP_GAP_DP + if (plan.qrMatrix != null) QR_FOOTER_HEIGHT_DP else SIMPLE_FOOTER_HEIGHT_DP
         val chromeOverheadFirst = OUTER_INSET_DP * 2f + CARD_PAD_V_DP * 2f
         val chromeOverheadCont = chromeOverheadFirst + CONTINUATION_HEADER_DP
         val freshContBudget = (effectiveMaxPage - chromeOverheadCont - footerReserve).coerceAtLeast(200f)
@@ -586,7 +589,7 @@ object TopicLongImageRenderer {
             val headerExtra = if (pageNumber > 1) CONTINUATION_HEADER_DP else 0f
             val includeQr = isLast && plan.qrMatrix != null
             val footerH = if (includeQr) QR_FOOTER_HEIGHT_DP else SIMPLE_FOOTER_HEIGHT_DP
-            val totalH = (OUTER_INSET_DP * 2f + CARD_PAD_V_DP * 2f + headerExtra + contentH + footerH)
+            val totalH = (OUTER_INSET_DP * 2f + CARD_PAD_V_DP * 2f + headerExtra + contentH + FOOTER_TOP_GAP_DP + footerH)
                 .coerceAtMost(effectiveMaxPage)
             LongImagePageSlice(
                 pageIndex = pageNumber,
@@ -681,7 +684,7 @@ object TopicLongImageRenderer {
         assets: TopicLongImageAssets,
         measurer: LongImageTextMeasurer,
     ): List<LongImageRenderNode.InlineText> {
-        val w = if (node.isQuoteChild) CONTENT_WIDTH_DP - 24f else CONTENT_WIDTH_DP
+        val w = if (node.isQuoteChild) CONTENT_WIDTH_DP - 20f else CONTENT_WIDTH_DP
         val overhead = if (node.isQuoteChild) 16f else 2f
         val textBudget = (maxHeightDp - overhead).coerceAtLeast(60f)
 
@@ -884,12 +887,23 @@ object TopicLongImageRenderer {
             chunks += buf.toList()
         }
         if (chunks.isEmpty()) return listOf(node)
+        var runningAnsiState = node.initialAnsiState
         return chunks.mapIndexed { idx, linesChunk ->
+            val chunkInitialState = runningAnsiState
+            if (node.isAnsi) {
+                for (rawLine in linesChunk) {
+                    runningAnsiState = AnsiAndCodeFormatter.parseAnsiLine(
+                        rawText = rawLine,
+                        initialState = runningAnsiState,
+                    ).second
+                }
+            }
             LongImageRenderNode.CodeBlock(
                 language = node.language,
                 lines = linesChunk,
                 isAnsi = node.isAnsi,
                 truncatedOmittedLines = if (idx == chunks.lastIndex) node.truncatedOmittedLines else 0,
+                initialAnsiState = chunkInitialState,
             )
         }
     }
@@ -974,7 +988,11 @@ object TopicLongImageRenderer {
         return slices.mapNotNull { slice ->
             val widthPx = (LOGICAL_WIDTH_DP * DENSITY_SCALE).roundToInt().coerceAtLeast(1)
             val heightPx = (slice.totalLogicalHeightDp * DENSITY_SCALE).roundToInt().coerceAtLeast(1)
-            val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888) ?: return@mapNotNull null
+            val bitmap = try {
+                Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+            } catch (_: OutOfMemoryError) {
+                return@mapNotNull null
+            } ?: return@mapNotNull null
             try {
                 bitmap.eraseColor(Color.TRANSPARENT)
                 val canvas = Canvas(bitmap)
@@ -1000,6 +1018,8 @@ object TopicLongImageRenderer {
                     widthPx = widthPx,
                     heightPx = heightPx,
                 )
+            } catch (_: OutOfMemoryError) {
+                null
             } finally {
                 if (!bitmap.isRecycled) {
                     bitmap.recycle()
@@ -1086,12 +1106,12 @@ object TopicLongImageRenderer {
         savedCount
     }
 
-    fun shareImages(
+    fun prepareShareChooserIntent(
         context: Context,
         images: List<RenderedTopicLongImage>,
         title: String,
-    ): Boolean {
-        if (images.isEmpty()) return false
+    ): Intent? {
+        if (images.isEmpty()) return null
         return runCatching {
             val dir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
             val uris = ArrayList<android.net.Uri>(images.size)
@@ -1119,9 +1139,19 @@ object TopicLongImageRenderer {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
             }
-            val chooser = Intent.createChooser(intent, "分享杂志长图").apply {
+            Intent.createChooser(intent, "分享杂志长图").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+        }.getOrNull()
+    }
+
+    fun shareImages(
+        context: Context,
+        images: List<RenderedTopicLongImage>,
+        title: String,
+    ): Boolean {
+        val chooser = prepareShareChooserIntent(context, images, title) ?: return false
+        return runCatching {
             context.startActivity(chooser)
             true
         }.getOrDefault(false)
@@ -1300,24 +1330,32 @@ object TopicLongImageRenderer {
         }
 
         is LongImageRenderNode.InlineText -> {
-            val w = if (node.isQuoteChild) CONTENT_WIDTH_DP - 24f else CONTENT_WIDTH_DP
+            val baseW = if (node.isQuoteChild) CONTENT_WIDTH_DP - 20f else CONTENT_WIDTH_DP
+            val hasRich = hasRichInlineSpans(node.tokens)
+            val hasSticker = hasInlineStickerToken(node.tokens)
+            val effectiveW = if (hasRich) baseW * 0.94f else baseW
             val plain = flattenTokensPlainText(node.tokens)
             val h = measurer.measureTextHeightDp(
                 text = plain,
-                widthDp = w,
+                widthDp = effectiveW,
                 textSp = 14f,
                 lineSpacingMult = 1.42f,
             )
-            if (node.isQuoteChild) h + 16f else h + 2f
+            val stickerPad = if (hasSticker) 4f else 0f
+            if (node.isQuoteChild) h + 16f + stickerPad else h + 2f + stickerPad
         }
 
         is LongImageRenderNode.ImageBlock -> {
-            val bmp = assets.get(resolveAssetLookupUrl(node.imageUrl))
-            if (bmp != null && bmp.width > 0 && bmp.height > 0) {
-                val aspect = bmp.height.toFloat() / bmp.width.toFloat()
-                (CONTENT_WIDTH_DP * aspect).coerceIn(100f, 380f) + 6f
+            if (NodeSeekStickerCatalog.resolveFromAssetUrl(node.imageUrl) != null) {
+                96f
             } else {
-                84f
+                val bmp = assets.get(resolveAssetLookupUrl(node.imageUrl))
+                if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                    val aspect = bmp.height.toFloat() / bmp.width.toFloat()
+                    (CONTENT_WIDTH_DP * aspect).coerceIn(100f, 380f) + 6f
+                } else {
+                    84f
+                }
             }
         }
 
@@ -1692,19 +1730,35 @@ object TopicLongImageRenderer {
 
             is LongImageRenderNode.ImageBlock -> {
                 val bmp = assets.get(resolveAssetLookupUrl(node.imageUrl))
+                val isStandaloneSticker = NodeSeekStickerCatalog.resolveFromAssetUrl(node.imageUrl) != null
                 val boxRect = RectF(leftX, topY, rightX, topY + measuredHeightDp - 4f)
                 if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
-                    canvas.save()
-                    val clip = Path().apply { addRoundRect(boxRect, 12f, 12f, Path.Direction.CW) }
-                    canvas.clipPath(clip)
-                    canvas.drawBitmap(bmp, null, boxRect, Paint(Paint.FILTER_BITMAP_FLAG))
-                    canvas.restore()
-                    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = palette.outlineVariant
-                        style = Paint.Style.STROKE
-                        strokeWidth = 0.8f
+                    if (isStandaloneSticker) {
+                        val stickerBox = RectF(
+                            boxRect.centerX() - 44f,
+                            boxRect.centerY() - 44f,
+                            boxRect.centerX() + 44f,
+                            boxRect.centerY() + 44f,
+                        )
+                        val fitted = fitBitmapRectInside(bmp.width, bmp.height, stickerBox)
+                        canvas.drawBitmap(bmp, null, fitted, Paint(Paint.FILTER_BITMAP_FLAG))
+                    } else {
+                        val fitted = fitBitmapRectInside(bmp.width, bmp.height, boxRect)
+                        canvas.save()
+                        val clip = Path().apply { addRoundRect(boxRect, 12f, 12f, Path.Direction.CW) }
+                        canvas.clipPath(clip)
+                        if (fitted.width() < boxRect.width() - 1f || fitted.height() < boxRect.height() - 1f) {
+                            canvas.drawRect(boxRect, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.surfaceLow })
+                        }
+                        canvas.drawBitmap(bmp, null, fitted, Paint(Paint.FILTER_BITMAP_FLAG))
+                        canvas.restore()
+                        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            color = palette.outlineVariant
+                            style = Paint.Style.STROKE
+                            strokeWidth = 0.8f
+                        }
+                        canvas.drawRoundRect(boxRect, 12f, 12f, borderPaint)
                     }
-                    canvas.drawRoundRect(boxRect, 12f, 12f, borderPaint)
                 } else {
                     drawImagePlaceholder(canvas, boxRect, node.alt, node.imageUrl, palette, recordedTexts)
                 }
@@ -1720,10 +1774,16 @@ object TopicLongImageRenderer {
                     val cellRect = RectF(cx, topY, cx + cellW, topY + cellH)
                     val bmp = assets.get(resolveAssetLookupUrl(item.imageUrl))
                     if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+                        val srcRect = centerCropSourceRect(
+                            bmpWidth = bmp.width,
+                            bmpHeight = bmp.height,
+                            targetWidth = cellRect.width(),
+                            targetHeight = cellRect.height(),
+                        )
                         canvas.save()
                         val clip = Path().apply { addRoundRect(cellRect, 10f, 10f, Path.Direction.CW) }
                         canvas.clipPath(clip)
-                        canvas.drawBitmap(bmp, null, cellRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                        canvas.drawBitmap(bmp, srcRect, cellRect, Paint(Paint.FILTER_BITMAP_FLAG))
                         canvas.restore()
                     } else {
                         drawImagePlaceholder(canvas, cellRect, item.alt, item.imageUrl, palette, recordedTexts)
@@ -1767,7 +1827,7 @@ object TopicLongImageRenderer {
 
                 var codeY = topY + 35f
                 val codeW = width - 24f
-                var ansiState = AnsiSgrState.Default
+                var ansiState = node.initialAnsiState
                 val defaultFgCompose = androidx.compose.ui.graphics.Color(palette.onCodeSurface)
                 for (line in node.lines) {
                     val spannable = if (node.isAnsi) {
@@ -1871,11 +1931,12 @@ object TopicLongImageRenderer {
                         text = title,
                         x = leftX + c * colW + 8f,
                         centerY = topY + rowH / 2f,
-                        maxWidth = colW - 14f,
+                        maxWidth = colW - 16f,
                         textSp = 11.5f,
                         color = palette.onSurface,
                         bold = true,
                         recordedTexts = recordedTexts,
+                        textAlign = node.alignments.getOrElse(c) { TextAlign.Start },
                     )
                 }
                 node.rows.forEachIndexed { rIdx, row ->
@@ -1892,11 +1953,12 @@ object TopicLongImageRenderer {
                             text = cell,
                             x = leftX + c * colW + 8f,
                             centerY = ry + rowH / 2f,
-                            maxWidth = colW - 14f,
+                            maxWidth = colW - 16f,
                             textSp = 11.2f,
                             color = palette.onSurfaceVariant,
                             bold = false,
                             recordedTexts = recordedTexts,
+                            textAlign = node.alignments.getOrElse(c) { TextAlign.Start },
                         )
                     }
                 }
@@ -2181,6 +2243,7 @@ object TopicLongImageRenderer {
                 bold = false,
                 lineSpacingMult = 1.25f,
                 recordedTexts = recordedTexts,
+                maxLines = 2,
             )
         } else {
             drawSingleLineText(
@@ -2477,6 +2540,7 @@ object TopicLongImageRenderer {
         bold: Boolean = false,
         lineSpacingMult: Float = 1.35f,
         recordedTexts: MutableList<String>?,
+        maxLines: Int = Int.MAX_VALUE,
     ): Float {
         if (recordedTexts != null && text.isNotBlank()) {
             recordedTexts += text
@@ -2493,6 +2557,12 @@ object TopicLongImageRenderer {
             ?.setAlignment(Layout.Alignment.ALIGN_NORMAL)
             ?.setLineSpacing(0f, lineSpacingMult)
             ?.setIncludePad(false)
+            ?.apply {
+                if (maxLines in 1 until Int.MAX_VALUE) {
+                    setMaxLines(maxLines)
+                    setEllipsize(TextUtils.TruncateAt.END)
+                }
+            }
             ?.build()
         if (layout != null) {
             canvas.save()
@@ -2550,6 +2620,7 @@ object TopicLongImageRenderer {
         color: Int,
         bold: Boolean,
         recordedTexts: MutableList<String>?,
+        textAlign: TextAlign = TextAlign.Start,
     ): Float {
         if (recordedTexts != null && text.isNotBlank()) {
             recordedTexts += text
@@ -2562,9 +2633,15 @@ object TopicLongImageRenderer {
         val fitted = ellipsizeToWidth(text, paint, maxWidth)
         val fm = paint.fontMetrics
         val baseline = if (fm != null) centerY - (fm.ascent + fm.descent) / 2f else centerY
-        canvas.drawText(fitted, x, baseline, paint)
         val measuredW = paint.measureText(fitted)
-        return if (measuredW > 0f) measuredW else (fitted.length * textSp * 0.55f).coerceAtMost(maxWidth)
+        val effectiveW = if (measuredW > 0f) measuredW else (fitted.length * textSp * 0.55f).coerceAtMost(maxWidth)
+        val alignedX = when (textAlign) {
+            TextAlign.Center -> x + ((maxWidth - effectiveW) / 2f).coerceAtLeast(0f)
+            TextAlign.End, TextAlign.Right -> x + (maxWidth - effectiveW).coerceAtLeast(0f)
+            else -> x
+        }
+        canvas.drawText(fitted, alignedX, baseline, paint)
+        return effectiveW
     }
 
     private fun drawCenteredText(
@@ -2660,6 +2737,72 @@ object TopicLongImageRenderer {
         val budget = (maxWidth - paint.measureText(ellipsis)).coerceAtLeast(0f)
         val count = paint.breakText(text, true, budget, null)
         return if (count <= 0) ellipsis else text.substring(0, count).trimEnd() + ellipsis
+    }
+
+    internal fun fitBitmapRectInside(bmpWidth: Int, bmpHeight: Int, bounds: RectF): RectF {
+        if (bmpWidth <= 0 || bmpHeight <= 0 || bounds.width() <= 0f || bounds.height() <= 0f) {
+            return RectF(bounds)
+        }
+        val scale = min(bounds.width() / bmpWidth.toFloat(), bounds.height() / bmpHeight.toFloat())
+        val drawW = bmpWidth * scale
+        val drawH = bmpHeight * scale
+        val left = bounds.left + (bounds.width() - drawW) / 2f
+        val top = bounds.top + (bounds.height() - drawH) / 2f
+        return RectF(left, top, left + drawW, top + drawH)
+    }
+
+    internal fun centerCropSourceRect(
+        bmpWidth: Int,
+        bmpHeight: Int,
+        targetWidth: Float,
+        targetHeight: Float,
+    ): Rect {
+        if (bmpWidth <= 0 || bmpHeight <= 0 || targetWidth <= 0f || targetHeight <= 0f) {
+            return Rect(0, 0, bmpWidth.coerceAtLeast(0), bmpHeight.coerceAtLeast(0))
+        }
+        val bmpAspect = bmpWidth.toFloat() / bmpHeight.toFloat()
+        val targetAspect = targetWidth / targetHeight
+        return if (bmpAspect > targetAspect) {
+            val cropW = (bmpHeight * targetAspect).roundToInt().coerceIn(1, bmpWidth)
+            val left = ((bmpWidth - cropW) / 2).coerceAtLeast(0)
+            Rect(left, 0, (left + cropW).coerceAtMost(bmpWidth), bmpHeight)
+        } else {
+            val cropH = (bmpWidth / targetAspect).roundToInt().coerceIn(1, bmpHeight)
+            val top = ((bmpHeight - cropH) / 2).coerceAtLeast(0)
+            Rect(0, top, bmpWidth, (top + cropH).coerceAtMost(bmpHeight))
+        }
+    }
+
+    private fun hasRichInlineSpans(tokens: List<MdInlineToken>): Boolean {
+        for (token in tokens) {
+            when (token) {
+                is MdInlineToken.CodeSpan,
+                is MdInlineToken.Sticker,
+                is MdInlineToken.Mention,
+                is MdInlineToken.FloorRef,
+                -> return true
+                is MdInlineToken.Styled -> {
+                    if (token.bold || token.isKbd || hasRichInlineSpans(token.children)) return true
+                }
+                is MdInlineToken.Link -> if (hasRichInlineSpans(token.labelTokens)) return true
+                is MdInlineToken.Image -> if (NodeSeekStickerCatalog.resolveFromAssetUrl(token.url) != null) return true
+                else -> Unit
+            }
+        }
+        return false
+    }
+
+    private fun hasInlineStickerToken(tokens: List<MdInlineToken>): Boolean {
+        for (token in tokens) {
+            when (token) {
+                is MdInlineToken.Sticker -> return true
+                is MdInlineToken.Image -> if (NodeSeekStickerCatalog.resolveFromAssetUrl(token.url) != null) return true
+                is MdInlineToken.Styled -> if (hasInlineStickerToken(token.children)) return true
+                is MdInlineToken.Link -> if (hasInlineStickerToken(token.labelTokens)) return true
+                else -> Unit
+            }
+        }
+        return false
     }
 
     private fun withAlpha(argb: Int, alphaFraction: Float): Int {

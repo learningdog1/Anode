@@ -4,6 +4,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.nodeseek.app.data.local.CachedFeedSnapshot
 import com.nodeseek.app.data.local.DataStoreBlockedUsersCache
 import com.nodeseek.app.data.local.FeedDiskCache
+import com.nodeseek.app.data.local.InMemoryBlockedUsersCache
 import com.nodeseek.app.data.local.SettingsRepositoryImpl
 import com.nodeseek.app.data.network.NodeSeekApiClient
 import com.nodeseek.app.data.network.UserAgentProvider
@@ -18,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -200,5 +202,100 @@ class MultiAccountBlockedAndFeedIsolationTest {
             val guestInside = forumRepo.getLocalCachedTopics("inside")
             assertTrue("Guest must not see Alice's cached inside topics", guestInside.isEmpty())
             assertTrue("Guest must not see Alice's topics in all-feed", forumRepo.getLocalCachedTopics("").isEmpty())
+        }
+
+    @Test
+    fun `InMemoryBlockedUsersCache observes updates and ForumRepositoryImpl strips blocked authors and clears stale read badges`() =
+        runBlocking {
+            val blockedCache = InMemoryBlockedUsersCache()
+            blockedCache.replaceAll(listOf(FloorAuthor(uid = 999L, username = "MutedSpammer")))
+            assertEquals(listOf(999L), blockedCache.observeBlockedUsersForUid(1001L).first().map { it.uid })
+
+            val feedDiskCache = FeedDiskCache(
+                cacheDir = File(tempDir, "feed_disk_blocked"),
+                ioScope = repoScope,
+            )
+            val cookieBridge = WebViewCookieBridge(forceInMemory = true)
+            lateinit var apiClient: NodeSeekApiClient
+            val sessionRepo = SessionRepositoryImpl(
+                apiClientProvider = { apiClient },
+                cookieBridge = cookieBridge,
+            )
+            apiClient = buildApiClient(cookieBridge, sessionRepo)
+            sessionRepo.applyOptimisticSwitchedSession(AccountSession(uid = 1001L, username = "Alice"))
+
+            val categoryDao = FakeCategoryDao()
+            val readHistoryDao = FakeReadHistoryDao()
+            val bookmarkDao = FakeBookmarkDao()
+            val bookmarkRepo = BookmarkAndHistoryRepositoryImpl(
+                apiClientProvider = { apiClient },
+                sessionRepository = sessionRepo,
+                bookmarkDao = bookmarkDao,
+                readHistoryDao = readHistoryDao,
+            )
+            val forumRepo = ForumRepositoryImpl(
+                apiClientProvider = { apiClient },
+                sessionRepository = sessionRepo,
+                settingsRepository = FakeSettingsRepository(),
+                categoryDao = categoryDao,
+                readHistoryDao = readHistoryDao,
+                bookmarkDao = bookmarkDao,
+                bookmarkAndHistoryRepository = bookmarkRepo,
+                feedDiskCache = feedDiskCache,
+                backgroundScope = repoScope,
+                blockedUsersCache = blockedCache,
+            )
+
+            // Seed cached snapshot containing a blocked author AND a previously-read topic
+            feedDiskCache.put(
+                accountUid = 1001L,
+                categorySlug = "tech",
+                sort = FeedSort.LATEST_REPLY,
+                snapshot = CachedFeedSnapshot(
+                    fetchedAtEpochMillis = System.currentTimeMillis(),
+                    result = FeedPageResult(
+                        topics = listOf(
+                            TopicSummary(
+                                id = 1L,
+                                title = "Good Post",
+                                categorySlug = "tech",
+                                categoryName = "技术",
+                                authorId = 10L,
+                                authorName = "GoodAuthor",
+                                isRead = true,
+                                lastReadFloor = 12,
+                            ),
+                            TopicSummary(
+                                id = 2L,
+                                title = "Blocked Post",
+                                categorySlug = "tech",
+                                categoryName = "技术",
+                                authorId = 999L,
+                                authorName = "MutedSpammer",
+                            ),
+                        ),
+                        currentPage = 1,
+                        hasNextPage = false,
+                    ),
+                ),
+            )
+            delay(100L)
+
+            // Synchronous getCachedFeed immediately filters out known blocked authors without cold-start flash
+            val cached = forumRepo.getCachedFeed("tech", FeedSort.LATEST_REPLY)
+            assertEquals(listOf(1L), cached?.topics?.map { it.id })
+
+            // Read history was cleared (readHistoryDao is empty): getFeed hitting the fresh cache snapshot
+            // runs reEnrichFeedResult, clearing stale isRead/lastReadFloor AND filtering blocked authors.
+            val enriched = forumRepo.getFeed(
+                categorySlug = "tech",
+                sort = FeedSort.LATEST_REPLY,
+                page = 1,
+                includeBlocked = false,
+                forceRefresh = true,
+            ).getOrThrow()
+            assertEquals(listOf(1L), enriched.topics.map { it.id })
+            assertEquals(false, enriched.topics.single().isRead)
+            assertEquals(null, enriched.topics.single().lastReadFloor)
         }
 }

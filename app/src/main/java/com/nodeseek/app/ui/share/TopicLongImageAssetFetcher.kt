@@ -238,7 +238,7 @@ object TopicLongImageAssetFetcher {
         }
     }
 
-    private fun loadSingleBitmap(
+    private suspend fun loadSingleBitmap(
         context: Context,
         url: String,
         client: OkHttpClient,
@@ -289,7 +289,7 @@ object TopicLongImageAssetFetcher {
         return decodeSoftwareScaledBitmap(rawBytes, TARGET_MAX_IMAGE_WIDTH_PX)
     }
 
-    private fun rasterizeSvgViaCoil(context: Context, url: String): Bitmap? {
+    private suspend fun rasterizeSvgViaCoil(context: Context, url: String): Bitmap? {
         return runCatching {
             val loader = SingletonImageLoader.get(context)
             val request = ImageRequest.Builder(context)
@@ -297,7 +297,7 @@ object TopicLongImageAssetFetcher {
                 .size(TARGET_MAX_IMAGE_WIDTH_PX, TARGET_MAX_IMAGE_WIDTH_PX * 2)
                 .allowHardware(false)
                 .build()
-            val result = kotlinx.coroutines.runBlocking { loader.execute(request) } as? SuccessResult
+            val result = loader.execute(request) as? SuccessResult
                 ?: return null
             result.image.toBitmap()
         }.getOrNull()

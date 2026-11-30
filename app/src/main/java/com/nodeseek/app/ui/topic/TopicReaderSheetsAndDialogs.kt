@@ -113,6 +113,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.model.AccountSession
 import com.nodeseek.app.domain.model.TopicDetailPage
@@ -655,7 +656,7 @@ internal fun ReplyComposerBottomSheet(
     }
 
     if (showValuationSheet) {
-        val fxSnapshot = appContainer.exchangeRateRepository.state.value
+        val fxSnapshot by appContainer.exchangeRateRepository.state.collectAsStateWithLifecycle()
         val valuationPrefill = remember(
             initialValuationSourceTitle,
             initialValuationSourceMarkdown,
@@ -1131,11 +1132,16 @@ internal fun FloorJumpBottomSheet(
     val ext = NodePulseThemeTokens.extendedColors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val maxFloor = estimatedTotalFloors.coerceAtLeast(1)
-    var sliderValue by remember(currentFloor, maxFloor) {
+    val safeTotalPages = totalPages.coerceAtLeast(1)
+    var sliderValue by remember(maxFloor) {
         mutableFloatStateOf(currentFloor.coerceIn(0, maxFloor).toFloat())
     }
     val previewFloor = sliderValue.roundToInt().coerceIn(0, maxFloor)
-    val previewPage = if (previewFloor == 0) 1 else TopicDetailPage.pageForFloor(previewFloor)
+    val previewPage = if (previewFloor == 0) {
+        1
+    } else {
+        TopicDetailPage.pageForFloor(previewFloor).coerceIn(1, safeTotalPages)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,

@@ -49,6 +49,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,6 +74,7 @@ import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
 import com.nodeseek.app.ui.theme.PulseElevation
 import com.nodeseek.app.ui.theme.pulseCard
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -100,22 +102,36 @@ fun NodeImageGallerySheet(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var deletingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingDeleteItem by remember { mutableStateOf<NodeImageItem?>(null) }
+    var loadJob by remember { mutableStateOf<Job?>(null) }
+    var loadRequestSeq by remember { mutableLongStateOf(0L) }
 
     fun loadPage(page: Int, append: Boolean) {
         if (!hasApiKey) return
-        coroutineScope.launch {
+        if (append && (isLoading || isLoadingMore)) return
+        if (!append) {
+            loadJob?.cancel()
+            isLoadingMore = false
+        }
+        val reqSeq = ++loadRequestSeq
+        loadJob = coroutineScope.launch {
             if (append) {
                 isLoadingMore = true
             } else {
                 isLoading = true
                 errorMessage = null
             }
-            val result = imageHostRepository.listImages(page = page, limit = 24)
-            if (append) {
-                isLoadingMore = false
-            } else {
-                isLoading = false
+            val result = try {
+                imageHostRepository.listImages(page = page, limit = 24)
+            } finally {
+                if (reqSeq == loadRequestSeq) {
+                    if (append) {
+                        isLoadingMore = false
+                    } else {
+                        isLoading = false
+                    }
+                }
             }
+            if (reqSeq != loadRequestSeq) return@launch
             result.fold(
                 onSuccess = { galleryPage ->
                     items = if (append) {

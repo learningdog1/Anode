@@ -60,10 +60,23 @@ import androidx.compose.ui.unit.dp
 import com.nodeseek.app.domain.model.FloorComment
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+
+internal fun computeLongImagePreviewSampleSize(
+    heightPx: Int,
+    maxPreviewHeightPx: Int = 3600,
+): Int {
+    if (heightPx <= maxPreviewHeightPx || maxPreviewHeightPx <= 0) return 1
+    var sample = 1
+    while (heightPx / sample > maxPreviewHeightPx) {
+        sample *= 2
+    }
+    return sample
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -142,32 +155,57 @@ fun TopicLongImageShareSheet(
 
     LaunchedEffect(request) {
         isRendering = true
-        val output = withContext(Dispatchers.Default) {
-            val assets = TopicLongImageAssetFetcher.prefetch(
-                context = context,
-                request = request,
-                coilOkHttpClient = coilOkHttpClient,
-            )
-            try {
-                val pages = TopicLongImageRenderer.render(request, assets)
-                val decodedPreviews = pages.mapNotNull { page ->
-                    val opts = BitmapFactory.Options().apply {
-                        inSampleSize = if (page.heightPx > 4000) 2 else 1
+        var decodedForThisRun: List<Bitmap> = emptyList()
+        try {
+            val output = withContext(Dispatchers.Default) {
+                val assets = TopicLongImageAssetFetcher.prefetch(
+                    context = context,
+                    request = request,
+                    coilOkHttpClient = coilOkHttpClient,
+                )
+                try {
+                    val pages = TopicLongImageRenderer.render(request, assets)
+                    val decodedPreviews = pages.mapNotNull { page ->
+                        try {
+                            val opts = BitmapFactory.Options().apply {
+                                inSampleSize = computeLongImagePreviewSampleSize(page.heightPx)
+                            }
+                            BitmapFactory.decodeByteArray(page.pngBytes, 0, page.pngBytes.size, opts)
+                        } catch (_: OutOfMemoryError) {
+                            null
+                        }
                     }
-                    BitmapFactory.decodeByteArray(page.pngBytes, 0, page.pngBytes.size, opts)
+                    pages to decodedPreviews
+                } finally {
+                    assets.close()
                 }
-                pages to decodedPreviews
-            } finally {
-                assets.close()
             }
+            decodedForThisRun = output.second
+            val oldBitmaps = previewBitmaps
+            renderedPages = output.first
+            previewBitmaps = output.second
+            decodedForThisRun = emptyList()
+            oldBitmaps.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        } catch (ce: CancellationException) {
+            decodedForThisRun.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            throw ce
+        } catch (_: Throwable) {
+            decodedForThisRun.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            val oldBitmaps = previewBitmaps
+            renderedPages = emptyList()
+            previewBitmaps = emptyList()
+            oldBitmaps.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        } finally {
+            isRendering = false
         }
-        val oldBitmaps = previewBitmaps
-        renderedPages = output.first
-        previewBitmaps = output.second
-        oldBitmaps.forEach { bmp ->
-            if (!bmp.isRecycled) bmp.recycle()
-        }
-        isRendering = false
     }
 
     ModalBottomSheet(
@@ -384,13 +422,23 @@ fun TopicLongImageShareSheet(
                     onClick = {
                         val pages = renderedPages
                         if (pages.isEmpty()) return@Button
-                        val ok = TopicLongImageRenderer.shareImages(
-                            context = context,
-                            images = pages,
-                            title = title,
-                        )
-                        if (!ok) {
-                            onFeedbackMessage("无法拉起系统分享面板")
+                        isSaving = true
+                        coroutineScope.launch {
+                            val chooser = withContext(Dispatchers.IO) {
+                                TopicLongImageRenderer.prepareShareChooserIntent(
+                                    context = context,
+                                    images = pages,
+                                    title = title,
+                                )
+                            }
+                            isSaving = false
+                            val started = chooser != null && runCatching {
+                                context.startActivity(chooser)
+                                true
+                            }.getOrDefault(false)
+                            if (!started) {
+                                onFeedbackMessage("无法拉起系统分享面板")
+                            }
                         }
                     },
                     enabled = !isRendering && !isSaving && renderedPages.isNotEmpty(),

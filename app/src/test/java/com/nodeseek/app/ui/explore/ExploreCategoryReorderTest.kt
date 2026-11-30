@@ -263,6 +263,11 @@ class ExploreCategoryReorderTest {
 
         vm.resetCategoryPreferences()
         assertFalse(vm.uiState.value.isSavingCategories)
+        // Local order and legacy pinned slugs must still be cleared when remote sync fails
+        assertTrue(vm.uiState.value.homepageCategoryOrder.isEmpty())
+        assertEquals(AppSettings.DEFAULT_PINNED_CATEGORY_SLUGS, vm.uiState.value.pinnedCategorySlugs)
+        assertTrue(vm.uiState.value.categorySaveCompletedEpoch > 0L)
+        assertTrue(vm.uiState.value.snackbarMessage?.contains("已恢复本机默认顺序") == true)
 
         collectJob.cancel()
     }

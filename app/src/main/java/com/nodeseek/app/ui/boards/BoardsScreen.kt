@@ -79,7 +79,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
@@ -93,6 +95,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.nodeseek.app.data.local.BlockedUsersCache
+import com.nodeseek.app.data.local.DataStoreBlockedUsersCache
+import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.model.FeedSort
 import com.nodeseek.app.domain.model.FloorAuthor
@@ -168,6 +173,7 @@ fun BoardsScreen(
     viewModel: BoardsViewModel = viewModel(
         factory = BoardsViewModel.factory(
             container = LocalAppContainer.current,
+            blockedUsersCache = rememberBoardsBlockedUsersCache(LocalAppContainer.current),
         )
     ),
 ) {
@@ -965,7 +971,13 @@ private fun UnifiedSearchContent(
                     }
                     items(
                         items = uiState.searchUsers,
-                        key = { "user_${it.uid}" },
+                        key = {
+                            if (it.uid > 0L) {
+                                "user_${it.uid}"
+                            } else {
+                                "user_name_${it.username.trim().lowercase()}"
+                            }
+                        },
                     ) { member ->
                         MemberSearchResultCard(
                             member = member,
@@ -977,21 +989,47 @@ private fun UnifiedSearchContent(
 
             uiState.submittedQuery.isNotBlank() && uiState.searchScope == SearchScope.TOPICS -> {
                 if (uiState.searchTopics.isEmpty()) {
+                    val hiddenByFilter = uiState.filteredOutSearchTopicCount
                     item(key = "empty_topics") {
                         ExpressiveStateCard(
                             icon = Icons.Rounded.SearchOff,
-                            title = "暂无站内匹配帖子",
-                            description = "未找到匹配「${uiState.submittedQuery}」的站内帖子，可使用上方 Google 站内搜索精准检索全站历史帖",
+                            title = if (hiddenByFilter > 0) "匹配结果已被过滤规则隐藏" else "暂无站内匹配帖子",
+                            description = if (hiddenByFilter > 0) {
+                                "当前已加载的 $hiddenByFilter 条匹配「${uiState.submittedQuery}」的主题已被内容过滤或屏蔽列表隐藏"
+                            } else {
+                                "未找到匹配「${uiState.submittedQuery}」的站内帖子，可使用上方 Google 站内搜索精准检索全站历史帖"
+                            },
                             accentColor = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                             actions = {
-                                Button(onClick = onOpenGoogleSearch, shape = CircleShape) {
-                                    Text(
-                                        text = "使用 Google 站内搜索",
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                if (hiddenByFilter > 0 && uiState.searchHasNextPage && !uiState.isSearchingNextPage) {
+                                    Button(onClick = onLoadNextPage, shape = CircleShape) {
+                                        Text(
+                                            text = "加载下一页",
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                if (hiddenByFilter > 0 && uiState.searchHasNextPage) {
+                                    OutlinedButton(onClick = onOpenGoogleSearch, shape = CircleShape) {
+                                        Text(
+                                            text = "使用 Google 站内搜索",
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                } else {
+                                    Button(onClick = onOpenGoogleSearch, shape = CircleShape) {
+                                        Text(
+                                            text = "使用 Google 站内搜索",
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             },
                         )
@@ -999,8 +1037,13 @@ private fun UnifiedSearchContent(
                 } else {
                     item(key = "topic_results_header") {
                         val suffix = if (uiState.searchHasNextPage) "+" else ""
+                        val filteredHint = if (uiState.filteredOutSearchTopicCount > 0) {
+                            "（已隐藏 ${uiState.filteredOutSearchTopicCount} 条）"
+                        } else {
+                            ""
+                        }
                         SearchResultsHeaderBar(
-                            countText = "找到 ${uiState.searchTopics.size}$suffix 条相关主题",
+                            countText = "找到 ${uiState.searchTopics.size}$suffix 条相关主题$filteredHint",
                         )
                     }
                     items(
@@ -1374,6 +1417,17 @@ private fun ExpressiveStateCard(
             ) {
                 actions()
             }
+        }
+    }
+}
+
+@Composable
+private fun rememberBoardsBlockedUsersCache(container: AppContainer): BlockedUsersCache? {
+    if (LocalInspectionMode.current) return null
+    val appContext = LocalContext.current.applicationContext ?: return null
+    return remember(appContext, container) {
+        DataStoreBlockedUsersCache(appContext) {
+            container.sessionRepository.sessionState.value?.uid ?: 0L
         }
     }
 }

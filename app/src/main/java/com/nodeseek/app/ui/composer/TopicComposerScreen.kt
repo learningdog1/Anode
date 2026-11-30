@@ -528,7 +528,7 @@ fun TopicComposerScreen(
                 openingMarkdown = bodyFieldValue.text,
             )
         }
-        val fxSnapshot = appContainer.exchangeRateRepository.state.value
+        val fxSnapshot by appContainer.exchangeRateRepository.state.collectAsStateWithLifecycle()
         val valuationPrefill = remember(uiState.title, bodyFieldValue.text, suggestedLabel, fxSnapshot) {
             buildValuationSheetPrefill(
                 title = uiState.title,
@@ -627,6 +627,7 @@ fun TopicComposerScreen(
 
     if (uiState.showApiKeyDialog) {
         ComposerNodeImageKeyDialog(
+            hasPendingUploadImage = uiState.hasPendingUploadImage,
             onSaveAndUpload = viewModel::saveApiKeyAndUpload,
             onDismiss = viewModel::dismissApiKeyDialog,
         )
@@ -2338,6 +2339,7 @@ private fun ComposerCoinConfirmDialog(
 private fun ComposerNodeImageKeyDialog(
     onSaveAndUpload: (String) -> Unit,
     onDismiss: () -> Unit,
+    hasPendingUploadImage: Boolean = true,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     var inputKey by rememberSaveable { mutableStateOf("") }
@@ -2345,11 +2347,15 @@ private fun ComposerNodeImageKeyDialog(
     PulseAlertDialog(
         onDismissRequest = onDismiss,
         title = "设置 NodeImage 图床密钥",
-        message = "检测到尚未配置 NodeImage API Key。请输入您在 nodeimage.com 获取的密钥，保存后将立即上传所选图片并插入 Markdown。",
+        message = if (hasPendingUploadImage) {
+            "检测到尚未配置 NodeImage API Key。请输入您在 nodeimage.com 获取的密钥，保存后将立即进入隐私打码并上传所选图片。"
+        } else {
+            "请输入您在 nodeimage.com 获取的密钥，保存后即可管理图床相册与上传图片。"
+        },
         icon = Icons.Rounded.Key,
         tone = PulseDialogTone.PRIMARY,
         centerHeader = true,
-        confirmText = "保存并上传",
+        confirmText = if (hasPendingUploadImage) "保存并继续" else "保存密钥",
         onConfirm = { onSaveAndUpload(inputKey) },
         confirmEnabled = inputKey.trim().isNotEmpty(),
         dismissText = "取消",

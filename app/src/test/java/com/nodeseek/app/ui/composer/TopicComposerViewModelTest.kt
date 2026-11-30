@@ -340,6 +340,64 @@ class TopicComposerViewModelTest {
         assertEquals("Publishing directly to an isAdminOnly category must be blocked", 1, forum.createCount)
     }
 
+    @Test
+    fun `delayed async restoreDraftForKey never overwrites live user edits and saveApiKeyAndUpload emits confirmation without pending image`() = runTest {
+        val draftGate = CompletableDeferred<EditorDraft?>()
+        val delayedDrafts = object : DraftRepository {
+            override suspend fun getDraft(accountUid: Long, draftKey: String): EditorDraft? = draftGate.await()
+            override suspend fun saveDraft(draft: EditorDraft) = Unit
+            override suspend fun deleteDraft(accountUid: Long, draftKey: String) = Unit
+            override fun observeDrafts(accountUid: Long): Flow<List<EditorDraft>> = flowOf(emptyList())
+            override fun observeDraft(accountUid: Long, draftKey: String): Flow<EditorDraft?> = flowOf(null)
+        }
+        val settings = FakeSettingsRepository()
+        val session = FakeComposerSessionRepository().apply {
+            sessionState.value = AccountSession(uid = 7L, username = "poster")
+        }
+        val vm = TopicComposerViewModel(
+            container = buildContainer(FakeComposerForumRepository(), session, delayedDrafts, settings),
+            initialCategorySlug = "daily",
+        )
+        val collectJob = launch(testDispatcher) { vm.uiState.collect {} }
+
+        // User starts typing before async Room draft read resolves
+        vm.onTitleChanged("用户刚输入的标题")
+        vm.onMarkdownChanged("用户刚输入的正文")
+        vm.selectCategory("tech")
+
+        // Now Room resolves a stale saved draft -> must NOT clobber user's live edits
+        draftGate.complete(
+            EditorDraft(
+                draftKey = EditorDraft.NEW_TOPIC_KEY,
+                accountUid = 7L,
+                title = "旧草稿标题",
+                markdownContent = "旧草稿正文",
+                categorySlug = "review",
+                updatedAtMillis = 1_700_000_000_000L,
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals("用户刚输入的标题", vm.uiState.value.title)
+        assertEquals("用户刚输入的正文", vm.uiState.value.markdownContent)
+        assertEquals("tech", vm.uiState.value.selectedCategorySlug)
+        assertFalse(vm.uiState.value.hasRestoredDraft)
+
+        // Saving API key from gallery (no pending image) emits clear confirmation feedback
+        val events = mutableListOf<TopicComposerUiEvent>()
+        val eventJob = launch(testDispatcher) { vm.events.collect { events += it } }
+        vm.openApiKeyDialog()
+        assertFalse(vm.uiState.value.hasPendingUploadImage)
+        vm.saveApiKeyAndUpload("deadbeef1234567890abcdef12345678")
+        advanceUntilIdle()
+        assertEquals("deadbeef1234567890abcdef12345678", settings.settings.value.nodeImageApiKey)
+        assertTrue(
+            events.filterIsInstance<TopicComposerUiEvent.ShowMessage>().any { it.message.contains("已保存") },
+        )
+
+        eventJob.cancel()
+        collectJob.cancel()
+    }
+
     private class InMemoryComposerDraftRepository : DraftRepository {
         private val map = linkedMapOf<Pair<Long, String>, EditorDraft>()
         override suspend fun getDraft(accountUid: Long, draftKey: String): EditorDraft? =

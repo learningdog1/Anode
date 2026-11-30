@@ -12,12 +12,17 @@ import com.nodeseek.app.domain.backup.toBlockedUserBackupDto
 import com.nodeseek.app.domain.model.FloorAuthor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 val Context.nodePulseBlockedUsersDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "nodepulse_blocked_users_cache",
@@ -29,6 +34,9 @@ val Context.nodePulseBlockedUsersDataStore: DataStore<Preferences> by preference
  */
 interface BlockedUsersCache {
     suspend fun getBlockedUsers(): List<FloorAuthor>
+    fun observeBlockedUsers(): Flow<List<FloorAuthor>> = flowOf(emptyList())
+    fun observeBlockedUsersForUid(uid: Long): Flow<List<FloorAuthor>> = observeBlockedUsers()
+    fun peekBlockedUsersForUid(uid: Long): List<FloorAuthor> = emptyList()
     suspend fun replaceAll(users: List<FloorAuthor>)
     suspend fun mergeAll(users: List<FloorAuthor>)
     suspend fun recordBlockedByName(username: String)
@@ -54,6 +62,8 @@ class DataStoreBlockedUsersCache(
         encodeDefaults = true
     }
 
+    private val memoryCache = ConcurrentHashMap<Long, List<FloorAuthor>>()
+
     private val safePreferencesFlow: Flow<Preferences> = dataStore.data.catch { exception ->
         if (exception is IOException) {
             emit(emptyPreferences())
@@ -69,20 +79,36 @@ class DataStoreBlockedUsersCache(
 
     private fun readScopedUsers(prefs: Preferences, uid: Long): List<FloorAuthor> {
         val scopedRaw = prefs[keyForUid(uid)]
-        if (scopedRaw != null) {
-            return decodeUsers(scopedRaw)
-        }
-        // Only fall back to legacy global key for guest/unscoped mode so account B never inherits account A.
-        return if (uid == 0L) {
+        val resolved = if (scopedRaw != null) {
+            decodeUsers(scopedRaw)
+        } else if (uid == 0L) {
+            // Only fall back to legacy global key for guest/unscoped mode so account B never inherits account A.
             decodeUsers(prefs[KEY_LEGACY_BLOCKED_USERS_JSON])
         } else {
             emptyList()
         }
+        memoryCache[uid] = resolved
+        return resolved
     }
+
+    override fun peekBlockedUsersForUid(uid: Long): List<FloorAuthor> =
+        memoryCache[uid.coerceAtLeast(0L)].orEmpty()
 
     override suspend fun getBlockedUsers(): List<FloorAuthor> {
         val uid = currentUid()
         return readScopedUsers(safePreferencesFlow.first(), uid)
+    }
+
+    override fun observeBlockedUsers(): Flow<List<FloorAuthor>> =
+        safePreferencesFlow
+            .map { prefs -> readScopedUsers(prefs, currentUid()) }
+            .distinctUntilChanged()
+
+    override fun observeBlockedUsersForUid(uid: Long): Flow<List<FloorAuthor>> {
+        val targetUid = uid.coerceAtLeast(0L)
+        return safePreferencesFlow
+            .map { prefs -> readScopedUsers(prefs, targetUid) }
+            .distinctUntilChanged()
     }
 
     override suspend fun replaceAll(users: List<FloorAuthor>) {
@@ -94,47 +120,57 @@ class DataStoreBlockedUsersCache(
                 prefs.remove(KEY_LEGACY_BLOCKED_USERS_JSON)
             }
         }
+        memoryCache[uid] = normalized
     }
 
     override suspend fun mergeAll(users: List<FloorAuthor>) {
         val incoming = normalizeBlockedUserList(users)
         if (incoming.isEmpty()) return
         val uid = currentUid()
+        var mergedResult: List<FloorAuthor>? = null
         dataStore.edit { prefs ->
             val current = readScopedUsers(prefs, uid)
             val merged = mergeBlockedUserLists(existing = current, incoming = incoming)
+            mergedResult = merged
             prefs[keyForUid(uid)] = encodeUsers(merged)
             if (uid == 0L) {
                 prefs.remove(KEY_LEGACY_BLOCKED_USERS_JSON)
             }
         }
+        mergedResult?.let { memoryCache[uid] = it }
     }
 
     override suspend fun recordBlockedByName(username: String) {
         val clean = username.trim().removePrefix("@").trim()
         if (clean.isEmpty()) return
         val uid = currentUid()
+        var mergedResult: List<FloorAuthor>? = null
         dataStore.edit { prefs ->
             val current = readScopedUsers(prefs, uid)
             val merged = mergeBlockedUserLists(
                 existing = current,
                 incoming = listOf(FloorAuthor(uid = 0L, username = clean)),
             )
+            mergedResult = merged
             prefs[keyForUid(uid)] = encodeUsers(merged)
             if (uid == 0L) {
                 prefs.remove(KEY_LEGACY_BLOCKED_USERS_JSON)
             }
         }
+        mergedResult?.let { memoryCache[uid] = it }
     }
 
     override suspend fun removeByUid(uid: Long) {
         if (uid <= 0L) return
         val accountUid = currentUid()
+        var filteredResult: List<FloorAuthor>? = null
         dataStore.edit { prefs ->
             val current = readScopedUsers(prefs, accountUid)
             val filtered = current.filterNot { it.uid == uid }
+            filteredResult = filtered
             prefs[keyForUid(accountUid)] = encodeUsers(filtered)
         }
+        filteredResult?.let { memoryCache[accountUid] = it }
     }
 
     override suspend fun clear() {
@@ -149,6 +185,7 @@ class DataStoreBlockedUsersCache(
                 prefs.remove(KEY_LEGACY_BLOCKED_USERS_JSON)
             }
         }
+        memoryCache.remove(targetUid)
     }
 
     private fun encodeUsers(users: List<FloorAuthor>): String =
@@ -174,6 +211,12 @@ class InMemoryBlockedUsersCache(
     private val state = MutableStateFlow(normalizeBlockedUserList(initial))
 
     override suspend fun getBlockedUsers(): List<FloorAuthor> = state.value
+
+    override fun observeBlockedUsers(): Flow<List<FloorAuthor>> = state.asStateFlow()
+
+    override fun observeBlockedUsersForUid(uid: Long): Flow<List<FloorAuthor>> = state.asStateFlow()
+
+    override fun peekBlockedUsersForUid(uid: Long): List<FloorAuthor> = state.value
 
     override suspend fun replaceAll(users: List<FloorAuthor>) {
         state.value = normalizeBlockedUserList(users)

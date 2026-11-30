@@ -1,5 +1,6 @@
 package com.nodeseek.app.domain.filter
 
+import com.nodeseek.app.domain.model.FloorAuthor
 import com.nodeseek.app.domain.model.TopicSummary
 import com.nodeseek.app.domain.radar.KeywordMatchMode
 import java.util.UUID
@@ -189,12 +190,18 @@ object ContentFilterEngine {
         return compiled
     }
 
+    private data class GroupFrame(
+        val openIndex: Int,
+        var hasUnboundedQuantifier: Boolean = false,
+    )
+
     /**
-     * Detects nested unbounded quantifiers such as `(a+)+`, `(a*)*`, `(\w+){2,}` that can
-     * cause exponential backtracking on adversarial or long topic titles.
+     * Detects nested unbounded quantifiers (`(a+)+`, `(a*)*`, `(\w+){2,}`) and ambiguous
+     * overlapping alternations inside repeating groups (`(a|a)+`, `(a|aa)+`, `(.|a)+`, `(\w|a)+`)
+     * that can cause exponential backtracking on adversarial or long topic titles.
      */
     internal fun isPotentiallyCatastrophicRegex(pattern: String): Boolean {
-        val groupHasUnboundedQuantifier = ArrayDeque<Boolean>()
+        val groupStack = ArrayDeque<GroupFrame>()
         var inCharClass = false
         var escaped = false
         var i = 0
@@ -219,32 +226,34 @@ object ContentFilterEngine {
             }
             when (ch) {
                 '[' -> inCharClass = true
-                '(' -> groupHasUnboundedQuantifier.addLast(false)
+                '(' -> groupStack.addLast(GroupFrame(openIndex = i))
                 ')' -> {
-                    val innerHadUnbounded = if (groupHasUnboundedQuantifier.isNotEmpty()) {
-                        groupHasUnboundedQuantifier.removeLast()
-                    } else {
-                        false
-                    }
+                    val frame = if (groupStack.isNotEmpty()) groupStack.removeLast() else null
+                    val innerHadUnbounded = frame?.hasUnboundedQuantifier == true
                     val nextQuantifier = parseQuantifierAt(pattern, i + 1)
                     if (nextQuantifier != null) {
                         if (innerHadUnbounded && nextQuantifier.isRepeating) {
                             return true
                         }
-                        if (nextQuantifier.isUnbounded && groupHasUnboundedQuantifier.isNotEmpty()) {
-                            groupHasUnboundedQuantifier[groupHasUnboundedQuantifier.lastIndex] = true
+                        if (frame != null && nextQuantifier.isRepeating &&
+                            hasAmbiguousRepeatingAlternation(pattern.substring(frame.openIndex + 1, i))
+                        ) {
+                            return true
+                        }
+                        if (nextQuantifier.isUnbounded && groupStack.isNotEmpty()) {
+                            groupStack.last().hasUnboundedQuantifier = true
                         }
                         i = nextQuantifier.endIndex
                         continue
-                    } else if (innerHadUnbounded && groupHasUnboundedQuantifier.isNotEmpty()) {
-                        groupHasUnboundedQuantifier[groupHasUnboundedQuantifier.lastIndex] = true
+                    } else if (innerHadUnbounded && groupStack.isNotEmpty()) {
+                        groupStack.last().hasUnboundedQuantifier = true
                     }
                 }
                 '+', '*', '{' -> {
                     val q = parseQuantifierAt(pattern, i)
                     if (q != null) {
-                        if (q.isUnbounded && groupHasUnboundedQuantifier.isNotEmpty()) {
-                            groupHasUnboundedQuantifier[groupHasUnboundedQuantifier.lastIndex] = true
+                        if (q.isUnbounded && groupStack.isNotEmpty()) {
+                            groupStack.last().hasUnboundedQuantifier = true
                         }
                         i = q.endIndex
                         continue
@@ -254,6 +263,132 @@ object ContentFilterEngine {
             i++
         }
         return false
+    }
+
+    private fun stripGroupHeader(rawGroupBody: String): String {
+        if (!rawGroupBody.startsWith("?")) return rawGroupBody
+        if (rawGroupBody.startsWith("?:") || rawGroupBody.startsWith("?=") || rawGroupBody.startsWith("?!") || rawGroupBody.startsWith("?>")) {
+            return rawGroupBody.substring(2)
+        }
+        if (rawGroupBody.startsWith("?<=") || rawGroupBody.startsWith("?<!")) {
+            return rawGroupBody.substring(3)
+        }
+        if (rawGroupBody.startsWith("?<")) {
+            val close = rawGroupBody.indexOf('>')
+            if (close > 1) return rawGroupBody.substring(close + 1)
+        }
+        // Inline flag group like `(?i:...)`
+        val colon = rawGroupBody.indexOf(':')
+        if (colon in 2..8 && rawGroupBody.substring(1, colon).all { it.isLetter() || it == '-' }) {
+            return rawGroupBody.substring(colon + 1)
+        }
+        return rawGroupBody
+    }
+
+    private fun splitTopLevelAlternation(body: String): List<String> {
+        val branches = mutableListOf<String>()
+        val current = StringBuilder()
+        var depth = 0
+        var inCharClass = false
+        var escaped = false
+        for (ch in body) {
+            if (escaped) {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if (ch == '\\') {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if (inCharClass) {
+                current.append(ch)
+                if (ch == ']') inCharClass = false
+                continue
+            }
+            when (ch) {
+                '[' -> {
+                    inCharClass = true
+                    current.append(ch)
+                }
+                '(' -> {
+                    depth++
+                    current.append(ch)
+                }
+                ')' -> {
+                    if (depth > 0) depth--
+                    current.append(ch)
+                }
+                '|' -> {
+                    if (depth == 0) {
+                        branches += current.toString()
+                        current.clear()
+                    } else {
+                        current.append(ch)
+                    }
+                }
+                else -> current.append(ch)
+            }
+        }
+        branches += current.toString()
+        return branches
+    }
+
+    private fun containsUnescapedDot(branch: String): Boolean {
+        var inCharClass = false
+        var escaped = false
+        for (ch in branch) {
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\') {
+                escaped = true
+                continue
+            }
+            if (inCharClass) {
+                if (ch == ']') inCharClass = false
+                continue
+            }
+            if (ch == '[') {
+                inCharClass = true
+            } else if (ch == '.') {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun hasAmbiguousRepeatingAlternation(rawGroupBody: String): Boolean {
+        val body = stripGroupHeader(rawGroupBody)
+        val branches = splitTopLevelAlternation(body)
+        if (branches.size < 2) return false
+        val normalized = branches.map { it.lowercase() }
+        if (normalized.any { it.isEmpty() }) return true
+        if (branches.any(::containsUnescapedDot)) return true
+        for (aIdx in normalized.indices) {
+            val a = normalized[aIdx]
+            for (bIdx in aIdx + 1 until normalized.size) {
+                val b = normalized[bIdx]
+                if (a == b || a.startsWith(b) || b.startsWith(a)) return true
+                if (branchOverlapsShorthand(a, b) || branchOverlapsShorthand(b, a)) return true
+            }
+        }
+        return false
+    }
+
+    private fun branchOverlapsShorthand(first: String, second: String): Boolean {
+        val head = first.take(2)
+        val otherFirst = second.firstOrNull() ?: return false
+        return when (head) {
+            "\\s" -> second.startsWith("\\s") || otherFirst.isWhitespace()
+            "\\S" -> !otherFirst.isWhitespace()
+            "\\w" -> second.startsWith("\\d") || second.startsWith("\\w") ||
+                otherFirst.isLetterOrDigit() || otherFirst == '_' || second.startsWith("[")
+            "\\d" -> second.startsWith("\\w") || second.startsWith("\\d") || otherFirst.isDigit()
+            else -> false
+        }
     }
 
     private data class QuantifierToken(
@@ -314,15 +449,47 @@ object ContentFilterEngine {
         }
 
     /**
+     * Returns `true` if [topic]'s author matches any entry in [blockedUsers] by positive UID
+     * or case-insensitive username.
+     */
+    fun isAuthorBlocked(
+        topic: TopicSummary,
+        blockedUsers: Collection<FloorAuthor>,
+    ): Boolean {
+        if (blockedUsers.isEmpty()) return false
+        val authorId = topic.authorId?.takeIf { it > 0L }
+        val authorName = topic.authorName.trim()
+        for (blocked in blockedUsers) {
+            if (authorId != null && blocked.uid > 0L && blocked.uid == authorId) {
+                return true
+            }
+            val blockedName = blocked.username.trim()
+            if (authorName.isNotEmpty() && blockedName.isNotEmpty() &&
+                authorName.equals(blockedName, ignoreCase = true)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
      * Returns `true` if [topic] should be hidden from the caller's feed or search stream.
+     *
+     * Blocked users are enforced whenever [includeBlockedTopics] is `false` (independent of
+     * [ContentFilterConfig.isEnabled]), whereas muted categories and keyword/regex rules apply
+     * when [ContentFilterConfig.isEnabled] is `true`.
      */
     fun shouldHideTopic(
         topic: TopicSummary,
         config: ContentFilterConfig,
         includeBlockedTopics: Boolean,
         activeBoardSlug: String = "",
+        blockedUsers: Collection<FloorAuthor> = emptyList(),
     ): Boolean {
-        if (!config.isEnabled || includeBlockedTopics) return false
+        if (includeBlockedTopics) return false
+        if (isAuthorBlocked(topic, blockedUsers)) return true
+        if (!config.isEnabled) return false
 
         val topicSlug = topic.categorySlug.trim()
         val activeSlug = activeBoardSlug.trim()
@@ -353,25 +520,48 @@ object ContentFilterEngine {
 
     /**
      * Filters [topics] using [shouldHideTopic], returning the original list instance on fast-path no-ops
-     * and pre-resolving muted categories & compiled regex rules once per batch.
+     * and pre-resolving blocked authors, muted categories & compiled regex rules once per batch.
      */
     fun filterTopics(
         topics: List<TopicSummary>,
         config: ContentFilterConfig,
         includeBlockedTopics: Boolean,
         activeBoardSlug: String = "",
+        blockedUsers: Collection<FloorAuthor> = emptyList(),
     ): List<TopicSummary> {
-        if (topics.isEmpty() || !config.isEnabled || includeBlockedTopics) return topics
-        val mutedSet = if (config.mutedCategorySlugs.isEmpty()) {
+        if (topics.isEmpty() || includeBlockedTopics) return topics
+        val blockedIds = if (blockedUsers.isEmpty()) {
+            emptySet()
+        } else {
+            blockedUsers.mapNotNull { it.uid.takeIf { uid -> uid > 0L } }.toSet()
+        }
+        val blockedNamesLower = if (blockedUsers.isEmpty()) {
+            emptySet()
+        } else {
+            blockedUsers.mapNotNull { it.username.trim().lowercase().takeIf(String::isNotEmpty) }.toSet()
+        }
+        val hasBlockedUsers = blockedIds.isNotEmpty() || blockedNamesLower.isNotEmpty()
+
+        val mutedSet = if (!config.isEnabled || config.mutedCategorySlugs.isEmpty()) {
             emptySet()
         } else {
             config.mutedCategorySlugs.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.toSet()
         }
-        val compiledRules = compileEnabledRules(config.rules)
-        if (mutedSet.isEmpty() && compiledRules.isEmpty()) return topics
+        val compiledRules = if (config.isEnabled) compileEnabledRules(config.rules) else emptyList()
+        if (!hasBlockedUsers && mutedSet.isEmpty() && compiledRules.isEmpty()) return topics
 
         val activeSlugLower = activeBoardSlug.trim().lowercase()
         return topics.filterNot { topic ->
+            if (hasBlockedUsers) {
+                val authorId = topic.authorId?.takeIf { it > 0L }
+                if (authorId != null && authorId in blockedIds) {
+                    return@filterNot true
+                }
+                val authorNameLower = topic.authorName.trim().lowercase()
+                if (authorNameLower.isNotEmpty() && authorNameLower in blockedNamesLower) {
+                    return@filterNot true
+                }
+            }
             val topicSlugLower = topic.categorySlug.trim().lowercase()
             if (topicSlugLower.isNotEmpty() && topicSlugLower in mutedSet && activeSlugLower != topicSlugLower) {
                 return@filterNot true
