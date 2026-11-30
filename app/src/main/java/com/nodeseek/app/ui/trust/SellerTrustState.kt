@@ -763,20 +763,34 @@ class SellerTrustStateHolder(
         val targetUsername = latest.resolvedUsername
         val tagToSave = latest.draftTag
         val textToSave = latest.draftNoteText
+        val capturedNoteSeq = noteEditSequence
+        val capturedTagSeq = tagEditSequence
         val flushSaveSeq = ++saveSequence
         val targetScope = if (scope.isActive) scope else detachedNoteFlushScope
         targetScope.launch {
             withContext(NonCancellable) {
+                var flushed = false
                 noteWriteMutex.withLock {
                     if (saveSequence > flushSaveSeq) return@withLock
-                    runCatching {
+                    flushed = runCatching {
                         repository.saveLocalNote(
                             uid = targetUid,
                             username = targetUsername,
                             tag = tagToSave,
                             noteText = textToSave,
                         )
+                    }.isSuccess
+                }
+                if (flushed) {
+                    if (noteEditSequence == capturedNoteSeq) {
+                        userEditedNoteText = false
                     }
+                    if (tagEditSequence == capturedTagSeq) {
+                        userEditedTag = false
+                    }
+                }
+                if (saveSequence == flushSaveSeq) {
+                    _uiState.update { it.copy(isSavingNote = false) }
                 }
             }
         }

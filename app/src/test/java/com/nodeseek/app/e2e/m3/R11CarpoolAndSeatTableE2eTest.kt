@@ -294,7 +294,9 @@ class R11CarpoolAndSeatTableE2eTest {
 
             val sentContent = editJson.getValue("content").jsonPrimitive.content
             assertTrue(sentContent.contains("**当前状态**：`已满车`（共 4 车位，已上车 4，空余 0）"))
-            assertTrue(updatedState.openingFloor?.markdownBody?.contains("| #4 | 虚位以待") == true)
+            assertTrue(sentContent.contains("| #4 | 车友 #4 · 🟢 已上车 |"))
+            assertTrue(updatedState.openingFloor?.markdownBody?.contains("| #4 | 车友 #4 · 🟢 已上车 |") == true)
+            assertFalse(updatedState.openingFloor?.markdownBody?.contains("⚪ 空车位") == true)
 
             stateJob.cancel()
         }
