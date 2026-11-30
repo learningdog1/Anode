@@ -1309,7 +1309,7 @@ class VpsBillingMailParserAndIngestTest {
         assertNotNull(panelOnlyMail)
         assertNull("Panel Admin Password must not be extracted as SSH password", panelOnlyMail!!.sshPassword)
 
-        // TRY & BRL currency support
+        // TRY & BRL currency support + boundary safety against Country/Retry/Europe/audio/Order$
         val tryMail = VpsBillingMailParser.parse(
             subject = "[HostTR] Invoice Payment Confirmation",
             bodyText = "VPS KVM-1G\nTotal Paid: ₺199,00 TRY\nBilling Cycle: Monthly",
@@ -1319,6 +1319,15 @@ class VpsBillingMailParserAndIngestTest {
         assertEquals("199.00", tryMail?.billingAmount)
         assertEquals(ValuationCurrency.TRY, tryMail?.currency)
 
+        val tryPrefixMail = VpsBillingMailParser.parse(
+            subject = "[HostTR] Invoice Payment Confirmation",
+            bodyText = "VPS KVM-1G\nTotal Paid: TRY 199.00\nBilling Cycle: Monthly",
+            fromName = "HostTR",
+            fromAddress = "billing@hosttr.example",
+        )
+        assertEquals("199.00", tryPrefixMail?.billingAmount)
+        assertEquals(ValuationCurrency.TRY, tryPrefixMail?.currency)
+
         val brlMail = VpsBillingMailParser.parse(
             subject = "[CloudBR] Invoice Payment Confirmation",
             bodyText = "VPS KVM-1G\nTotal Paid: R$49,90 BRL\nBilling Cycle: Monthly",
@@ -1327,6 +1336,60 @@ class VpsBillingMailParserAndIngestTest {
         )
         assertEquals("49.90", brlMail?.billingAmount)
         assertEquals(ValuationCurrency.BRL, brlMail?.currency)
+
+        // Provisioning mail with "Country: United States" / "Europe" / "Registry" and no price -> USD (NOT TRY/EUR)
+        val noPriceCountryMail = VpsBillingMailParser.parse(
+            subject = "[RackNerd] New Server Information",
+            bodyText = """
+                Product/Service: KVM-1G
+                Main IP: 198.51.100.88
+                Country: United States
+                Registry: ARIN
+                Region: Europe Backup
+            """.trimIndent(),
+            fromName = "RackNerd",
+            fromAddress = "billing@racknerd.com",
+        )
+        assertNotNull(noPriceCountryMail)
+        assertNull(noPriceCountryMail!!.billingAmount)
+        assertEquals(ValuationCurrency.USD, noPriceCountryMail.currency)
+
+        // "Retry 2 times ... $49.90", "$10.00 try again", "$10.00 audio plan", "Order$10.00" must stay USD
+        val retryPriceMail = VpsBillingMailParser.parse(
+            subject = "[RackNerd] Invoice Payment Confirmation",
+            bodyText = "Welcome! Retry 2 times if SSH fails. Price: $49.90/yr for KVM VPS.",
+            fromName = "RackNerd",
+            fromAddress = "billing@racknerd.com",
+        )
+        assertEquals("49.90", retryPriceMail?.billingAmount)
+        assertEquals(ValuationCurrency.USD, retryPriceMail?.currency)
+
+        val trySuffixMail = VpsBillingMailParser.parse(
+            subject = "[RackNerd] Invoice Payment Confirmation",
+            bodyText = "VPS KVM-1G\nTotal: $10.00 try again if receipt fails",
+            fromName = "RackNerd",
+            fromAddress = "billing@racknerd.com",
+        )
+        assertEquals("10.00", trySuffixMail?.billingAmount)
+        assertEquals(ValuationCurrency.USD, trySuffixMail?.currency)
+
+        val audioSuffixMail = VpsBillingMailParser.parse(
+            subject = "[RackNerd] Invoice Payment Confirmation",
+            bodyText = "VPS KVM-1G\nTotal: $10.00 audio plan",
+            fromName = "RackNerd",
+            fromAddress = "billing@racknerd.com",
+        )
+        assertEquals("10.00", audioSuffixMail?.billingAmount)
+        assertEquals(ValuationCurrency.USD, audioSuffixMail?.currency)
+
+        val gluedOrderDollarMail = VpsBillingMailParser.parse(
+            subject = "[RackNerd] Invoice Payment Confirmation",
+            bodyText = "VPS KVM-1G\nTotal: Order$10.00",
+            fromName = "RackNerd",
+            fromAddress = "billing@racknerd.com",
+        )
+        assertEquals("10.00", gluedOrderDollarMail?.billingAmount)
+        assertEquals(ValuationCurrency.USD, gluedOrderDollarMail?.currency)
 
         // Repeated ingest of invoice-only Stripe receipt must deduplicate in-place (no duplicate asset)
         val fleetRepo = FleetRepositoryImpl(

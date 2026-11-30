@@ -1742,14 +1742,20 @@ object VpsBillingMailParser {
     private val MONEY_NUMBER_PATTERN =
         """(?:[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]{1,2}(?![0-9])|[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]{1,2}|[0-9]+,[0-9]{2}(?![0-9])|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]{1,2})?)"""
 
+    private val MONEY_PREFIX_DOLLAR_PATTERN =
+        """(?<![A-Za-z])(?:HK\$|CA\$|AU\$|NT\$|S\$|C\$|A\$|US\$|R\$)"""
+
+    private val MONEY_ISO_CODE_PATTERN =
+        """(?:(?<![A-Za-z])(?:USD|CNY|RMB|EUR|GBP|HKD|JPY|SGD|CAD|AUD|TWD|KRW|CHF|RUB|BRL)(?![A-Za-z])|(?-i:(?<![A-Za-z])TRY(?![A-Za-z])))"""
+
     private val MONEY_TOKEN_REGEX = Regex(
         pattern = buildString {
             append("(?:")
-            // Symbol or ISO code before number, optional ISO code / unit after number:
+            // Symbol or word-bounded ISO code before number, optional word-bounded ISO code / unit after number:
             // e.g. "$10.99 USD", "HK$58.00 HKD", "€1.234,56", "¥99.00 CNY", "R$49,90 BRL", "₺199,00 TRY"
-            append("(HK\\$|CA\\$|AU\\$|NT\\$|S\\$|C\\$|A\\$|US\\$|R\\$|[$€£¥￥₩₽₺]|USD|CNY|RMB|EUR|GBP|HKD|JPY|SGD|CAD|AUD|TWD|KRW|CHF|RUB|TRY|BRL)\\s*($MONEY_NUMBER_PATTERN)\\s*(USD|CNY|RMB|EUR|GBP|HKD|JPY|SGD|CAD|AUD|TWD|KRW|CHF|RUB|TRY|BRL|日元|円|元|刀|里拉|雷亚尔)?")
-            // Or number followed by ISO code / symbol: e.g. "10.99 USD", "1.200,00 EUR", "99.00元"
-            append("|($MONEY_NUMBER_PATTERN)\\s*(HK\\$|CA\\$|AU\\$|NT\\$|S\\$|C\\$|A\\$|US\\$|R\\$|USD|CNY|RMB|EUR|GBP|HKD|JPY|SGD|CAD|AUD|TWD|KRW|CHF|RUB|TRY|BRL|[€£₩₽₺]|日元|円|元|里拉|雷亚尔)")
+            append("($MONEY_PREFIX_DOLLAR_PATTERN|[$€£¥￥₩₽₺]|$MONEY_ISO_CODE_PATTERN)\\s*($MONEY_NUMBER_PATTERN)(?:\\s*($MONEY_ISO_CODE_PATTERN|日元|円|元|刀|里拉|雷亚尔))?")
+            // Or number followed by word-bounded ISO code / symbol: e.g. "10.99 USD", "1.200,00 EUR", "99.00元"
+            append("|($MONEY_NUMBER_PATTERN)\\s*($MONEY_PREFIX_DOLLAR_PATTERN|$MONEY_ISO_CODE_PATTERN|[€£₩₽₺]|日元|円|元|里拉|雷亚尔)")
             append(")")
         },
         option = RegexOption.IGNORE_CASE,
@@ -1854,17 +1860,23 @@ object VpsBillingMailParser {
         }
     }
 
+    private val DEFAULT_HKD_REGEX = Regex("""(?<![A-Za-z])(?:HKD(?![A-Za-z])|HK\$)""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_JPY_REGEX = Regex("""(?<![A-Za-z])JPY(?![A-Za-z])|日元|円""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_EUR_REGEX = Regex("""(?<![A-Za-z])EUR(?![A-Za-z])|€""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_GBP_REGEX = Regex("""(?<![A-Za-z])GBP(?![A-Za-z])|£""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_TRY_REGEX = Regex("""(?<![A-Za-z])TRY(?![A-Za-z])|₺|里拉""")
+    private val DEFAULT_BRL_REGEX = Regex("""(?<![A-Za-z])(?:BRL(?![A-Za-z])|R\$)|雷亚尔""", RegexOption.IGNORE_CASE)
+    private val DEFAULT_CNY_REGEX = Regex("""(?<![A-Za-z])(?:CNY|RMB)(?![A-Za-z])|[¥￥]""", RegexOption.IGNORE_CASE)
+
     private fun inferDefaultCurrency(text: String, fromAddress: String): ValuationCurrency {
-        val upper = text.uppercase(Locale.ROOT)
         return when {
-            upper.contains("HKD") || upper.contains("HK$") -> ValuationCurrency.HKD
-            upper.contains("JPY") || text.contains("日元") || text.contains("円") -> ValuationCurrency.JPY
-            upper.contains("EUR") || text.contains("€") -> ValuationCurrency.EUR
-            upper.contains("GBP") || text.contains("£") -> ValuationCurrency.GBP
-            upper.contains("TRY") || text.contains("₺") || text.contains("里拉") -> ValuationCurrency.TRY
-            upper.contains("BRL") || upper.contains("R$") || text.contains("雷亚尔") -> ValuationCurrency.BRL
-            upper.contains("CNY") || upper.contains("RMB") || text.contains("¥") || text.contains("￥") ->
-                ValuationCurrency.CNY
+            DEFAULT_HKD_REGEX.containsMatchIn(text) -> ValuationCurrency.HKD
+            DEFAULT_JPY_REGEX.containsMatchIn(text) -> ValuationCurrency.JPY
+            DEFAULT_EUR_REGEX.containsMatchIn(text) -> ValuationCurrency.EUR
+            DEFAULT_GBP_REGEX.containsMatchIn(text) -> ValuationCurrency.GBP
+            DEFAULT_TRY_REGEX.containsMatchIn(text) -> ValuationCurrency.TRY
+            DEFAULT_BRL_REGEX.containsMatchIn(text) -> ValuationCurrency.BRL
+            DEFAULT_CNY_REGEX.containsMatchIn(text) -> ValuationCurrency.CNY
             fromAddress.endsWith(".cn", ignoreCase = true) && !text.contains("$") -> ValuationCurrency.CNY
             else -> ValuationCurrency.USD
         }
