@@ -206,4 +206,31 @@ class DrandLuckyRepositoryTest {
         assertNotNull(outcome.beaconPendingMessage)
         assertEquals(LuckyViewerStatus.PARTICIPATED_PENDING, outcome.viewerStatus)
     }
+
+    @Test
+    fun `DrandApiClient rejects mismatched round and malformed non-hex randomness`() = runTest {
+        val drandClient = DrandApiClient(
+            baseUrl = drandServer.url("/"),
+        )
+
+        // 1. Round mismatch (requested 4500000, server returned 4500001)
+        drandServer.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"round":4500001,"randomness":"a3b2c1d0e4f567890123456789abcdefa3b2c1d0e4f567890123456789abcdef"}""",
+            ),
+        )
+        val mismatchErr = runCatching { drandClient.getBeacon(4_500_000L) }.exceptionOrNull()
+        assertNotNull("Expected DrandApiException on round mismatch", mismatchErr)
+        assertTrue(mismatchErr?.message?.contains("轮次不匹配") == true)
+
+        // 2. Non-hex randomness payload
+        drandServer.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"round":4500000,"randomness":"not-valid-hex-beacon-zzzz!!"}""",
+            ),
+        )
+        val badHexErr = runCatching { drandClient.getBeacon(4_500_000L) }.exceptionOrNull()
+        assertNotNull("Expected DrandApiException on non-hex randomness", badHexErr)
+        assertTrue(badHexErr?.message?.contains("十六进制") == true)
+    }
 }

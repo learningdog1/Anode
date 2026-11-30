@@ -610,6 +610,21 @@ class VpsMailAutoIngestServiceImpl(
             if (byExactNickname.size == 1) return byExactNickname
         }
 
+        // 4. Provider + Invoice Number fallback (prevents duplicate manual imports of invoice-only
+        //    receipts such as Stripe/PayPal emails that omit IP/hostname/product details)
+        val invoiceNo = parsed.invoiceNumber?.trim()?.takeIf { it.isNotEmpty() }
+        if (invoiceNo != null) {
+            val invoiceRegex = Regex(
+                """(?:账单|invoice)\s*[:：]?\s*#?${Regex.escape(invoiceNo)}(?![A-Za-z0-9-])""",
+                RegexOption.IGNORE_CASE,
+            )
+            val byInvoice = vpsAssets.filter { asset ->
+                val matchesProvider = providerNorm.isEmpty() || providerMatches(asset, providerNorm)
+                matchesProvider && invoiceRegex.containsMatchIn(asset.notes)
+            }
+            if (byInvoice.isNotEmpty()) return byInvoice
+        }
+
         return emptyList()
     }
 

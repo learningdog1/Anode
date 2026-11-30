@@ -482,4 +482,20 @@ class ActivityLotteryClassifierTest {
             ),
         )
     }
+
+    @Test
+    fun `unwraps NodeSeek jump redirect wrappers consistently across isExplicitLotteryUrl, findExplicitLotteryUrl, and extractDrawTimeEpochMillis`() {
+        val drawAt = 1_795_438_800_000L
+        val targetLucky = "https://www.nodeseek.com/lucky?post=98765&time=$drawAt&count=3"
+        val jumpWrapped = "https://www.nodeseek.com/jump?to=https%3A%2F%2Fwww.nodeseek.com%2Flucky%3Fpost%3D98765%26time%3D$drawAt%26count%3D3"
+
+        assertTrue(ActivityLotteryClassifier.isExplicitLotteryUrl(jumpWrapped))
+        assertEquals(
+            targetLucky,
+            ActivityLotteryClassifier.findExplicitLotteryUrl(
+                bodyMarkdown = "点此抽奖：$jumpWrapped",
+            ),
+        )
+        assertEquals(drawAt, ActivityLotteryClassifier.extractDrawTimeEpochMillis(jumpWrapped))
+    }
 }

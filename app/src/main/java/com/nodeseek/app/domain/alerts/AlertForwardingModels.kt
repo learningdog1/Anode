@@ -1,6 +1,7 @@
 package com.nodeseek.app.domain.alerts
 
 import androidx.compose.runtime.Immutable
+import com.nodeseek.app.domain.model.TopicDetailPage
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -84,7 +85,11 @@ sealed interface ForwardableAlertEvent {
         val actorName: String,
         val categoryName: String = "",
         val summarySnippet: String = "",
-        val topicUrl: String = "https://www.nodeseek.com/post-$topicId-$targetFloor",
+        val topicUrl: String = if (targetFloor > 0) {
+            "https://www.nodeseek.com/post-$topicId-${TopicDetailPage.pageForFloor(targetFloor)}#$targetFloor"
+        } else {
+            "https://www.nodeseek.com/post-$topicId-1"
+        },
         override val occurredAtEpochMillis: Long = System.currentTimeMillis(),
     ) : ForwardableAlertEvent {
         override val category: AlertEventCategory = AlertEventCategory.RADAR_HIT

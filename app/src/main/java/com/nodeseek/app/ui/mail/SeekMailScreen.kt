@@ -1,5 +1,6 @@
 package com.nodeseek.app.ui.mail
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -306,7 +307,14 @@ fun SeekMailScreen(
     val startExport: (PendingExportTarget) -> Unit = { target ->
         if (uiState.exportingKey == null) {
             viewModel.stageExportTarget(target)
-            createDocumentLauncher.launch(target.suggestedFileName)
+            try {
+                createDocumentLauncher.launch(target.suggestedFileName)
+            } catch (_: ActivityNotFoundException) {
+                viewModel.consumePendingExportTarget()
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("当前设备未找到系统文件保存器，无法导出附件")
+                }
+            }
         }
     }
 

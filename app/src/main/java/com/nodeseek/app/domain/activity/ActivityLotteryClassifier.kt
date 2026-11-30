@@ -109,11 +109,32 @@ object ActivityLotteryClassifier {
     private const val MIN_VALID_EPOCH_MILLIS = 1_000_000_000_000L // 2001-09-09
 
     /**
+     * Unwraps NodeSeek `/jump?to=...` outbound redirect wrappers (up to [maxDepth] hops) so wrapped
+     * lottery links such as `https://www.nodeseek.com/jump?to=https%3A%2F%2Fwww.nodeseek.com%2Flucky...`
+     * are recognized consistently with [DrandLuckyEngine.parseLuckyUrl].
+     */
+    internal fun unwrapJumpUrl(rawUrl: String?, maxDepth: Int = 2): String? {
+        var current = sanitizeUrlCandidate(rawUrl) ?: return null
+        repeat(maxDepth.coerceAtLeast(0)) {
+            val uri = parseHttpUriOrNull(current) ?: return current
+            val host = uri.host?.trim()?.trimEnd('.')?.lowercase(Locale.ROOT).orEmpty()
+            val path = (uri.rawPath ?: "").trimEnd('/').lowercase(Locale.ROOT)
+            if (host !in FORUM_PRIMARY_HOSTS || path != "/jump") {
+                return current
+            }
+            val nextRaw = parseQueryParams(uri.rawQuery)["to"]?.takeIf { it.isNotBlank() } ?: return current
+            val nextClean = sanitizeUrlCandidate(nextRaw) ?: return current
+            current = nextClean
+        }
+        return current
+    }
+
+    /**
      * Returns `true` only if [rawUrl] is an explicit, concrete lottery/draw URL
      * (not a bare tool homepage or ordinary forum/vendor link).
      */
     fun isExplicitLotteryUrl(rawUrl: String?): Boolean {
-        val cleaned = sanitizeUrlCandidate(rawUrl) ?: return false
+        val cleaned = unwrapJumpUrl(rawUrl) ?: return false
         val uri = parseHttpUriOrNull(cleaned) ?: return false
         val host = uri.host?.trim()?.trimEnd('.')?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
             ?: return false
@@ -175,21 +196,27 @@ object ActivityLotteryClassifier {
         summary: String = "",
         sourceUrl: String = "",
     ): String? {
-        sanitizeUrlCandidate(luckyUrl)?.takeIf(::isExplicitLotteryUrl)?.let { return it }
+        unwrapJumpUrl(luckyUrl)?.takeIf(::isExplicitLotteryUrl)?.let { return it }
 
         for (link in externalLinks) {
-            sanitizeUrlCandidate(link.url)?.takeIf(::isExplicitLotteryUrl)?.let { return it }
+            unwrapJumpUrl(link.url)?.takeIf(::isExplicitLotteryUrl)?.let { return it }
         }
 
         if (bodyMarkdown.isNotBlank()) {
-            extractUrlsFromText(bodyMarkdown).firstOrNull(::isExplicitLotteryUrl)?.let { return it }
+            extractUrlsFromText(bodyMarkdown)
+                .mapNotNull(::unwrapJumpUrl)
+                .firstOrNull(::isExplicitLotteryUrl)
+                ?.let { return it }
         }
 
         if (summary.isNotBlank()) {
-            extractUrlsFromText(summary).firstOrNull(::isExplicitLotteryUrl)?.let { return it }
+            extractUrlsFromText(summary)
+                .mapNotNull(::unwrapJumpUrl)
+                .firstOrNull(::isExplicitLotteryUrl)
+                ?.let { return it }
         }
 
-        sanitizeUrlCandidate(sourceUrl)?.takeIf(::isExplicitLotteryUrl)?.let { return it }
+        unwrapJumpUrl(sourceUrl)?.takeIf(::isExplicitLotteryUrl)?.let { return it }
 
         return null
     }
@@ -200,7 +227,7 @@ object ActivityLotteryClassifier {
      * millis, 10-digit epoch seconds, and ISO-8601 timestamps.
      */
     fun extractDrawTimeEpochMillis(lotteryUrl: String?): Long? {
-        val cleaned = sanitizeUrlCandidate(lotteryUrl) ?: return null
+        val cleaned = unwrapJumpUrl(lotteryUrl) ?: return null
         if (!isExplicitLotteryUrl(cleaned)) return null
         val uri = parseHttpUriOrNull(cleaned) ?: return null
         val params = parseQueryParams(uri.rawQuery)

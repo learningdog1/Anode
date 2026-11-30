@@ -346,5 +346,22 @@ class RadarMatcherAndTapTargetTest {
         )
         val evilTopic = sampleTopic(title = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!")
         assertNull(RadarKeywordMatcher.findMatchingRule(evilTopic, listOf(dangerousRule)))
+
+        // Safe non-capturing alternation quantifiers MUST be allowed
+        assertFalse(RadarRuleCanonicalizer.isPotentiallyUnsafeRegex("(?:vps|kvm)+"))
+        assertFalse(RadarRuleCanonicalizer.isPotentiallyUnsafeRegex("(?:dmit|bwh){1,2}"))
+        assertTrue(RadarRuleCanonicalizer.validateAndNormalizeKeyword("(?:vps|kvm)+", KeywordMatchMode.REGEX).isSuccess)
+
+        // Deeper nested quantifiers, bounded blowup, overlapping alternation, quantified backrefs, and >160 chars MUST be rejected
+        assertTrue(RadarRuleCanonicalizer.isPotentiallyUnsafeRegex("((a)+)+"))
+        assertTrue(RadarRuleCanonicalizer.isPotentiallyUnsafeRegex("(a+){20}"))
+        assertTrue(RadarRuleCanonicalizer.isPotentiallyUnsafeRegex("(a|aa)+"))
+        assertTrue(RadarRuleCanonicalizer.isPotentiallyUnsafeRegex("""(.+)\1+"""))
+        assertTrue(RadarRuleCanonicalizer.isPotentiallyUnsafeRegex("a.*b.*c.*d.*e"))
+        val oversizedRegex = "a".repeat(RadarRuleCanonicalizer.MAX_REGEX_LENGTH + 5)
+        assertTrue(
+            "Oversized regex must be rejected rather than silently truncated",
+            RadarRuleCanonicalizer.validateAndNormalizeKeyword(oversizedRegex, KeywordMatchMode.REGEX).isFailure,
+        )
     }
 }

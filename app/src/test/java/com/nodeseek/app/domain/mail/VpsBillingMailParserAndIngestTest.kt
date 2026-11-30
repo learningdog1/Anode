@@ -1244,4 +1244,115 @@ class VpsBillingMailParserAndIngestTest {
         assertNull(service.canonicalizeIpv6("00:1a:2b:3c:4d:5e"))
         assertNull(service.canonicalizeIpv6("not-an-ipv6.example.com"))
     }
+
+    @Test
+    fun `parses Stripe and PayPal receipts with European decimals, skips negative discounts, ignores panel passwords and client IPs, and deduplicates invoice-only ingest`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val stripeMail = VpsBillingMailParser.parse(
+            subject = "Your receipt from Hetzner #INV-9021",
+            bodyText = """
+                Receipt from Hetzner
+                Invoice #INV-9021
+                Subtotal: €1.244,56
+                Discount: -€10,00
+                Amount paid: €1.234,56
+                Billing period: Mar 15, 2026 - Mar 15, 2027
+                Client IP: 203.0.113.99
+                Note: Invoices are retained for 6 months for accounting.
+            """.trimIndent(),
+            fromName = "Stripe",
+            fromAddress = "receipts@stripe.com",
+        )
+        assertNotNull(stripeMail)
+        assertEquals(VpsMailType.RENEWAL, stripeMail!!.mailType)
+        assertEquals("Hetzner", stripeMail.providerName)
+        assertEquals("1234.56", stripeMail.billingAmount)
+        assertEquals(ValuationCurrency.EUR, stripeMail.currency)
+        assertEquals(BillingCyclePreset.ANNUAL, stripeMail.billingCycle)
+        assertEquals("2027-03-15", stripeMail.nextDueDateIso)
+        assertEquals("INV-9021", stripeMail.invoiceNumber)
+        assertNull("Client IP must not be mistaken for VPS main IP", stripeMail.mainIpv4)
+
+        // PayPal receipt with disclaimer "retained for 6 months" must preserve /yr -> ANNUAL
+        val paypalMail = VpsBillingMailParser.parse(
+            subject = "Receipt for your payment to RackNerd LLC",
+            bodyText = """
+                You sent a payment of $10.99/yr to RackNerd LLC.
+                Invoice #77412
+                Transaction records are retained for 6 months.
+            """.trimIndent(),
+            fromName = "PayPal",
+            fromAddress = "service@paypal.com",
+        )
+        assertNotNull(paypalMail)
+        assertEquals(VpsMailType.RENEWAL, paypalMail!!.mailType)
+        assertEquals("RackNerd", paypalMail.providerName)
+        assertEquals("10.99", paypalMail.billingAmount)
+        assertEquals(BillingCyclePreset.ANNUAL, paypalMail.billingCycle)
+
+        // Panel Admin Password under Control Panel section must NOT be captured as SSH password
+        val panelOnlyMail = VpsBillingMailParser.parse(
+            subject = "[RackNerd] New Server Information",
+            bodyText = """
+                Product/Service: KVM-2G
+                Main IP: 198.51.100.77
+                SSH Port: 22
+
+                Control Panel (SolusVM):
+                URL: https://nerdvm.racknerd.com:5656
+                Username: vmuser
+                Admin Password: PanelOnlySecret!
+            """.trimIndent(),
+            fromName = "RackNerd",
+            fromAddress = "billing@racknerd.com",
+        )
+        assertNotNull(panelOnlyMail)
+        assertNull("Panel Admin Password must not be extracted as SSH password", panelOnlyMail!!.sshPassword)
+
+        // TRY & BRL currency support
+        val tryMail = VpsBillingMailParser.parse(
+            subject = "[HostTR] Invoice Payment Confirmation",
+            bodyText = "VPS KVM-1G\nTotal Paid: ₺199,00 TRY\nBilling Cycle: Monthly",
+            fromName = "HostTR",
+            fromAddress = "billing@hosttr.example",
+        )
+        assertEquals("199.00", tryMail?.billingAmount)
+        assertEquals(ValuationCurrency.TRY, tryMail?.currency)
+
+        val brlMail = VpsBillingMailParser.parse(
+            subject = "[CloudBR] Invoice Payment Confirmation",
+            bodyText = "VPS KVM-1G\nTotal Paid: R$49,90 BRL\nBilling Cycle: Monthly",
+            fromName = "CloudBR",
+            fromAddress = "billing@cloudbr.example",
+        )
+        assertEquals("49.90", brlMail?.billingAmount)
+        assertEquals(ValuationCurrency.BRL, brlMail?.currency)
+
+        // Repeated ingest of invoice-only Stripe receipt must deduplicate in-place (no duplicate asset)
+        val fleetRepo = FleetRepositoryImpl(
+            storeFile = File(tempDir, "invoice_dedupe_fleet.json"),
+            tokenCipher = fleetCipher,
+            ioDispatcher = dispatcher,
+        )
+        val sshVault = SshServerVault(
+            vaultFile = File(tempDir, "invoice_dedupe_ssh.json"),
+            cipher = sshCipher,
+            ioDispatcher = dispatcher,
+        )
+        val ingestService = VpsMailAutoIngestServiceImpl(
+            fleetRepository = fleetRepo,
+            sshVaultRepository = sshVault,
+            stateFile = File(tempDir, "invoice_dedupe_state.json"),
+            ioDispatcher = dispatcher,
+            todayProvider = { LocalDate.of(2026, 3, 15) },
+        )
+        val first = ingestService.ingestMail(summary = null, parsed = stripeMail).getOrThrow()
+        assertTrue(first.assetCreated)
+        assertEquals(1, fleetRepo.assetsFlow.value.size)
+
+        val second = ingestService.ingestMail(summary = null, parsed = stripeMail).getOrThrow()
+        assertFalse("Second import of same invoice-only receipt must update in place", second.assetCreated)
+        assertEquals(1, fleetRepo.assetsFlow.value.size)
+        assertEquals(first.asset.id, second.asset.id)
+    }
 }

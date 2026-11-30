@@ -418,6 +418,24 @@ class SeekMailArchiveDeleteViewModelTest {
             snackbars.last().onAction!!.invoke()
             assertTrue("Originally archived mail1 must stay archived after undo", 31L in vm.uiState.value.archivedMailIds)
             assertFalse("Newly archived mail2 must be unarchived after undo", 32L in vm.uiState.value.archivedMailIds)
+
+            // Selection state consistency: single archive/delete prunes selectedMailIds;
+            // deleting active local tag or collapsing active search exits selection mode cleanly.
+            vm.toggleMailSelection(31L)
+            vm.toggleMailSelection(32L)
+            assertTrue(vm.uiState.value.isSelectionMode)
+            vm.archiveMail(mail2)
+            assertFalse(32L in vm.uiState.value.selectedMailIds)
+            vm.deleteLocalTag(tagId)
+            assertFalse("Deleting active local tag must exit selection mode", vm.uiState.value.isSelectionMode)
+
+            vm.toggleSearchBar()
+            vm.updateSearchDraft("Unread")
+            vm.submitSearch()
+            vm.toggleMailSelection(31L)
+            assertTrue(vm.uiState.value.isSelectionMode)
+            vm.toggleSearchBar()
+            assertFalse("Collapsing active search must exit selection mode", vm.uiState.value.isSelectionMode)
         } finally {
             stateJob.cancel()
             snackbarJob.cancel()

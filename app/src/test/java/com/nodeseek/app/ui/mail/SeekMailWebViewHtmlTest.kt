@@ -210,4 +210,66 @@ class SeekMailWebViewHtmlTest {
             ),
         )
     }
+
+    @Test
+    fun `buildThemedEmailHtmlDocument adapts hardcoded light backgrounds and dark text in dark and AMOLED modes while preserving accent CTA buttons`() {
+        val rawEmail = """
+            <style>
+              .card { background-color: #ffffff; color: #222222; }
+            </style>
+            <table bgcolor="#ffffff" style="background-color: #ffffff; color: #222222;">
+              <tr>
+                <td style="background-color: #f4f4f4; border-color: #eeeeee;">
+                  <p style="color: #000000;">Hello invoice body</p>
+                  <font color="#333333">Legacy font text</font>
+                  <a href="https://example.com" style="background-color: #2563EB; color: #FFFFFF;">Verify Email</a>
+                </td>
+              </tr>
+            </table>
+        """.trimIndent()
+
+        val darkDoc = buildThemedEmailHtmlDocument(
+            sanitizedFragmentHtml = rawEmail,
+            isDark = true,
+            purePitchAmoled = true,
+            fontScale = 1.0f,
+            backgroundHex = "#101417",
+            surfaceContainerHex = "#181C1F",
+            onSurfaceHex = "#DFE3E7",
+            onSurfaceVariantHex = "#C0C7CD",
+            primaryHex = "#9ACAEC",
+            outlineHex = "#40484D",
+        )
+
+        // Hardcoded white / light gray surfaces and dark text are adapted for AMOLED readability
+        assertFalse("Pure white inline background must be remapped in dark mode", darkDoc.contains("background-color: #ffffff"))
+        assertFalse("Legacy bgcolor=#ffffff must be remapped in dark mode", darkDoc.contains("""bgcolor="#ffffff""""))
+        assertFalse("Hardcoded #222222 text must be remapped in dark mode", darkDoc.contains("color: #222222"))
+        assertFalse("Hardcoded #000000 text must be remapped in dark mode", darkDoc.contains("""style="color: #000000"""))
+        assertTrue("Hardcoded #000000 paragraph text must adapt to onSurfaceHex", darkDoc.contains("""<p style="color: #DFE3E7">Hello invoice body</p>"""))
+        assertFalse("Legacy <font color=#333333> must be remapped in dark mode", darkDoc.contains("""color="#333333""""))
+        assertTrue(darkDoc.contains("""bgcolor="#000000""""))
+        assertTrue(darkDoc.contains("background-color: #181C1F"))
+        assertTrue(darkDoc.contains("color: #DFE3E7"))
+
+        // Intentional saturated CTA button retains brand background & white text
+        assertTrue(darkDoc.contains("background-color: #2563EB"))
+        assertTrue(darkDoc.contains("color: #FFFFFF"))
+
+        // Light mode preserves original inline colors untouched
+        val lightDoc = buildThemedEmailHtmlDocument(
+            sanitizedFragmentHtml = rawEmail,
+            isDark = false,
+            purePitchAmoled = false,
+            fontScale = 1.0f,
+            backgroundHex = "#FAF7F2",
+            surfaceContainerHex = "#F2EDE3",
+            onSurfaceHex = "#1A1B1E",
+            onSurfaceVariantHex = "#555860",
+            primaryHex = "#1E5EFF",
+            outlineHex = "#DDD7CC",
+        )
+        assertTrue(lightDoc.contains("color: #222222"))
+        assertTrue(lightDoc.contains("""bgcolor="#ffffff""""))
+    }
 }

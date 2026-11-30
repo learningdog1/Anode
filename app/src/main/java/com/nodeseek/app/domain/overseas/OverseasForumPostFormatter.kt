@@ -27,6 +27,8 @@ object OverseasForumPostFormatter {
     private val UTC_DISPLAY_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'").withZone(ZoneOffset.UTC)
 
+    private val INLINE_CODE_SPAN_REGEX = Regex("""`[^`\n]+`""")
+
     fun format(
         repost: OverseasRepostContent,
         fallbackOffer: OverseasDealOffer? = null,
@@ -34,7 +36,9 @@ object OverseasForumPostFormatter {
     ): SuggestedForumPost {
         val rawOriginalTitle = decodeHtmlEntities(
             repost.title.trim().ifBlank { fallbackOffer?.originalTitle?.trim().orEmpty() },
-        ).replace(Regex("""\s{2,}"""), " ").trim()
+        ).replace(Regex("""[\r\n]+"""), " ")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
 
         val resolvedHeadline = resolveChineseHeadline(
             repost = repost,
@@ -44,16 +48,18 @@ object OverseasForumPostFormatter {
         )
 
         val strippedHeadline = resolvedHeadline
+            .replace(Regex("""[\r\n]+"""), " ")
             .replace(REDUNDANT_TITLE_PREFIX_REGEX, "")
+            .replace(Regex("""\s{2,}"""), " ")
             .trim()
             .ifBlank { "海外 VPS 促销情报" }
 
-        val suggestedTitle = "[海外情报] ${strippedHeadline.take(86).trim()}"
+        val suggestedTitle = "[海外情报] ${truncateUtf16Safe(strippedHeadline, 86).trim()}"
 
         val merchant = decodeHtmlEntities(
             repost.merchant.trim().ifBlank { fallbackOffer?.merchant?.trim().orEmpty() },
-        )
-        val author = decodeHtmlEntities(repost.author.trim())
+        ).replace(Regex("""[\r\n]+"""), " ").trim()
+        val author = decodeHtmlEntities(repost.author.trim()).replace(Regex("""[\r\n]+"""), " ").trim()
         val merchantAuthorLabel = when {
             merchant.isNotBlank() && author.isNotBlank() && !merchant.equals(author, ignoreCase = true) ->
                 "$merchant（@$author）"
@@ -64,6 +70,7 @@ object OverseasForumPostFormatter {
 
         val sourceUrl = repost.sourceLink.trim()
             .ifBlank { fallbackOffer?.sourceLink?.trim().orEmpty() }
+        val escapedSourceUrl = escapeMarkdownUrl(sourceUrl)
 
         val formattedTime = formatPublishTime(
             epochMillis = repost.publishedAtEpochMillis.takeIf { it > 0L }
@@ -84,8 +91,8 @@ object OverseasForumPostFormatter {
         if (rawOriginalTitle.isNotBlank() && !rawOriginalTitle.equals(strippedHeadline, ignoreCase = true)) {
             headerLines += "> **原帖标题**：$rawOriginalTitle"
         }
-        if (sourceUrl.isNotBlank()) {
-            headerLines += "> **直达原帖**：[LowEndTalk 原帖主楼]($sourceUrl)"
+        if (escapedSourceUrl.isNotBlank()) {
+            headerLines += "> **直达原帖**：[LowEndTalk 原帖主楼]($escapedSourceUrl)"
         }
         if (headerLines.isNotEmpty()) {
             headerLines.forEach { md.appendLine(it) }
@@ -127,7 +134,7 @@ object OverseasForumPostFormatter {
                         VpsGlossaryTranslator.translateTitleOffline(rawLabel).ifBlank { rawLabel }
                     else -> rawLabel
                 }
-                md.appendLine("- [$label](${link.url.trim()})")
+                md.appendLine("- [${escapeMarkdownLabel(label)}](${escapeMarkdownUrl(link.url.trim())})")
             }
             md.appendLine()
         }
@@ -142,16 +149,16 @@ object OverseasForumPostFormatter {
             md.appendLine()
             missingImages.forEach { img ->
                 val alt = decodeHtmlEntities(img.alt.trim()).ifBlank { "活动配图" }
-                md.appendLine("![$alt](${img.url.trim()})")
+                md.appendLine("![${escapeMarkdownLabel(alt)}](${escapeMarkdownUrl(img.url.trim())})")
                 md.appendLine()
             }
         }
 
         // 4. Clean Source Attribution Footer
         md.appendLine("---")
-        if (sourceUrl.isNotBlank()) {
+        if (escapedSourceUrl.isNotBlank()) {
             md.appendLine(
-                "*来源说明：本文整理译自 [LowEndTalk 原帖]($sourceUrl) 主楼发布内容（不含评论），具体库存、配置与服务条款以商家及原帖为准。*",
+                "*来源说明：本文整理译自 [LowEndTalk 原帖]($escapedSourceUrl) 主楼发布内容（不含评论），具体库存、配置与服务条款以商家及原帖为准。*",
             )
         } else {
             md.appendLine(
@@ -229,8 +236,18 @@ object OverseasForumPostFormatter {
     }
 
     internal fun highlightPromoCodesOnLine(line: String): String {
-        if (line.isBlank() || line.contains('`')) return line
-        return BARE_COUPON_HIGHLIGHT_REGEX.replace(line) { match ->
+        if (line.isBlank()) return line
+        val codeSpans = ArrayList<String>()
+        val masked = if (line.contains('`')) {
+            INLINE_CODE_SPAN_REGEX.replace(line) { m ->
+                val idx = codeSpans.size
+                codeSpans += m.value
+                "⟪code_$idx⟫"
+            }
+        } else {
+            line
+        }
+        var highlighted = BARE_COUPON_HIGHLIGHT_REGEX.replace(masked) { match ->
             val prefix = match.groupValues[1]
             val code = match.groupValues[2]
             if (code.uppercase() in COUPON_FALSE_POSITIVES || code.none { it.isLetterOrDigit() }) {
@@ -239,6 +256,10 @@ object OverseasForumPostFormatter {
                 "$prefix`$code`"
             }
         }
+        codeSpans.forEachIndexed { idx, original ->
+            highlighted = highlighted.replace("⟪code_$idx⟫", original)
+        }
+        return highlighted
     }
 
     internal fun decodeHtmlEntities(input: String): String {
@@ -277,28 +298,30 @@ object OverseasForumPostFormatter {
     }
 
     private fun convertHtmlToMarkdown(html: String): String {
-        val converted = html
+        val strippedScriptsAndStyles = html
+            .replace(Regex("""<(script|style|noscript)\b[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE), "")
+        val converted = strippedScriptsAndStyles
             .replace(Regex("""<pre[^>]*>\s*<code[^>]*>([\s\S]*?)</code>\s*</pre>""", RegexOption.IGNORE_CASE)) { m ->
                 "\n```\n${decodeHtmlEntities(m.groupValues[1]).trim()}\n```\n"
             }
             .replace(Regex("""<img[^>]*src=["']([^"']+)["'][^>]*>""", RegexOption.IGNORE_CASE)) { m ->
                 val alt = Regex("""alt=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
                     .find(m.value)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-                "\n![${alt.ifBlank { "配图" }}](${m.groupValues[1].trim()})\n"
+                "\n![${escapeMarkdownLabel(alt.ifBlank { "配图" })}](${escapeMarkdownUrl(m.groupValues[1].trim())})\n"
             }
             .replace(Regex("""<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)) { m ->
                 val label = m.groupValues[2].replace(Regex("""<[^>]+>"""), "").trim()
                 val url = m.groupValues[1].trim()
-                "[${label.ifBlank { url }}]($url)"
+                "[${escapeMarkdownLabel(label.ifBlank { url })}](${escapeMarkdownUrl(url)})"
             }
             .replace(Regex("""<h([1-4])[^>]*>([\s\S]*?)</h\1>""", RegexOption.IGNORE_CASE)) { m ->
                 val hashes = "#".repeat((m.groupValues[1].toIntOrNull() ?: 3).coerceIn(2, 4))
                 val heading = m.groupValues[2].replace(Regex("""<[^>]+>"""), "").trim()
                 "\n\n$hashes $heading\n\n"
             }
-            .replace(Regex("""<(?:b|strong)[^>]*>(.*?)</(?:b|strong)>""", RegexOption.IGNORE_CASE), "**$1**")
-            .replace(Regex("""<(?:i|em)[^>]*>(.*?)</(?:i|em)>""", RegexOption.IGNORE_CASE), "*$1*")
-            .replace(Regex("""<code[^>]*>(.*?)</code>""", RegexOption.IGNORE_CASE), "`$1`")
+            .replace(Regex("""<(?:b|strong)[^>]*>([\s\S]*?)</(?:b|strong)>""", RegexOption.IGNORE_CASE), "**$1**")
+            .replace(Regex("""<(?:i|em)[^>]*>([\s\S]*?)</(?:i|em)>""", RegexOption.IGNORE_CASE), "*$1*")
+            .replace(Regex("""<code[^>]*>([\s\S]*?)</code>""", RegexOption.IGNORE_CASE), "`$1`")
             .replace(Regex("""<li[^>]*>([\s\S]*?)</li>""", RegexOption.IGNORE_CASE)) { m ->
                 "\n- ${m.groupValues[1].replace(Regex("""<[^>]+>"""), "").trim()}"
             }
@@ -307,6 +330,25 @@ object OverseasForumPostFormatter {
             .replace(Regex("""<[^>]+>"""), "")
         return decodeHtmlEntities(converted).trim()
     }
+
+    private fun truncateUtf16Safe(text: String, maxChars: Int): String {
+        if (maxChars <= 0 || text.isEmpty()) return ""
+        if (text.length <= maxChars) return text
+        val cut = if (Character.isHighSurrogate(text[maxChars - 1])) maxChars - 1 else maxChars
+        return text.substring(0, cut.coerceAtLeast(0))
+    }
+
+    private fun escapeMarkdownLabel(raw: String): String =
+        raw.replace(Regex("""[\r\n]+"""), " ")
+            .replace("[", "\\[")
+            .replace("]", "\\]")
+            .trim()
+
+    private fun escapeMarkdownUrl(raw: String): String =
+        raw.trim()
+            .replace(" ", "%20")
+            .replace("(", "%28")
+            .replace(")", "%29")
 
     private fun resolveChineseHeadline(
         repost: OverseasRepostContent,

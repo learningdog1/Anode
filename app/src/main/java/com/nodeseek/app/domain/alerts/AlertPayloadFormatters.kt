@@ -45,6 +45,7 @@ object AlertUrlValidator {
             return false
         }
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        if (uri.port != -1 && uri.port !in 1..65535) return false
         val rawHost = uri.host?.trim().orEmpty()
         if (rawHost.isEmpty()) return false
 
@@ -566,6 +567,13 @@ object AlertEventTextFormatter {
 
 private val formatterJson = Json { encodeDefaults = true }
 
+internal fun truncateUtf16Safe(text: String, maxChars: Int): String {
+    if (maxChars <= 0 || text.isEmpty()) return ""
+    if (text.length <= maxChars) return text
+    val cut = if (Character.isHighSurrogate(text[maxChars - 1])) maxChars - 1 else maxChars
+    return text.substring(0, cut.coerceAtLeast(0))
+}
+
 object TelegramBotFormatter {
     private const val MAX_TEXT_LENGTH = 4096
 
@@ -576,17 +584,24 @@ object TelegramBotFormatter {
         if (!config.enabled) return null
         val token = config.botToken.trim()
         val chatId = config.chatId.trim()
-        if (!AlertUrlValidator.isValidTelegramBotToken(token) || chatId.isEmpty()) {
+        if (
+            !AlertUrlValidator.isValidTelegramBotToken(token) ||
+            chatId.isEmpty() ||
+            chatId.any { it.isWhitespace() || it.isISOControl() }
+        ) {
             return null
         }
         val formatted = AlertEventTextFormatter.format(event)
-        val combinedText = buildString {
-            append(formatted.title)
-            if (formatted.message.isNotBlank()) {
-                append("\n\n")
-                append(formatted.message)
-            }
-        }.take(MAX_TEXT_LENGTH)
+        val combinedText = truncateUtf16Safe(
+            buildString {
+                append(formatted.title)
+                if (formatted.message.isNotBlank()) {
+                    append("\n\n")
+                    append(formatted.message)
+                }
+            },
+            MAX_TEXT_LENGTH,
+        )
 
         val body = buildJsonObject {
             put("chat_id", chatId)
@@ -602,7 +617,9 @@ object TelegramBotFormatter {
 }
 
 object BarkFormatter {
+    private const val MAX_TITLE_LENGTH = 256
     private const val MAX_BODY_LENGTH = 3500
+    private val TRAILING_PUSH_SUFFIX_REGEX = Regex("""/push$""", RegexOption.IGNORE_CASE)
 
     fun buildRequest(
         config: BarkForwardConfig,
@@ -611,7 +628,8 @@ object BarkFormatter {
         allowPrivateNetwork: Boolean = true,
     ): AlertHttpRequestSpec? {
         if (!config.enabled) return null
-        val baseUrl = config.serverUrl.trim().trimEnd('/')
+        val rawBase = config.serverUrl.trim().trimEnd('/')
+        val baseUrl = rawBase.replace(TRAILING_PUSH_SUFFIX_REGEX, "").trimEnd('/')
         val deviceKey = config.deviceKey.trim()
         if (
             !AlertUrlValidator.isValidHttpUrl(
@@ -619,15 +637,16 @@ object BarkFormatter {
                 allowLoopback = allowLoopback,
                 allowPrivateNetwork = allowPrivateNetwork,
             ) ||
-            deviceKey.isEmpty()
+            deviceKey.isEmpty() ||
+            deviceKey.any { it.isWhitespace() || it.isISOControl() }
         ) {
             return null
         }
         val formatted = AlertEventTextFormatter.format(event)
         val body = buildJsonObject {
             put("device_key", deviceKey)
-            put("title", formatted.title.take(256))
-            put("body", formatted.message.ifBlank { formatted.title }.take(MAX_BODY_LENGTH))
+            put("title", truncateUtf16Safe(formatted.title, MAX_TITLE_LENGTH))
+            put("body", truncateUtf16Safe(formatted.message.ifBlank { formatted.title }, MAX_BODY_LENGTH))
             put("group", config.group.trim().ifBlank { "Anode" })
             put("isArchive", if (config.isArchive) 1 else 0)
             config.sound.trim().takeIf { it.isNotEmpty() }?.let { put("sound", it) }
@@ -642,6 +661,7 @@ object BarkFormatter {
 
 object WebhookFormatter {
     const val HEADER_SIGNATURE = "X-Anode-Signature"
+    private val RESERVED_HEADERS_LOWER = setOf("content-type", "content-length", "host")
 
     fun buildRequest(
         config: WebhookForwardConfig,
@@ -673,19 +693,31 @@ object WebhookFormatter {
         val jsonBody = formatterJson.encodeToString(JsonObject.serializer(), payload)
 
         val headers = LinkedHashMap<String, String>()
+        fun putHeaderCaseInsensitive(key: String, value: String) {
+            headers.keys.removeAll { it.equals(key, ignoreCase = true) }
+            headers[key] = value
+        }
         config.customHeaders.forEach { (k, v) ->
             val cleanKey = AlertUrlValidator.sanitizeHeaderName(k)
             val cleanVal = AlertUrlValidator.sanitizeHeaderValue(v)
-            if (cleanKey != null && cleanVal.isNotEmpty()) {
-                headers[cleanKey] = cleanVal
+            if (cleanKey != null && cleanVal.isNotEmpty() && cleanKey.lowercase(Locale.US) !in RESERVED_HEADERS_LOWER) {
+                putHeaderCaseInsensitive(cleanKey, cleanVal)
             }
         }
         val secret = AlertUrlValidator.sanitizeHeaderValue(config.secretValue)
         if (secret.isNotEmpty()) {
-            val headerName = AlertUrlValidator.sanitizeHeaderName(config.secretHeaderName)
-                ?: WebhookForwardConfig.DEFAULT_SECRET_HEADER
-            headers[headerName] = secret
-            headers[HEADER_SIGNATURE] = "sha256=${hmacSha256Hex(secret, jsonBody)}"
+            val sanitizedName = AlertUrlValidator.sanitizeHeaderName(config.secretHeaderName)
+            val headerName = if (
+                sanitizedName == null ||
+                sanitizedName.lowercase(Locale.US) in RESERVED_HEADERS_LOWER ||
+                sanitizedName.equals(HEADER_SIGNATURE, ignoreCase = true)
+            ) {
+                WebhookForwardConfig.DEFAULT_SECRET_HEADER
+            } else {
+                sanitizedName
+            }
+            putHeaderCaseInsensitive(headerName, secret)
+            putHeaderCaseInsensitive(HEADER_SIGNATURE, "sha256=${hmacSha256Hex(secret, jsonBody)}")
         }
 
         return AlertHttpRequestSpec(

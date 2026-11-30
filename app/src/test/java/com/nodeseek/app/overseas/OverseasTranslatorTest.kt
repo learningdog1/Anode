@@ -283,4 +283,20 @@ class OverseasTranslatorTest {
         val twice = VpsGlossaryTranslator.translateTitleOffline(once)
         assertEquals(once, twice)
     }
+
+    @Test
+    fun offlineGlossaryProtectsAllCapsPronounUsWhileTranslatingUsRegion() {
+        val joinUs = VpsGlossaryTranslator.translateTitleOffline("JOIN US FOR BLACK FRIDAY VPS DEALS")
+        assertTrue("Expected JOIN US preserved, got: $joinUs", joinUs.contains("JOIN US"))
+        assertFalse("Must not mistranslate JOIN US into JOIN 美国: $joinUs", joinUs.contains("JOIN 美国"))
+        assertTrue(joinUs.contains("黑五"))
+
+        val contactUs = VpsGlossaryTranslator.translateTitleOffline("CONTACT US FOR CUSTOM PLANS")
+        assertTrue(contactUs.contains("CONTACT US"))
+        assertFalse(contactUs.contains("CONTACT 美国"))
+
+        val usVps = VpsGlossaryTranslator.translateTitleOffline("US & EU KVM VPS - $10/yr")
+        assertTrue("Expected US region translated to 美国, got: $usVps", usVps.contains("美国"))
+        assertTrue(usVps.contains("欧洲"))
+    }
 }

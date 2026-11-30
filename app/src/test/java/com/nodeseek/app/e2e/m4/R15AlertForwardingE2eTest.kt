@@ -666,7 +666,7 @@ class R15AlertForwardingE2eTest {
             assertEquals("https://www.nodeseek.com/post-501-1", kwPayload.getValue("url").jsonPrimitive.content)
 
             val replyPayload = hookPayloads.first { it.getValue("event").jsonPrimitive.content == "radar_tracked_reply" }
-            assertEquals("https://www.nodeseek.com/post-601-2", replyPayload.getValue("url").jsonPrimitive.content)
+            assertEquals("https://www.nodeseek.com/post-601-1#2", replyPayload.getValue("url").jsonPrimitive.content)
 
             harness.assertNoCookiesLeakedToExternalServer()
         }

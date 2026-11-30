@@ -617,10 +617,26 @@ private suspend fun Call.awaitStreamTo(
                                                 message = "附件体积超过上限（最大 ${maxBytes / (1024L * 1024L)} MB）",
                                             )
                                         }
-                                        outputStream.write(buffer, 0, read)
+                                        try {
+                                            outputStream.write(buffer, 0, read)
+                                        } catch (ioe: IOException) {
+                                            throw SeekMailException(
+                                                kind = SeekMailErrorKind.UNKNOWN,
+                                                message = "写入本地文件失败，请检查存储空间或文件权限",
+                                                cause = ioe,
+                                            )
+                                        }
                                     }
                                 }
-                                outputStream.flush()
+                                try {
+                                    outputStream.flush()
+                                } catch (ioe: IOException) {
+                                    throw SeekMailException(
+                                        kind = SeekMailErrorKind.UNKNOWN,
+                                        message = "写入本地文件失败，请检查存储空间或文件权限",
+                                        cause = ioe,
+                                    )
+                                }
                             }
                             if (!cont.isCompleted) {
                                 cont.resume(totalWritten)

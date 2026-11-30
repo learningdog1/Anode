@@ -40,12 +40,199 @@ object RadarRuleCanonicalizer {
     const val MAX_KEYWORD_LENGTH = 64
     const val MAX_REGEX_LENGTH = 160
     private val EXCLUDE_SPLIT_REGEX = Regex("""[,，;；\n\r]+""")
-    // Reject obvious catastrophic backtracking constructs such as (a+)+, (.*)*, (\w+){2,}
-    private val NESTED_QUANTIFIER_REGEX = Regex("""\([^()]*[+*?\}][^()]*\)\s*(?:[+*]|\{\s*\d+\s*,)""")
+    private val QUANTIFIED_BACKREF_REGEX = Regex("""(?<!\\)(?:\\\\)*\\[1-9]\d*\s*(?:[+*]|\{\s*\d+\s*(?:,\s*\d*)?\})""")
+    private val UNBOUNDED_WILDCARD_REGEX = Regex("""(?<!\\)(?:\\\\)*\.\s*[+*]""")
 
+    private data class GroupFrame(
+        var hasQuantifierInside: Boolean = false,
+        val branches: MutableList<StringBuilder> = mutableListOf(StringBuilder()),
+    )
+
+    private data class QuantifierScanResult(
+        val endIndex: Int,
+        val isRepeating: Boolean,
+    )
+
+    private fun scanQuantifierAt(pattern: String, startIndex: Int): QuantifierScanResult? {
+        var i = startIndex
+        while (i < pattern.length && pattern[i].isWhitespace()) i++
+        if (i >= pattern.length) return null
+        return when (pattern[i]) {
+            '*', '+' -> {
+                var end = i + 1
+                if (end < pattern.length && (pattern[end] == '?' || pattern[end] == '+')) end++
+                QuantifierScanResult(endIndex = end, isRepeating = true)
+            }
+            '?' -> {
+                var end = i + 1
+                if (end < pattern.length && (pattern[end] == '?' || pattern[end] == '+')) end++
+                QuantifierScanResult(endIndex = end, isRepeating = false)
+            }
+            '{' -> {
+                val close = pattern.indexOf('}', i + 1)
+                if (close < 0) return null
+                val body = pattern.substring(i + 1, close).trim()
+                val match = Regex("""^(\d+)(?:\s*,\s*(\d*))?$""").matchEntire(body) ?: return null
+                val minCount = match.groupValues[1].toIntOrNull() ?: return null
+                val hasComma = body.contains(',')
+                val maxCount = match.groupValues[2].toIntOrNull()
+                val isRepeating = when {
+                    hasComma && maxCount == null -> true // {m,} unbounded
+                    hasComma && maxCount != null -> maxCount >= 2
+                    else -> minCount >= 2 // {m} fixed >= 2
+                }
+                var end = close + 1
+                if (end < pattern.length && (pattern[end] == '?' || pattern[end] == '+')) end++
+                QuantifierScanResult(endIndex = end, isRepeating = isRepeating)
+            }
+            else -> null
+        }
+    }
+
+    private fun hasOverlappingAlternation(branches: List<StringBuilder>): Boolean {
+        if (branches.size < 2) return false
+        val normalized = branches.map { it.toString().trim() }
+        if (normalized.any { it.isEmpty() }) return true
+        // Detect wildcard or common-prefix overlap in repeated alternations like (a|aa)+, (.|a)+, (\w|a)+
+        val firstTokens = mutableListOf<String>()
+        for (branch in normalized) {
+            if (branch.startsWith(".") || branch.startsWith("\\w") || branch.startsWith("\\d") ||
+                branch.startsWith("\\s") || branch.startsWith("[")
+            ) {
+                return true
+            }
+            val lead = if (branch.startsWith("\\") && branch.length >= 2) {
+                branch.substring(0, 2).lowercase()
+            } else {
+                branch.substring(0, 1).lowercase()
+            }
+            if (lead in firstTokens) return true
+            firstTokens += lead
+        }
+        return false
+    }
+
+    /**
+     * Static linear-time ReDoS safety analyzer that rejects:
+     * - Patterns exceeding [MAX_REGEX_LENGTH]
+     * - Nested quantifiers at any group nesting depth: `(a+)+`, `((a)+)+`, `([a-z]+)*`, `(a+){20}`
+     * - Overlapping or empty-branch repeated alternations: `(a|aa)+`, `(.|a)+`, `(a|)+`
+     * - Quantified backreferences (`(.+)\1+`) and excessive unbounded wildcards (`.*.*.*.*`)
+     *
+     * Safely permits standard non-capturing alternation groups such as `(?:vps|kvm)+` or `(?:dmit|bwh){1,2}`.
+     */
     fun isPotentiallyUnsafeRegex(pattern: String): Boolean {
         if (pattern.length > MAX_REGEX_LENGTH) return true
-        return NESTED_QUANTIFIER_REGEX.containsMatchIn(pattern)
+        if (QUANTIFIED_BACKREF_REGEX.containsMatchIn(pattern)) return true
+        if (UNBOUNDED_WILDCARD_REGEX.findAll(pattern).count() >= 4) return true
+
+        val stack = ArrayDeque<GroupFrame>()
+        var inCharClass = false
+        var i = 0
+        while (i < pattern.length) {
+            val ch = pattern[i]
+            if (ch == '\\') {
+                if (!inCharClass && stack.isNotEmpty()) {
+                    val escaped = if (i + 1 < pattern.length) pattern.substring(i, i + 2) else "\\"
+                    stack.last().branches.last().append(escaped)
+                }
+                i += 2
+                continue
+            }
+            if (inCharClass) {
+                if (ch == ']') {
+                    inCharClass = false
+                }
+                i++
+                continue
+            }
+            when (ch) {
+                '[' -> {
+                    inCharClass = true
+                    if (stack.isNotEmpty()) {
+                        stack.last().branches.last().append('[')
+                    }
+                    // Leading `]` right after `[` or `[^` is a literal inside character class
+                    i++
+                    if (i < pattern.length && pattern[i] == '^') i++
+                    if (i < pattern.length && pattern[i] == ']') i++
+                }
+                '(' -> {
+                    stack.addLast(GroupFrame())
+                    i++
+                    // Skip group introducer tokens so `?` in `(?:`, `(?i:`, `(?=`, `(?!`, `(?<=`, `(?<!`, `(?<name>`, `(?>`
+                    // is NEVER misread as a quantifier!
+                    if (i < pattern.length && pattern[i] == '?') {
+                        i++
+                        if (i < pattern.length) {
+                            when (pattern[i]) {
+                                ':', '=', '!', '>' -> i++
+                                '<' -> {
+                                    i++
+                                    if (i < pattern.length && (pattern[i] == '=' || pattern[i] == '!')) {
+                                        i++
+                                    } else {
+                                        // Named capture group (?<name>...)
+                                        val gt = pattern.indexOf('>', i)
+                                        if (gt > i) i = gt + 1
+                                    }
+                                }
+                                else -> {
+                                    // Inline flag modifier e.g. (?i) or (?imsx-u:...)
+                                    while (i < pattern.length && (pattern[i].isLetter() || pattern[i] == '-')) i++
+                                    if (i < pattern.length && pattern[i] == ':') i++
+                                }
+                            }
+                        }
+                    }
+                }
+                '|' -> {
+                    if (stack.isNotEmpty()) {
+                        stack.last().branches.add(StringBuilder())
+                    }
+                    i++
+                }
+                ')' -> {
+                    i++
+                    val closed = if (stack.isNotEmpty()) stack.removeLast() else null
+                    val quant = scanQuantifierAt(pattern, i)
+                    if (quant != null) {
+                        if (closed != null && quant.isRepeating) {
+                            if (closed.hasQuantifierInside || hasOverlappingAlternation(closed.branches)) {
+                                return true
+                            }
+                        }
+                        if (stack.isNotEmpty()) {
+                            stack.last().hasQuantifierInside = true
+                        }
+                        i = quant.endIndex
+                    } else if (closed != null && closed.hasQuantifierInside && stack.isNotEmpty()) {
+                        stack.last().hasQuantifierInside = true
+                    }
+                }
+                '*', '+', '?', '{' -> {
+                    val quant = scanQuantifierAt(pattern, i)
+                    if (quant != null) {
+                        if (stack.isNotEmpty()) {
+                            stack.last().hasQuantifierInside = true
+                        }
+                        i = quant.endIndex
+                    } else {
+                        if (stack.isNotEmpty()) {
+                            stack.last().branches.last().append(ch)
+                        }
+                        i++
+                    }
+                }
+                else -> {
+                    if (stack.isNotEmpty()) {
+                        stack.last().branches.last().append(ch)
+                    }
+                    i++
+                }
+            }
+        }
+        return false
     }
 
     fun normalizeCategorySlug(raw: String): String =
@@ -86,16 +273,19 @@ object RadarRuleCanonicalizer {
         if (trimmed.isEmpty()) {
             return Result.failure(IllegalArgumentException("请输入监控关键词"))
         }
-        val maxLen = if (matchMode == KeywordMatchMode.REGEX) MAX_REGEX_LENGTH else MAX_KEYWORD_LENGTH
-        val normalizedKeyword = trimmed.take(maxLen)
         if (matchMode == KeywordMatchMode.REGEX) {
-            if (isPotentiallyUnsafeRegex(normalizedKeyword)) {
+            if (trimmed.length > MAX_REGEX_LENGTH) {
                 return Result.failure(
-                    IllegalArgumentException("正则表达式包含嵌套量词，可能导致性能风险，请简化表达式"),
+                    IllegalArgumentException("正则表达式长度不能超过 $MAX_REGEX_LENGTH 个字符"),
+                )
+            }
+            if (isPotentiallyUnsafeRegex(trimmed)) {
+                return Result.failure(
+                    IllegalArgumentException("正则表达式包含嵌套量词或高回溯风险，请简化表达式"),
                 )
             }
             try {
-                Regex(normalizedKeyword, RegexOption.IGNORE_CASE)
+                Regex(trimmed, RegexOption.IGNORE_CASE)
             } catch (e: PatternSyntaxException) {
                 return Result.failure(
                     IllegalArgumentException(
@@ -104,7 +294,9 @@ object RadarRuleCanonicalizer {
                     ),
                 )
             }
+            return Result.success(trimmed)
         }
+        val normalizedKeyword = trimmed.take(MAX_KEYWORD_LENGTH)
         return Result.success(normalizedKeyword)
     }
 

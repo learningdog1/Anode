@@ -16,8 +16,19 @@ object VerificationCodeExtractor {
     private val EMAIL_REGEX = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
     private val HTML_ENTITY_REGEX = Regex("""&#x?[0-9A-Fa-f]+;""")
     private val HEX_COLOR_REGEX = Regex("""#[0-9A-Fa-f]{3,8}\b""")
+    private val HEX_LITERAL_REGEX = Regex("""\b0x[0-9A-Fa-f]{4,16}\b""", RegexOption.IGNORE_CASE)
     private val UUID_REGEX = Regex(
         """\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b""",
+    )
+    private val IPV4_WITH_OPT_PORT_REGEX = Regex(
+        """(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?::\d{1,5})?(?![0-9.])""",
+    )
+    private val IPV6_WITH_OPT_PORT_REGEX = Regex(
+        """(?<![0-9A-Za-z:])\[?(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{0,4}\]?(?:/\d{1,3})?(?::\d{1,5})?(?![0-9A-Za-z:])""",
+    )
+    private val HOST_PORT_REGEX = Regex(
+        """\b(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9-]{2,63})+):\d{1,5}\b""",
+        RegexOption.IGNORE_CASE,
     )
     private val DATE_REGEX = Regex(
         """\b(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})\b""",
@@ -54,7 +65,7 @@ object VerificationCodeExtractor {
             append("|one[-\\s]?time(?:\\s+(?:password|passcode|code|pin))?")
             append("|\\botp\\b|\\b2fa\\b|\\bpin\\b|\\bcode")
             append(")")
-            append("(?:\\s*(?:is|are|为|是|如下|[:：=]))*\\s*$")
+            append("(?:\\s*(?:is|are|为|是|如下|[:：=]))*\\s*[\\[\\]【】「」『』\"'“”‘’（(]*\\s*$")
         },
         option = RegexOption.IGNORE_CASE,
     )
@@ -63,6 +74,8 @@ object VerificationCodeExtractor {
         pattern = buildString {
             append("^\\s*(?:")
             append("(?:is|are)\\s+(?:your|the)(?:\\s+(?:one[-\\s]?time|verification|security|login|confirmation|2fa|otp))?\\s*(?:code|pass\\s?code|otp|pin)")
+            append("|as\\s+(?:your|the)(?:\\s+(?:one[-\\s]?time|verification|security|login|confirmation|2fa|otp))?\\s*(?:code|pass\\s?code|otp|pin)")
+            append("|to\\s+(?:verify|confirm|complete\\s+(?:your\\s+)?(?:sign[-\\s]?in|login|verification))")
             append("|(?:是|为)(?:您的|你的)?\\s*(?:验证码|校验码|动态码|安全码|登录码|确认码|一次性密码|认证码)")
             append("|[(（【\\[]\\s*(?:验证码|code|otp|2fa|pin)\\s*[)）】\\]]")
             append(")")
@@ -72,18 +85,37 @@ object VerificationCodeExtractor {
 
     // Keep \b only on ASCII unit words since CJK characters and '%' are non-word chars (\W).
     private val UNIT_SUFFIX_REGEX = Regex(
-        """^\s*(?:秒|分钟|小时|天|年|月|日|%|(?:px|pt|em|rem|ms|kb|mb|gb|tb|seconds?|minutes?|hours?|days?)\b)""",
+        """^\s*(?:秒|分钟|小时|天|年|月|日|元|块|刀|日元|円|美元|美金|欧元|英镑|港币|港元|%|(?:px|pt|em|rem|ms|kb|mb|gb|tb|gib|tib|mbps|gbps|hz|khz|mhz|ghz|seconds?|minutes?|hours?|days?|usd|eur|gbp|cny|rmb|hkd|jpy|cad|aud|sgd|twd|krw|chf|rub)\b)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val CURRENCY_PREFIX_REGEX = Regex(
+        """(?:(?:HK|CA|AU|NT|US)\$|[$€£¥￥₩₽]|(?:\b(?:USD|EUR|GBP|CNY|RMB|HKD|JPY|CAD|AUD|SGD|TWD|KRW|CHF|RUB)\s+))\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val NON_OTP_REFERENCE_PREFIX_REGEX = Regex(
+        """(?:\b(?:port|order|invoice|ticket|ref(?:erence)?|case|transaction|receipt|account|member|uid|user\s*id|pid|id|ext(?:ension)?|tel|phone|fax|zip|postal|http|status|error)|端口(?:号)?|订单(?:号|编号)?|账单(?:号|编号)?|工单(?:号|编号)?|流水(?:号)?|交易(?:号)?|编号|金额|费用|价格)\s*(?:no\.?|number|id|#)?\s*[:：=#-]?\s*$""",
         RegexOption.IGNORE_CASE,
     )
 
     private val COPYRIGHT_YEAR_PREFIX_REGEX = Regex(
-        """(?:©|copyright)\s*$""",
+        """(?:©|copyright|版权(?:所有)?)\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val COPYRIGHT_YEAR_SUFFIX_REGEX = Regex(
+        """^\s*(?:©|copyright|all\s+rights\s+reserved|版权所有)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val EXPLICIT_BRIDGED_CONNECTOR_PREFIX_REGEX = Regex(
+        """^\s*(?:[:：=]|(?:is|are)\s+|为\s*|是\s*)""",
         RegexOption.IGNORE_CASE,
     )
 
     private val LEADING_BODY_CONNECTOR_REGEX = Regex(
-        """^(?:[:：=\-\s]|is\s+|为\s*|是\s*)*([A-Z0-9]{4,8})(?=$|[^A-Za-z0-9])""",
-        RegexOption.IGNORE_CASE,
+        """^(?:[:：=\-\s\[\]【】「」『』"'“”‘’（(]|(?:is|are)\s+|为\s*|是\s*)*([A-Z0-9]{4,8})(?=$|[^A-Za-z0-9])""",
     )
 
     // Segmented OTP formats commonly used by Google, GitHub, Cloudflare, etc.:
@@ -136,22 +168,31 @@ object VerificationCodeExtractor {
 
         val subjectBest = extractBestCandidate(cleanSubject)
         if (subjectBest != null && subjectBest.hasDirectLabel) return subjectBest.code
-        extractDirectSegmentedCode(subject)?.let { return it }
+        extractSegmentedCandidate(subject, requireDirectLabel = true)?.let { return it }
         if (subjectBest != null) return subjectBest.code
+        extractSegmentedCandidate(subject, requireDirectLabel = false)?.let { return it }
 
         val bodyBest = extractBestCandidate(cleanBody)
         if (bodyBest != null && bodyBest.hasDirectLabel) return bodyBest.code
-        extractDirectSegmentedCode(bodyText)?.let { return it }
+        extractSegmentedCandidate(bodyText, requireDirectLabel = true)?.let { return it }
         if (bodyBest != null) return bodyBest.code
+        extractSegmentedCandidate(bodyText, requireDirectLabel = false)?.let { return it }
 
         // Handle messages whose subject states the OTP label and body begins directly with the code.
         if (cleanSubject.isNotEmpty() && cleanBody.isNotEmpty() && KEYWORD_REGEX.containsMatchIn(cleanSubject)) {
             val head = cleanBody.take(BRIDGED_BODY_HEAD_CHARS)
             if (LEADING_BODY_CONNECTOR_REGEX.containsMatchIn(head)) {
-                extractBestCandidate("$cleanSubject $head")?.let { return it.code }
+                val bridged = extractBestCandidate("$cleanSubject $head")
+                if (bridged != null) {
+                    val allowedCalendarYear = !isCalendarYear(bridged.code) ||
+                        EXPLICIT_BRIDGED_CONNECTOR_PREFIX_REGEX.containsMatchIn(head)
+                    if (allowedCalendarYear) {
+                        return bridged.code
+                    }
+                }
             }
             val rawHead = sanitizeForOtpScan(bodyText, stripPhoneLike = false).take(BRIDGED_BODY_HEAD_CHARS)
-            extractDirectSegmentedCode("$cleanSubject $rawHead")?.let { return it }
+            extractSegmentedCandidate("$cleanSubject $rawHead", requireDirectLabel = true)?.let { return it }
         }
 
         return null
@@ -167,7 +208,11 @@ object VerificationCodeExtractor {
             .replace(EMAIL_REGEX, " ")
             .replace(HTML_ENTITY_REGEX, " ")
             .replace(HEX_COLOR_REGEX, " ")
+            .replace(HEX_LITERAL_REGEX, " ")
             .replace(UUID_REGEX, " ")
+            .replace(IPV4_WITH_OPT_PORT_REGEX, " ")
+            .replace(IPV6_WITH_OPT_PORT_REGEX, " ")
+            .replace(HOST_PORT_REGEX, " ")
             .replace(DATE_REGEX, " ")
             .replace(TIME_REGEX, " ")
         if (stripPhoneLike) {
@@ -178,22 +223,34 @@ object VerificationCodeExtractor {
             .trim()
     }
 
-    private fun extractDirectSegmentedCode(raw: String): String? {
+    private fun extractSegmentedCandidate(
+        raw: String,
+        requireDirectLabel: Boolean,
+    ): String? {
         val text = sanitizeForOtpScan(raw, stripPhoneLike = false)
-        if (text.isEmpty() || !KEYWORD_REGEX.containsMatchIn(text)) return null
+        if (text.isEmpty()) return null
+        val keywordMatches = KEYWORD_REGEX.findAll(text).toList()
+        if (keywordMatches.isEmpty()) return null
+
+        var bestCode: String? = null
+        var bestScore = Int.MIN_VALUE
 
         for (match in SEGMENTED_OTP_REGEX.findAll(text)) {
+            val isFourByFour: Boolean
             val (code, start, end) = when {
                 match.groups[1] != null -> {
+                    isFourByFour = false
                     val g = match.groups[1]!!
                     Triple(g.value, (g.range.first - 2).coerceAtLeast(0), g.range.last + 1)
                 }
                 match.groups[2] != null && match.groups[3] != null -> {
+                    isFourByFour = false
                     val g2 = match.groups[2]!!
                     val g3 = match.groups[3]!!
                     Triple("${g2.value}${g3.value}", g2.range.first, g3.range.last + 1)
                 }
                 match.groups[4] != null && match.groups[5] != null -> {
+                    isFourByFour = true
                     val g4 = match.groups[4]!!
                     val g5 = match.groups[5]!!
                     Triple("${g4.value}${g5.value}", g4.range.first, g5.range.last + 1)
@@ -201,17 +258,29 @@ object VerificationCodeExtractor {
                 else -> continue
             }
 
+            if (isDisqualifiedBySurroundingContext(code, text, start, end, hasDirectLabel = false)) {
+                // Re-check after computing hasDirectLabel only for reference labels; currency/decimal/unit always disqualify
+                if (isAlwaysDisqualifiedContext(code, text, start, end)) continue
+            }
+
             val beforeSlice = text.substring((start - DIRECT_LABEL_PREFIX_CHARS).coerceAtLeast(0), start)
             val afterSlice = text.substring(end, (end + DIRECT_LABEL_SUFFIX_CHARS).coerceAtMost(text.length))
             val hasDirectLabel = DIRECT_PREFIX_LABEL_REGEX.containsMatchIn(beforeSlice) ||
                 DIRECT_SUFFIX_LABEL_REGEX.containsMatchIn(afterSlice)
-            if (!hasDirectLabel) continue
+            if (requireDirectLabel && !hasDirectLabel) continue
+            // 4-4 pattern (e.g. 4829-1038) resembles phone numbers, so require direct label.
+            if (isFourByFour && !hasDirectLabel) continue
 
-            val afterShort = text.substring(end, (end + 16).coerceAtMost(text.length))
-            if (UNIT_SUFFIX_REGEX.containsMatchIn(afterShort)) continue
-            return code
+            if (!hasDirectLabel && NON_OTP_REFERENCE_PREFIX_REGEX.containsMatchIn(beforeSlice)) continue
+
+            val minDistance = minKeywordDistance(start, end, keywordMatches) ?: continue
+            val score = computeScore(code, minDistance, hasDirectLabel)
+            if (score > bestScore) {
+                bestScore = score
+                bestCode = code
+            }
         }
-        return null
+        return bestCode
     }
 
     private data class ScoredCandidate(
@@ -241,6 +310,7 @@ object VerificationCodeExtractor {
                 DIRECT_SUFFIX_LABEL_REGEX.containsMatchIn(afterSlice)
 
             if (isCalendarYear(token) && !hasDirectLabel) continue
+            if (isDisqualifiedBySurroundingContext(token, text, start, end, hasDirectLabel)) continue
 
             val minDistance = minKeywordDistance(start, end, keywordMatches) ?: continue
             val score = computeScore(token, minDistance, hasDirectLabel)
@@ -267,19 +337,61 @@ object VerificationCodeExtractor {
         // Require at least one digit so pure alphabetic words (CODE, HTML, HTTP, SMTP, MIME) never match.
         if (!token.any { it.isDigit() }) return false
         if (token in BLOCKED_TOKENS) return false
-
-        val after = text.substring(end, (end + 16).coerceAtMost(text.length))
-        if (token.all { it.isDigit() } && UNIT_SUFFIX_REGEX.containsMatchIn(after)) {
-            return false
-        }
+        if (isAlwaysDisqualifiedContext(token, text, start, end)) return false
 
         if (isCalendarYear(token)) {
             val prefix = text.substring((start - 16).coerceAtLeast(0), start)
             if (COPYRIGHT_YEAR_PREFIX_REGEX.containsMatchIn(prefix)) return false
+            val suffix = text.substring(end, (end + 28).coerceAtMost(text.length))
+            if (COPYRIGHT_YEAR_SUFFIX_REGEX.containsMatchIn(suffix)) return false
         }
 
         if (start > 0 && text[start - 1] == '#') return false
         return true
+    }
+
+    private fun isAlwaysDisqualifiedContext(
+        token: String,
+        text: String,
+        start: Int,
+        end: Int,
+    ): Boolean {
+        val allDigits = token.all { it.isDigit() }
+        val after = text.substring(end, (end + 16).coerceAtMost(text.length))
+        if (allDigits && UNIT_SUFFIX_REGEX.containsMatchIn(after)) {
+            return true
+        }
+
+        // Reject decimal / version fragments like "1234.56" or "1.2026"
+        if (allDigits) {
+            if (start >= 2 && text[start - 1] == '.' && text[start - 2].isDigit()) return true
+            if (end + 1 < text.length && text[end] == '.' && text[end + 1].isDigit()) return true
+        }
+
+        // Reject prices prefixed with currency symbol or ISO currency code (e.g. "$1234", "￥2000", "USD 1234")
+        val prefix = text.substring((start - 16).coerceAtLeast(0), start)
+        if (allDigits && CURRENCY_PREFIX_REGEX.containsMatchIn(prefix)) {
+            return true
+        }
+
+        return false
+    }
+
+    private fun isDisqualifiedBySurroundingContext(
+        token: String,
+        text: String,
+        start: Int,
+        end: Int,
+        hasDirectLabel: Boolean,
+    ): Boolean {
+        if (isAlwaysDisqualifiedContext(token, text, start, end)) return true
+        if (!hasDirectLabel) {
+            val refPrefix = text.substring((start - 24).coerceAtLeast(0), start)
+            if (NON_OTP_REFERENCE_PREFIX_REGEX.containsMatchIn(refPrefix)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isCalendarYear(token: String): Boolean {

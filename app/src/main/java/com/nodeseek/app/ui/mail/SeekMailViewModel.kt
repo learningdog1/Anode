@@ -1295,6 +1295,9 @@ class SeekMailViewModel(
         val shouldCloseDetail = _internalState.value.openedMailId == summary.id
         _internalState.update { current ->
             current.copy(
+                selectedMailIds = current.selectedMailIds - summary.id,
+                pendingBatchDeleteMails = current.pendingBatchDeleteMails.filterNot { it.id == summary.id },
+                batchTaggingMails = current.batchTaggingMails.filterNot { it.id == summary.id },
                 actionTargetMail = if (current.actionTargetMail?.id == summary.id) null else current.actionTargetMail,
                 taggingTargetMail = if (current.taggingTargetMail?.id == summary.id) null else current.taggingTargetMail,
             )
@@ -1332,6 +1335,9 @@ class SeekMailViewModel(
             stateSnapshot.filterMode == SeekMailFilterMode.ARCHIVED
         _internalState.update { current ->
             current.copy(
+                selectedMailIds = current.selectedMailIds - summary.id,
+                pendingBatchDeleteMails = current.pendingBatchDeleteMails.filterNot { it.id == summary.id },
+                batchTaggingMails = current.batchTaggingMails.filterNot { it.id == summary.id },
                 actionTargetMail = if (current.actionTargetMail?.id == summary.id) null else current.actionTargetMail,
             )
         }
@@ -1364,6 +1370,9 @@ class SeekMailViewModel(
         val shouldCloseDetail = _internalState.value.openedMailId == summary.id
         _internalState.update { current ->
             current.copy(
+                selectedMailIds = current.selectedMailIds - summary.id,
+                pendingBatchDeleteMails = current.pendingBatchDeleteMails.filterNot { it.id == summary.id },
+                batchTaggingMails = current.batchTaggingMails.filterNot { it.id == summary.id },
                 actionTargetMail = if (current.actionTargetMail?.id == summary.id) null else current.actionTargetMail,
                 pendingDeleteMail = if (current.pendingDeleteMail?.id == summary.id) null else current.pendingDeleteMail,
                 taggingTargetMail = if (current.taggingTargetMail?.id == summary.id) null else current.taggingTargetMail,
@@ -1493,7 +1502,7 @@ class SeekMailViewModel(
                 ?.name
             seekMailRepository.deleteLocalTag(tagId)
             if (_internalState.value.selectedLocalTagId == tagId) {
-                _internalState.update { it.copy(selectedLocalTagId = null) }
+                _internalState.update { it.withoutSelection().copy(selectedLocalTagId = null) }
             }
             if (!tagName.isNullOrBlank()) {
                 emitSnackbar("已删除标签「$tagName」")
@@ -1506,7 +1515,8 @@ class SeekMailViewModel(
         if (current.isSearchExpanded) {
             val hadActiveSearch = current.activeSearchQuery.isNotBlank()
             _internalState.update {
-                it.copy(
+                val base = if (hadActiveSearch) it.withoutSelection() else it
+                base.copy(
                     isSearchExpanded = false,
                     searchDraft = "",
                     activeSearchQuery = "",
@@ -1905,10 +1915,12 @@ class SeekMailViewModel(
                         val updatedMailboxes = sortMailboxes(
                             (listOf(created) + current.mailboxes).distinctBy { it.id },
                         )
-                        current.copy(
+                        current.withoutSelection().copy(
                             mailboxes = updatedMailboxes,
                             selectedMailboxId = created.id,
                             filterMode = SeekMailFilterMode.ALL,
+                            selectedTagId = null,
+                            selectedLocalTagId = null,
                             showCreateMailboxSheet = false,
                             createLocalPart = "",
                             useCustomDomain = false,

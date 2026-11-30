@@ -41,7 +41,7 @@ object OverseasOfferQualityFilter {
     )
 
     private val NON_SERVER_AD_REGEX = Regex(
-        """(?:crypto\s+payment\s+gateway|conversion\s+to\s+usdt|nobody\s+needs\s+another\s+ssh\s+client|web\s+hosting\s+control\s+panel|\bcontrol\s+panel\b.*\bfree\s+up\s+to\b|unlock\s+netflix.*via\s+dns|\bjoin\s+the\s+reseller\s+program\b|^\s*(?:\[?(?:wtb|help|question|req|request)\]?|looking\s+for\s+(?:a\s+)?(?:cheap\s+|reliable\s+)?vps\b|need\s+help\b))""",
+        """(?:crypto\s+payment\s+gateway|conversion\s+to\s+usdt|nobody\s+needs\s+another\s+ssh\s+client|web\s+hosting\s+control\s+panel|\bcontrol\s+panel\b.*\bfree\s+up\s+to\b|unlock\s+netflix.*via\s+dns|\bjoin\s+the\s+reseller\s+program\b|^\s*(?:\[?(?:wtb|help|question|req|request|outage|down)\]?(?:\s*[:：\]-])?\s|looking\s+for\s+(?:a\s+)?(?:cheap\s+|reliable\s+)?vps\b|need\s+help\b|anyone\s+else\s+down\b))""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -51,7 +51,7 @@ object OverseasOfferQualityFilter {
     )
 
     private val CONCRETE_SPEC_REGEX = Regex(
-        """(?:\b\d+\s*(?:v?cpu|cores?|gb\s*(?:ram|ddr\d?|ssd|nvme|hdd)|tb\s*(?:ssd|hdd|nvme|bw|bandwidth|traffic)|gbps|mbps)\b|\bryzen\s*\d|\bepyc\s*\d|\bxeon\s*(?:e\d|gold|silver)|\bv100\b|\bmi250\b)""",
+        """(?:\b\d+\s*(?:v?cpu|cores?|gb\s*(?:ram|ddr\d?|ssd|nvme|hdd)|tb\s*(?:ssd|hdd|nvme|bw|bandwidth|traffic)|gbps|gbit|mbps)\b|\b\d+c\s*/?\s*\d+g\b|\bddr[45]\b|\bryzen\s*\d|\bepyc\s*\d|\bxeon\s*(?:e\d|gold|silver)|\bv100\b|\bmi250\b)""",
         RegexOption.IGNORE_CASE,
     )
 

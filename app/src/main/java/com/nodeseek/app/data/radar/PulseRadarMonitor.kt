@@ -23,6 +23,7 @@ import com.nodeseek.app.domain.model.DirectMessageSummary
 import com.nodeseek.app.domain.model.FeedSort
 import com.nodeseek.app.domain.model.NotificationKind
 import com.nodeseek.app.domain.model.TopicAccessException
+import com.nodeseek.app.domain.model.TopicDetailPage
 import com.nodeseek.app.domain.radar.InboxTargetResolver
 import com.nodeseek.app.domain.radar.KeywordMatchMode
 import com.nodeseek.app.domain.radar.KeywordWatchRule
@@ -136,6 +137,30 @@ object RadarKeywordMatcher {
         return false
     }
 
+    private const val MAX_REGEX_MATCH_STEPS = 25_000
+
+    private class RegexStepLimitExceededException : RuntimeException()
+
+    private class BoundedCharSequence(
+        private val delegate: CharSequence,
+        private val maxSteps: Int = MAX_REGEX_MATCH_STEPS,
+        private val counter: IntArray = IntArray(1),
+    ) : CharSequence {
+        override val length: Int get() = delegate.length
+
+        override fun get(index: Int): Char {
+            if (++counter[0] > maxSteps) {
+                throw RegexStepLimitExceededException()
+            }
+            return delegate[index]
+        }
+
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+            BoundedCharSequence(delegate.subSequence(startIndex, endIndex), maxSteps, counter)
+
+        override fun toString(): String = delegate.toString()
+    }
+
     internal fun matchesKeyword(
         text: String,
         keyword: String,
@@ -145,7 +170,14 @@ object RadarKeywordMatcher {
         if (cleanKeyword.isEmpty() || text.isBlank()) return false
         return when (mode) {
             KeywordMatchMode.CONTAINS -> text.contains(cleanKeyword, ignoreCase = true)
-            KeywordMatchMode.REGEX -> getOrCompileRegex(cleanKeyword)?.containsMatchIn(text) == true
+            KeywordMatchMode.REGEX -> {
+                val compiled = getOrCompileRegex(cleanKeyword) ?: return false
+                try {
+                    compiled.containsMatchIn(BoundedCharSequence(text))
+                } catch (_: RegexStepLimitExceededException) {
+                    false
+                }
+            }
         }
     }
 }
@@ -1162,7 +1194,11 @@ class PulseRadarMonitor(
                         actorName = record.actorName,
                         categoryName = record.categoryName,
                         summarySnippet = record.summarySnippet,
-                        topicUrl = "https://www.nodeseek.com/post-${record.topicId}-${record.targetFloor}",
+                        topicUrl = if (record.targetFloor > 0) {
+                            "https://www.nodeseek.com/post-${record.topicId}-${TopicDetailPage.pageForFloor(record.targetFloor)}#${record.targetFloor}"
+                        } else {
+                            "https://www.nodeseek.com/post-${record.topicId}-1"
+                        },
                         occurredAtEpochMillis = record.createdAtEpochMillis,
                     ),
                 )
