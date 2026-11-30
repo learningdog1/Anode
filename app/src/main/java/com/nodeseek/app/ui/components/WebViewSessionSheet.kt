@@ -6,6 +6,7 @@ import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -414,6 +415,8 @@ fun WebViewSessionSheet(
                         shape = RoundedCornerShape(16.dp),
                     ),
             ) {
+                var webViewGeneration by remember { mutableIntStateOf(0) }
+                key(webViewGeneration) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
@@ -519,6 +522,20 @@ fun WebViewSessionSheet(
                                             override fun onPageFinished(v: WebView?, url: String?) {
                                                 CookieManager.getInstance().flush()
                                             }
+
+                                            override fun onRenderProcessGone(
+                                                v: WebView?,
+                                                detail: RenderProcessGoneDetail?,
+                                            ): Boolean {
+                                                if (popupWebViewRef === v) {
+                                                    popupWebViewRef = null
+                                                }
+                                                runCatching {
+                                                    (v?.parent as? ViewGroup)?.removeView(v)
+                                                    v?.destroy()
+                                                }
+                                                return true
+                                            }
                                         }
                                     }
                                     popupWebViewRef = childWebView
@@ -572,13 +589,30 @@ fun WebViewSessionSheet(
                                         }
                                     }
                                 }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: RenderProcessGoneDetail?,
+                                ): Boolean {
+                                    isPageLoading = false
+                                    if (webViewRef === view) {
+                                        webViewRef = null
+                                    }
+                                    runCatching {
+                                        (view?.parent as? ViewGroup)?.removeView(view)
+                                        view?.destroy()
+                                    }
+                                    webViewGeneration += 1
+                                    return true
+                                }
                             }
 
                             webViewRef = this
-                            loadUrl(effectiveInitialUrl)
+                            loadUrl(currentUrl.ifBlank { effectiveInitialUrl })
                         }
                     },
                 )
+                }
 
                 popupWebViewRef?.let { childPopup ->
                     key(childPopup) {
@@ -884,6 +918,8 @@ fun TurnstileVerificationWidget(
                     .alpha(if (collapseSilentVerifiedBox) 0f else 1f),
                 contentAlignment = Alignment.Center,
             ) {
+                var turnstileWebViewGeneration by remember { mutableIntStateOf(0) }
+                key(turnstileWebViewGeneration) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
@@ -978,6 +1014,24 @@ fun TurnstileVerificationWidget(
                                     // pages can never reach __NodePulseTurnstileBridge.
                                     return true
                                 }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: RenderProcessGoneDetail?,
+                                ): Boolean {
+                                    status = TurnstileStatus.ERROR
+                                    hasVisibleWidget = false
+                                    latestOnTokenCleared()
+                                    if (webViewRef === view) {
+                                        webViewRef = null
+                                    }
+                                    runCatching {
+                                        (view?.parent as? ViewGroup)?.removeView(view)
+                                        view?.destroy()
+                                    }
+                                    turnstileWebViewGeneration += 1
+                                    return true
+                                }
                             }
 
                             webViewRef = this
@@ -1010,6 +1064,7 @@ fun TurnstileVerificationWidget(
                         }
                     },
                 )
+                }
 
                 if ((status == TurnstileStatus.LOADING || status == TurnstileStatus.READY) && !hasVisibleWidget) {
                     Row(

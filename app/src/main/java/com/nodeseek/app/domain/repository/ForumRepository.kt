@@ -3,14 +3,17 @@ package com.nodeseek.app.domain.repository
 import com.nodeseek.app.domain.model.Category
 import com.nodeseek.app.domain.model.FeedPageResult
 import com.nodeseek.app.domain.model.FeedSort
+import com.nodeseek.app.domain.model.FloorAuthor
 import com.nodeseek.app.domain.model.ReactionResult
 import com.nodeseek.app.domain.model.ReactionType
 import com.nodeseek.app.domain.model.TopicDetailPage
 import com.nodeseek.app.domain.model.TopicSummary
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 
 interface ForumRepository {
     fun observeCategories(): Flow<List<Category>>
+    fun observeBlockedUsers(): Flow<List<FloorAuthor>> = flowOf(emptyList())
     suspend fun refreshCategories(force: Boolean = false): Result<List<Category>>
     suspend fun syncHomepageCategories(): Result<List<Category>> = Result.success(emptyList())
     suspend fun saveHomepageCategories(

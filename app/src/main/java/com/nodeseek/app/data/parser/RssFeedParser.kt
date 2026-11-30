@@ -3,6 +3,10 @@ package com.nodeseek.app.data.parser
 import com.nodeseek.app.data.network.NodeSeekUrlNormalizer
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -101,12 +105,38 @@ object RssFeedParser {
         return NodeSeekHtmlParser.CATEGORY_NAME_TO_KEY[lower] ?: lower
     }
 
+    private val SPACE_SECONDS_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
+    private val SPACE_MINUTES_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT)
+
     internal fun normalizeRssDate(rawPubDate: String): String {
-        if (rawPubDate.isBlank()) return ""
-        return runCatching {
-            ZonedDateTime.parse(rawPubDate.trim(), DateTimeFormatter.RFC_1123_DATE_TIME)
+        val trimmed = rawPubDate.trim()
+        if (trimmed.isEmpty()) return ""
+        runCatching {
+            return ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME)
                 .toInstant()
                 .toString()
-        }.getOrElse { rawPubDate.trim() }
+        }
+        runCatching {
+            return Instant.parse(trimmed).toString()
+        }
+        runCatching {
+            return OffsetDateTime.parse(trimmed).toInstant().toString()
+        }
+        runCatching {
+            return ZonedDateTime.parse(trimmed).toInstant().toString()
+        }
+        runCatching {
+            return LocalDateTime.parse(trimmed, SPACE_SECONDS_FORMATTER)
+                .toInstant(ZoneOffset.UTC)
+                .toString()
+        }
+        runCatching {
+            return LocalDateTime.parse(trimmed, SPACE_MINUTES_FORMATTER)
+                .toInstant(ZoneOffset.UTC)
+                .toString()
+        }
+        return trimmed
     }
 }

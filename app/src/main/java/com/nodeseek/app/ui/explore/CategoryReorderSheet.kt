@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -95,12 +96,12 @@ fun CategoryReorderSheet(
     val coroutineScope = rememberCoroutineScope()
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSaving) onDismiss() },
         sheetState = sheetState,
         shape = PulseArchitecturalShapes.BottomSheetTop,
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         dragHandle = { BottomSheetDefaults.DragHandle() },
-        sheetGesturesEnabled = draggedSlug == null,
+        sheetGesturesEnabled = draggedSlug == null && !isSaving,
     ) {
         Column(
             modifier = Modifier
@@ -126,7 +127,10 @@ fun CategoryReorderSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onDismiss) {
+                IconButton(
+                    onClick = onDismiss,
+                    enabled = !isSaving,
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "关闭",
@@ -134,7 +138,7 @@ fun CategoryReorderSheet(
                 }
             }
 
-            if (isSyncing) {
+            if (isSyncing || isSaving) {
                 Spacer(modifier = Modifier.height(6.dp))
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
@@ -270,7 +274,8 @@ fun CategoryReorderSheet(
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .pointerInput(category.slug) {
+                                .pointerInput(category.slug, isSaving) {
+                                    if (isSaving) return@pointerInput
                                     detectDragGestures(
                                         onDragStart = {
                                             draggedSlug = category.slug
@@ -363,24 +368,32 @@ fun CategoryReorderSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OutlinedButton(
-                    onClick = {
-                        onReset()
-                        onDismiss()
-                    },
+                    onClick = { onReset() },
                     enabled = !isSaving,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("恢复默认")
+                    Text(
+                        text = if (isSaving) "处理中..." else "恢复默认",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
                 Button(
-                    onClick = {
-                        onSave(draftCategories)
-                        onDismiss()
-                    },
+                    onClick = { onSave(draftCategories) },
                     enabled = !isSaving,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("保存")
+                    if (isSaving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("保存中...", maxLines = 1, softWrap = false)
+                    } else {
+                        Text("保存", maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }

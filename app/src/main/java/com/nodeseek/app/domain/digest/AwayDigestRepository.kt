@@ -1,11 +1,15 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
 package com.nodeseek.app.domain.digest
 
 import com.nodeseek.app.data.local.AwayDigestStore
+import com.nodeseek.app.data.local.BlockedUsersCache
 import com.nodeseek.app.data.local.CachedTopicDrumstickMeta
 import com.nodeseek.app.domain.filter.ContentFilterRepository
 import com.nodeseek.app.domain.model.AppSettings
 import com.nodeseek.app.domain.model.AwayDigestTriggerMode
 import com.nodeseek.app.domain.model.FeedSort
+import com.nodeseek.app.domain.model.FloorAuthor
 import com.nodeseek.app.domain.model.TopicSummary
 import com.nodeseek.app.domain.repository.BookmarkAndHistoryRepository
 import com.nodeseek.app.domain.repository.ForumRepository
@@ -17,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +29,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -93,7 +99,11 @@ class AwayDigestRepositoryImpl(
     private val maxDigestItems: Int = DEFAULT_MAX_DIGEST_ITEMS,
     private val maxDetailEnrichCandidates: Int = DEFAULT_MAX_DETAIL_ENRICH_CANDIDATES,
     private val detailConcurrency: Int = DEFAULT_DETAIL_CONCURRENCY,
+    private val blockedUsersCache: BlockedUsersCache? = null,
 ) : AwayDigestRepository {
+
+    private val effectiveBlockedUsersCache: BlockedUsersCache? =
+        blockedUsersCache ?: store.defaultBlockedUsersCache()
 
     private val lifecycleLock = Any()
     private var isInForeground: Boolean = false
@@ -137,15 +147,42 @@ class AwayDigestRepositoryImpl(
         }
         .distinctUntilChanged()
 
+    private val blockedUsersFlow: Flow<List<FloorAuthor>> = run {
+        val cache = effectiveBlockedUsersCache
+        val cacheFlow = if (cache != null) {
+            sessionRepository.sessionState
+                .map { it?.uid ?: 0L }
+                .distinctUntilChanged()
+                .flatMapLatest { uid -> cache.observeBlockedUsersForUid(uid) }
+        } else {
+            kotlinx.coroutines.flow.flowOf(emptyList())
+        }
+        combine(cacheFlow, forumRepository.observeBlockedUsers()) { fromCache, fromRepo ->
+            when {
+                fromCache.isEmpty() -> fromRepo
+                fromRepo.isEmpty() -> fromCache
+                else -> (fromCache + fromRepo).distinctBy {
+                    if (it.uid > 0L) "u:${it.uid}" else "n:${it.username.trim().lowercase()}"
+                }
+            }
+        }.distinctUntilChanged()
+    }
+
     init {
         scope.launch {
+            val filterAndBlockedFlow = combine(
+                contentFilterRepository.config,
+                blockedUsersFlow,
+            ) { filterConfig, blockedUsers ->
+                filterConfig to blockedUsers
+            }
             combine(
                 _rawState,
                 readHistoryIdsFlow,
                 bookmarkAndHistoryRepository.observeBookmarkedIds(),
-                contentFilterRepository.config,
+                filterAndBlockedFlow,
                 settingsRepository.settings,
-            ) { raw, readIds, bookmarkedIds, filterConfig, settings ->
+            ) { raw, readIds, bookmarkedIds, (filterConfig, blockedUsers), settings ->
                 if (!settings.awayDigestEnabled) {
                     return@combine AwayDigestState()
                 }
@@ -167,6 +204,7 @@ class AwayDigestRepositoryImpl(
                     maxDigestItems = maxDigestItems,
                     minAllowedTopicId = raw.minAllowedTopicId,
                     unverifiedCreationTopicIds = raw.unverifiedCreationTopicIds,
+                    blockedUsers = blockedUsers,
                 )
 
                 AwayDigestState(
@@ -559,16 +597,7 @@ class AwayDigestRepositoryImpl(
                 collectedById[topic.id] = if (prev == null) {
                     topic
                 } else {
-                    prev.copy(
-                        viewCount = maxOf(prev.viewCount, topic.viewCount),
-                        replyCount = maxOf(prev.replyCount, topic.replyCount),
-                        drumstickCount = maxOf(prev.drumstickCount, topic.drumstickCount),
-                        isRead = prev.isRead || topic.isRead,
-                        isBookmarked = prev.isBookmarked || topic.isBookmarked,
-                        categorySlug = prev.categorySlug.ifBlank { topic.categorySlug },
-                        categoryName = prev.categoryName.ifBlank { topic.categoryName },
-                        lastActivityIso = prev.lastActivityIso.ifBlank { topic.lastActivityIso },
-                    )
+                    AwayDigestEngine.mergeTopicCandidate(prev, topic)
                 }
                 if (!cachedMetaMap.containsKey(topic.id)) {
                     store.getCachedTopicMeta(topic.id)?.let { cachedMetaMap[topic.id] = it }
@@ -584,15 +613,7 @@ class AwayDigestRepositoryImpl(
                 for (topic in topics) {
                     if (topic.id <= 0L || topic.isPinned) continue
                     val prev = collectedById[topic.id] ?: continue
-                    collectedById[topic.id] = prev.copy(
-                        viewCount = maxOf(prev.viewCount, topic.viewCount),
-                        replyCount = maxOf(prev.replyCount, topic.replyCount),
-                        drumstickCount = maxOf(prev.drumstickCount, topic.drumstickCount),
-                        isRead = prev.isRead || topic.isRead,
-                        isBookmarked = prev.isBookmarked || topic.isBookmarked,
-                        categorySlug = prev.categorySlug.ifBlank { topic.categorySlug },
-                        categoryName = prev.categoryName.ifBlank { topic.categoryName },
-                    )
+                    collectedById[topic.id] = AwayDigestEngine.mergeTopicCandidate(prev, topic)
                 }
             }
 
@@ -784,6 +805,10 @@ class AwayDigestRepositoryImpl(
                 addAll(_rawState.value.localVisitedIds)
             }
 
+            val currentBlockedUsers = runCatching {
+                blockedUsersFlow.first()
+            }.getOrDefault(emptyList())
+
             val shortlist = if (!sessionRepository.challengeRequired.value && maxDetailEnrichCandidates > 0) {
                 AwayDigestEngine.shortlistForDetailEnrichment(
                     candidates = candidatesList,
@@ -796,6 +821,7 @@ class AwayDigestRepositoryImpl(
                     reopenedAtMillis = session.reopenedAtMillis,
                     limit = maxDetailEnrichCandidates,
                     minAllowedTopicId = minAllowedTopicId,
+                    blockedUsers = currentBlockedUsers,
                 ).filter { candidate ->
                     val cached = cachedMetaMap[candidate.id]
                     cached == null ||

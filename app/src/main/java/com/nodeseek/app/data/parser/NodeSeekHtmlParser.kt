@@ -419,7 +419,10 @@ object NodeSeekHtmlParser {
         val rankMatch = VIEW_RANK_REGEX.find(message)
         val requiredLevelStr = rankMatch?.groupValues?.getOrNull(1)
 
-        if (requiredLevelStr == "255" || message.contains("本帖已经被用户设为私有")) {
+        if (requiredLevelStr == "255" ||
+            message.contains("本帖已经被用户设为私有") ||
+            message.contains("本帖已被用户设为私有")
+        ) {
             return NodeSeekPostAccessException.PrivatePost()
         }
         if (rankMatch != null || (message.contains("权限不足") && message.contains("升级您的用户等级"))) {
@@ -718,10 +721,30 @@ object NodeSeekHtmlParser {
                         }
                     }
                     "pre" -> {
-                        val code = node.wholeText().trim('\n', '\r')
-                        if (code.isNotBlank()) {
-                            out.append("\n```\n").append(code).append("\n```\n")
+                        val codeEl = node.children().firstOrNull { it.tagName().equals("code", ignoreCase = true) }
+                        val rawCode = (codeEl?.wholeText() ?: node.wholeText()).trim('\n', '\r')
+                        if (rawCode.isNotBlank()) {
+                            val langClass = listOf(codeEl?.className().orEmpty(), node.className())
+                                .flatMap { it.split(WHITESPACE_REGEX) }
+                                .firstNotNullOfOrNull { cls ->
+                                    when {
+                                        cls.startsWith("language-", ignoreCase = true) ->
+                                            cls.substring("language-".length).trim()
+                                        cls.startsWith("lang-", ignoreCase = true) ->
+                                            cls.substring("lang-".length).trim()
+                                        else -> null
+                                    }?.takeIf { it.isNotEmpty() }
+                                }
+                                .orEmpty()
+                            val fence = chooseCodeFence(rawCode)
+                            if (out.isNotEmpty() && !out.endsWith("\n")) out.append('\n')
+                            out.append(fence).append(langClass).append('\n')
+                                .append(rawCode).append('\n')
+                                .append(fence).append('\n')
                         }
+                    }
+                    "table" -> {
+                        appendTableMarkdown(node, out)
                     }
                     "p", "div", "center", "section", "article" -> {
                         val inner = renderChildren(node).trim()
@@ -779,6 +802,82 @@ object NodeSeekHtmlParser {
     private fun renderChildren(element: Element): String = buildString {
         for (c in element.childNodes()) {
             appendMarkdownFromNode(c, this)
+        }
+    }
+
+    private fun chooseCodeFence(code: String): String {
+        var maxRun = 0
+        var run = 0
+        for (ch in code) {
+            if (ch == '`') {
+                run++
+                if (run > maxRun) maxRun = run
+            } else {
+                run = 0
+            }
+        }
+        return "`".repeat(maxOf(3, maxRun + 1))
+    }
+
+    private fun appendTableMarkdown(table: Element, out: StringBuilder) {
+        val allRows = buildList {
+            for (section in table.children()) {
+                val secTag = section.tagName().lowercase()
+                when (secTag) {
+                    "thead", "tbody", "tfoot" -> {
+                        for (row in section.children()) {
+                            if (row.tagName().equals("tr", ignoreCase = true)) add(row)
+                        }
+                    }
+                    "tr" -> add(section)
+                }
+            }
+        }
+        if (allRows.isEmpty()) return
+
+        val parsedRows = allRows.mapNotNull { row ->
+            val cells = row.children().filter {
+                val t = it.tagName().lowercase()
+                t == "th" || t == "td"
+            }
+            if (cells.isEmpty()) null else cells
+        }
+        if (parsedRows.isEmpty()) return
+
+        val colCount = parsedRows.maxOf { it.size }.coerceAtLeast(1)
+        fun formatCell(cell: Element?): String {
+            if (cell == null) return ""
+            return renderChildren(cell)
+                .replace('\r', ' ')
+                .replace("\n", "<br>")
+                .replace("|", "\\|")
+                .trim()
+        }
+        fun resolveAlignment(cell: Element?): String {
+            if (cell == null) return "---"
+            val alignAttr = cell.attr("align").trim().lowercase()
+            val styleAttr = cell.attr("style").lowercase()
+            return when {
+                alignAttr == "center" || styleAttr.contains("text-align:center") || styleAttr.contains("text-align: center") -> ":---:"
+                alignAttr == "right" || styleAttr.contains("text-align:right") || styleAttr.contains("text-align: right") -> "---:"
+                alignAttr == "left" || styleAttr.contains("text-align:left") || styleAttr.contains("text-align: left") -> ":---"
+                else -> "---"
+            }
+        }
+
+        val headerCells = parsedRows.first()
+        val bodyRows = parsedRows.drop(1)
+        if (out.isNotEmpty() && !out.endsWith("\n")) out.append('\n')
+        out.append("| ")
+            .append((0 until colCount).joinToString(" | ") { idx -> formatCell(headerCells.getOrNull(idx)) })
+            .append(" |\n")
+        out.append("| ")
+            .append((0 until colCount).joinToString(" | ") { idx -> resolveAlignment(headerCells.getOrNull(idx)) })
+            .append(" |\n")
+        for (row in bodyRows) {
+            out.append("| ")
+                .append((0 until colCount).joinToString(" | ") { idx -> formatCell(row.getOrNull(idx)) })
+                .append(" |\n")
         }
     }
 

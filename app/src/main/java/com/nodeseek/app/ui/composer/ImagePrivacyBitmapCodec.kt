@@ -62,30 +62,47 @@ object ImagePrivacyBitmapCodec {
     ): Bitmap? {
         if (bytes.isEmpty()) return null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val decoded = runCatching {
-                val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
-                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    decoder.isMutableRequired = true
-                    val w = info.size.width
-                    val h = info.size.height
-                    val longest = max(w, h)
-                    if (longest > maxDimensionPx && maxDimensionPx > 0) {
-                        val scale = maxDimensionPx.toFloat() / longest.toFloat()
-                        decoder.setTargetSize(
-                            (w * scale).roundToInt().coerceAtLeast(1),
-                            (h * scale).roundToInt().coerceAtLeast(1),
-                        )
+            var targetMaxDim = maxDimensionPx
+            for (attempt in 0 until 2) {
+                val decoded = try {
+                    val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        decoder.isMutableRequired = true
+                        val w = info.size.width
+                        val h = info.size.height
+                        val longest = max(w, h)
+                        if (longest > targetMaxDim && targetMaxDim > 0) {
+                            val scale = targetMaxDim.toFloat() / longest.toFloat()
+                            decoder.setTargetSize(
+                                (w * scale).roundToInt().coerceAtLeast(1),
+                                (h * scale).roundToInt().coerceAtLeast(1),
+                            )
+                        }
+                    }
+                } catch (_: OutOfMemoryError) {
+                    null
+                } catch (_: Throwable) {
+                    break
+                }
+                if (decoded != null) {
+                    return try {
+                        ensureMutableArgb8888(decoded)
+                    } catch (_: OutOfMemoryError) {
+                        if (!decoded.isRecycled) decoded.recycle()
+                        null
                     }
                 }
-            }.getOrNull()
-            if (decoded != null) {
-                return ensureMutableArgb8888(decoded)
+                targetMaxDim = (targetMaxDim / 2).coerceAtLeast(512)
             }
         }
 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        } catch (_: OutOfMemoryError) {
+            return null
+        }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
         var sampleSize = 1
@@ -93,14 +110,30 @@ object ImagePrivacyBitmapCodec {
         while (longest / sampleSize > maxDimensionPx && maxDimensionPx > 0) {
             sampleSize *= 2
         }
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inMutable = true
+        for (attempt in 0 until 3) {
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inMutable = true
+            }
+            val rawBitmap = try {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+            if (rawBitmap != null) {
+                return try {
+                    val oriented = applyExifOrientationIfNeeded(rawBitmap, bytes)
+                    ensureMutableArgb8888(oriented)
+                } catch (_: OutOfMemoryError) {
+                    if (!rawBitmap.isRecycled) rawBitmap.recycle()
+                    sampleSize *= 2
+                    continue
+                }
+            }
+            sampleSize *= 2
         }
-        val rawBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
-        val oriented = applyExifOrientationIfNeeded(rawBitmap, bytes)
-        return ensureMutableArgb8888(oriented)
+        return null
     }
 
     fun encodeEditedBitmap(
@@ -253,6 +286,10 @@ object ImagePrivacyBitmapCodec {
         val nextW = (bitmap.width * factor).roundToInt()
         val nextH = (bitmap.height * factor).roundToInt()
         if (nextW < 64 || nextH < 64) return null
-        return Bitmap.createScaledBitmap(bitmap, nextW, nextH, true)
+        return try {
+            Bitmap.createScaledBitmap(bitmap, nextW, nextH, true)
+        } catch (_: OutOfMemoryError) {
+            null
+        }
     }
 }

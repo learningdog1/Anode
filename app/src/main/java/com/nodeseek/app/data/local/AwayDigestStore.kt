@@ -36,6 +36,12 @@ interface AwayDigestStore {
     fun putCachedTopicMeta(meta: CachedTopicDrumstickMeta)
 
     fun clearForAccount(uid: Long) = Unit
+
+    /**
+     * Optional default [BlockedUsersCache] sharing the same Android application context when
+     * no explicit cache is injected into [com.nodeseek.app.domain.digest.AwayDigestRepositoryImpl].
+     */
+    fun defaultBlockedUsersCache(): BlockedUsersCache? = null
 }
 
 /**
@@ -45,6 +51,7 @@ interface AwayDigestStore {
 class SharedPreferencesAwayDigestStore(
     private val prefs: SharedPreferences,
     private val accountUidProvider: () -> Long = { 0L },
+    private val appContext: Context? = null,
 ) : AwayDigestStore {
 
     constructor(
@@ -53,7 +60,19 @@ class SharedPreferencesAwayDigestStore(
     ) : this(
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
         accountUidProvider = accountUidProvider,
+        appContext = context.applicationContext,
     )
+
+    private val sharedBlockedUsersCache: BlockedUsersCache? by lazy {
+        appContext?.let { ctx ->
+            DataStoreBlockedUsersCache(
+                context = ctx,
+                accountUidProvider = accountUidProvider,
+            )
+        }
+    }
+
+    override fun defaultBlockedUsersCache(): BlockedUsersCache? = sharedBlockedUsersCache
 
     private val lock = Any()
     private val json = Json {

@@ -456,10 +456,28 @@ internal fun detectImageFormat(
     }
 
     if (bytes.size >= 12 && String(bytes, 4, 4, StandardCharsets.US_ASCII) == "ftyp") {
-        val brand = String(bytes, 8, 4, StandardCharsets.US_ASCII).lowercase(Locale.US)
-        when (brand) {
-            "avif", "avis" -> return DetectedImageFormat(mimeType = "image/avif", extension = "avif", hasVerifiedSignature = true)
-            "heic", "heix", "hevc", "mif1" -> return DetectedImageFormat(mimeType = "image/heic", extension = "heic", hasVerifiedSignature = true)
+        val boxSize = (((bytes[0].toInt() and 0xFF) shl 24) or
+            ((bytes[1].toInt() and 0xFF) shl 16) or
+            ((bytes[2].toInt() and 0xFF) shl 8) or
+            (bytes[3].toInt() and 0xFF))
+        val effectiveEnd = if (boxSize in 12..bytes.size) boxSize else bytes.size.coerceAtMost(64)
+        val majorBrand = String(bytes, 8, 4, StandardCharsets.US_ASCII).lowercase(Locale.US)
+        val compatibleBrands = buildList {
+            var pos = 16
+            while (pos + 4 <= effectiveEnd) {
+                add(String(bytes, pos, 4, StandardCharsets.US_ASCII).lowercase(Locale.US))
+                pos += 4
+            }
+        }
+        when {
+            majorBrand == "avif" || majorBrand == "avis" ||
+                compatibleBrands.any { it == "avif" || it == "avis" } -> {
+                return DetectedImageFormat(mimeType = "image/avif", extension = "avif", hasVerifiedSignature = true)
+            }
+            majorBrand in setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1") ||
+                compatibleBrands.any { it in setOf("heic", "heix", "hevc", "hevx") } -> {
+                return DetectedImageFormat(mimeType = "image/heic", extension = "heic", hasVerifiedSignature = true)
+            }
         }
     }
 

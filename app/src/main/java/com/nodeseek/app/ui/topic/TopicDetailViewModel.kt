@@ -274,6 +274,8 @@ class TopicDetailViewModel(
     @Volatile
     private var pendingDraftSave: Pair<String, Long?>? = null
     private var historyRecordJob: Job? = null
+    @Volatile
+    private var pendingHistorySave: Pair<TopicDetailPage, Int>? = null
     private var highlightClearJob: Job? = null
     private var pageLoadJob: Job? = null
     private var appendNextPageJob: Job? = null
@@ -1097,7 +1099,12 @@ class TopicDetailViewModel(
         val safePage = page.coerceAtLeast(1)
         val cached = internalState.value.pagesCache[safePage]
         if (!forceNetwork && cached != null && !cached.isOfflineSnapshot) {
-            val nextFloor = targetFloor ?: if (safePage > 1) {
+            val resolvedTargetFloor = when {
+                targetFloor == null -> null
+                targetFloor <= 0 -> 0
+                else -> resolveNearestReplyFloor(cached.replies, targetFloor) ?: 0
+            }
+            val nextFloor = resolvedTargetFloor ?: if (safePage > 1) {
                 cached.replies.firstOrNull()?.floorNumber ?: 0
             } else {
                 0
@@ -1105,6 +1112,12 @@ class TopicDetailViewModel(
             _visibleFloor.value = nextFloor
             highestVisitedFloorState = maxOf(highestVisitedFloorState, nextFloor)
             internalState.update { state ->
+                val targetHiddenByOpFilter = state.opOnly &&
+                    resolvedTargetFloor != null &&
+                    resolvedTargetFloor > 0 &&
+                    cached.replies.firstOrNull { it.floorNumber == resolvedTargetFloor }?.let {
+                        !it.author.isTopicAuthor && it.author.uid != cached.author.uid
+                    } == true
                 val newStart = if (preserveWindowIfContiguous) minOf(state.loadedStartPage, safePage) else safePage
                 val newEnd = if (preserveWindowIfContiguous) maxOf(state.loadedEndPage, safePage) else safePage
                 state.copy(
@@ -1117,20 +1130,21 @@ class TopicDetailViewModel(
                     isAppendingNextPage = false,
                     isPrependingPreviousPage = false,
                     accessError = null,
+                    opOnly = if (targetHiddenByOpFilter) false else state.opOnly,
                     isOpExpandedOnSubPage = false,
                     currentVisibleFloor = nextFloor,
                     highestVisitedFloor = maxOf(state.highestVisitedFloor, nextFloor),
-                    pendingScrollFloor = targetFloor ?: if (safePage > 1) {
+                    pendingScrollFloor = resolvedTargetFloor ?: if (safePage > 1) {
                         cached.replies.firstOrNull()?.floorNumber
                     } else {
                         0
                     },
                 )
             }
-            if (targetFloor != null && targetFloor > 0) {
-                triggerFloorHighlight(targetFloor)
+            if (resolvedTargetFloor != null && resolvedTargetFloor > 0) {
+                triggerFloorHighlight(resolvedTargetFloor)
             }
-            scheduleHistorySave(cached, targetFloor ?: _visibleFloor.value)
+            scheduleHistorySave(cached, resolvedTargetFloor ?: _visibleFloor.value)
             notifyTailPageSeenIfNeeded(cached)
             return
         }
@@ -1165,6 +1179,7 @@ class TopicDetailViewModel(
 
             result.fold(
                 onSuccess = { detail ->
+                    var resolvedFloorForEffects: Int? = targetFloor
                     internalState.update { state ->
                         val updatedOpening = detail.openingFloor ?: state.cachedOpeningFloor
                         val mergedDetail = if (detail.openingFloor == null && updatedOpening != null) {
@@ -1172,14 +1187,20 @@ class TopicDetailViewModel(
                         } else {
                             detail
                         }
+                        val resolvedTargetFloor = when {
+                            targetFloor == null -> null
+                            targetFloor <= 0 -> 0
+                            else -> resolveNearestReplyFloor(mergedDetail.replies, targetFloor) ?: 0
+                        }
+                        resolvedFloorForEffects = resolvedTargetFloor
                         val targetHiddenByOpFilter = state.opOnly &&
-                            targetFloor != null &&
-                            targetFloor > 0 &&
-                            mergedDetail.replies.firstOrNull { it.floorNumber == targetFloor }?.let {
+                            resolvedTargetFloor != null &&
+                            resolvedTargetFloor > 0 &&
+                            mergedDetail.replies.firstOrNull { it.floorNumber == resolvedTargetFloor }?.let {
                                 !it.author.isTopicAuthor && it.author.uid != mergedDetail.author.uid
                             } == true
 
-                        val initialVisibleFloor = targetFloor
+                        val initialVisibleFloor = resolvedTargetFloor
                             ?: if (preserveWindowIfContiguous) {
                                 mergedDetail.replies.lastOrNull()?.floorNumber ?: 0
                             } else {
@@ -1199,6 +1220,7 @@ class TopicDetailViewModel(
                         } else {
                             safePage
                         }
+                        val resetOptimisticBookmark = !mergedDetail.isOfflineSnapshot && (isPullRefresh || forceNetwork)
 
                         state.copy(
                             isInitialLoading = false,
@@ -1214,9 +1236,11 @@ class TopicDetailViewModel(
                             accessError = null,
                             opOnly = if (targetHiddenByOpFilter) false else state.opOnly,
                             isOpExpandedOnSubPage = false,
+                            optimisticBookmarked = if (resetOptimisticBookmark) null else state.optimisticBookmarked,
+                            bookmarkCountDelta = if (resetOptimisticBookmark) 0 else state.bookmarkCountDelta,
                             currentVisibleFloor = initialVisibleFloor,
                             highestVisitedFloor = maxOf(state.highestVisitedFloor, initialVisibleFloor),
-                            pendingScrollFloor = targetFloor ?: if (preserveWindowIfContiguous) {
+                            pendingScrollFloor = resolvedTargetFloor ?: if (preserveWindowIfContiguous) {
                                 mergedDetail.replies.lastOrNull()?.floorNumber
                             } else if (!isPullRefresh && safePage > 1) {
                                 mergedDetail.replies.firstOrNull()?.floorNumber
@@ -1228,14 +1252,15 @@ class TopicDetailViewModel(
                         )
                     }
 
-                    if (targetFloor != null && targetFloor > 0) {
-                        triggerFloorHighlight(targetFloor)
+                    val highlightFloor = resolvedFloorForEffects
+                    if (highlightFloor != null && highlightFloor > 0) {
+                        triggerFloorHighlight(highlightFloor)
                     }
 
                     val loadedPage = internalState.value.pagesCache[safePage] ?: detail
                     scheduleHistorySave(
                         page = loadedPage,
-                        floor = targetFloor ?: _visibleFloor.value,
+                        floor = resolvedFloorForEffects ?: _visibleFloor.value,
                         immediate = true,
                     )
 
@@ -1343,27 +1368,45 @@ class TopicDetailViewModel(
         immediate: Boolean = false,
     ) {
         if (page.isOfflineSnapshot) return
+        val safeFloor = floor.coerceAtLeast(0)
+        pendingHistorySave = page to safeFloor
         historyRecordJob?.cancel()
         historyRecordJob = viewModelScope.launch {
             if (!immediate) {
                 delay(650)
             }
-            val uid = container.sessionRepository.sessionState.value?.uid ?: 0L
-            val entry = ReadHistoryEntry(
-                topicId = page.topicId,
-                title = page.title,
-                categoryName = page.categoryName,
-                authorName = page.author.username,
-                authorAvatarUrl = page.author.avatarUrl,
-                lastReadPage = page.currentPage,
-                lastReadFloor = floor.coerceAtLeast(0),
-                visitedAtEpochMillis = System.currentTimeMillis(),
-                categorySlug = page.categorySlug,
-                accountUid = uid,
-            )
+            pendingHistorySave = null
+            persistHistoryVisit(page = page, floor = safeFloor)
+        }
+    }
+
+    fun flushHistorySaveNow() {
+        val pending = pendingHistorySave ?: return
+        pendingHistorySave = null
+        historyRecordJob?.cancel()
+        nonCancellableDraftScope.launch {
             runCatching {
-                container.bookmarkAndHistoryRepository.recordTopicVisit(entry)
+                persistHistoryVisit(page = pending.first, floor = pending.second)
             }
+        }
+    }
+
+    private suspend fun persistHistoryVisit(page: TopicDetailPage, floor: Int) {
+        val uid = container.sessionRepository.sessionState.value?.uid ?: 0L
+        val entry = ReadHistoryEntry(
+            topicId = page.topicId,
+            title = page.title,
+            categoryName = page.categoryName,
+            authorName = page.author.username,
+            authorAvatarUrl = page.author.avatarUrl,
+            lastReadPage = page.currentPage,
+            lastReadFloor = floor.coerceAtLeast(0),
+            visitedAtEpochMillis = System.currentTimeMillis(),
+            categorySlug = page.categorySlug,
+            accountUid = uid,
+        )
+        runCatching {
+            container.bookmarkAndHistoryRepository.recordTopicVisit(entry)
         }
     }
 
@@ -1542,8 +1585,11 @@ class TopicDetailViewModel(
 
         viewModelScope.launch {
             markCommentBusy(comment.commentId, true)
-            val costResult = container.forumRepository.getFreeDrumstickCost()
-            markCommentBusy(comment.commentId, false)
+            val costResult = try {
+                container.forumRepository.getFreeDrumstickCost()
+            } finally {
+                markCommentBusy(comment.commentId, false)
+            }
 
             val cost = costResult.getOrElse { 1 }
             if (cost <= 0) {
@@ -1638,12 +1684,15 @@ class TopicDetailViewModel(
     private fun executeReaction(commentId: Long, reactionType: ReactionType) {
         viewModelScope.launch {
             markCommentBusy(commentId, true)
-            val result = container.forumRepository.reactToComment(
-                topicId = topicId,
-                commentId = commentId,
-                reaction = reactionType,
-            )
-            markCommentBusy(commentId, false)
+            val result = try {
+                container.forumRepository.reactToComment(
+                    topicId = topicId,
+                    commentId = commentId,
+                    reaction = reactionType,
+                )
+            } finally {
+                markCommentBusy(commentId, false)
+            }
 
             result.fold(
                 onSuccess = { reactionResult ->
@@ -1680,8 +1729,11 @@ class TopicDetailViewModel(
     private fun executeSetReplyPinned(commentId: Long, pinned: Boolean) {
         viewModelScope.launch {
             markCommentBusy(commentId, true)
-            val result = container.forumRepository.setReplyPinned(commentId = commentId, pinned = pinned)
-            markCommentBusy(commentId, false)
+            val result = try {
+                container.forumRepository.setReplyPinned(commentId = commentId, pinned = pinned)
+            } finally {
+                markCommentBusy(commentId, false)
+            }
 
             result.fold(
                 onSuccess = {
@@ -1937,6 +1989,7 @@ class TopicDetailViewModel(
 
     override fun onCleared() {
         flushReplyDraftNow()
+        flushHistorySaveNow()
         val jobsToCancel = synchronized(pollSessionLock) {
             pollEpoch.incrementAndGet()
             val jobs = pollLoadJobs.values.toList()
@@ -1944,7 +1997,6 @@ class TopicDetailViewModel(
             jobs
         }
         jobsToCancel.forEach { it.cancel() }
-        super.onCleared()
     }
 
     fun submitReply() {
@@ -2935,6 +2987,11 @@ class TopicDetailViewModel(
         internalState.update { state ->
             val dialog = state.stardustTipDialog ?: return@update state
             if (dialog.isPreparing || dialog.isSending) return@update state
+            if (!dialog.prepareError.isNullOrBlank()) {
+                return@update state.copy(
+                    stardustTipDialog = dialog.copy(sendError = "请先重新核验接收者信息后再投喂"),
+                )
+            }
 
             val amount = dialog.amountInput.trim().toIntOrNull()
             if (amount == null || amount <= 0) {

@@ -137,11 +137,16 @@ fun ImagePrivacyEditorSheet(
     var activeBoxStart by remember { mutableStateOf<MosaicPoint?>(null) }
     var activeBoxEnd by remember { mutableStateOf<MosaicPoint?>(null) }
 
+    var originalBitmap by remember(sourceBytes) { mutableStateOf<Bitmap?>(null) }
+
     DisposableEffect(sourceBytes) {
         onDispose {
-            displayBitmap?.let { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
-            }
+            val disp = displayBitmap
+            val orig = originalBitmap
+            displayBitmap = null
+            originalBitmap = null
+            if (disp != null && !disp.isRecycled) disp.recycle()
+            if (orig != null && orig !== disp && !orig.isRecycled) orig.recycle()
         }
     }
 
@@ -155,8 +160,12 @@ fun ImagePrivacyEditorSheet(
             } else {
                 val w = bmp.width
                 val h = bmp.height
-                val px = IntArray(w * h)
-                bmp.getPixels(px, 0, w, 0, 0, w, h)
+                val px = try {
+                    IntArray(w * h).also { arr -> bmp.getPixels(arr, 0, w, 0, 0, w, h) }
+                } catch (_: OutOfMemoryError) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    return@withContext null
+                }
                 Triple(w, h, px) to bmp
             }
         }
@@ -168,31 +177,49 @@ fun ImagePrivacyEditorSheet(
             imageWidth = dimsAndPx.first
             imageHeight = dimsAndPx.second
             sourcePixels = dimsAndPx.third
-            val previous = displayBitmap
+            val previousDisp = displayBitmap
+            val previousOrig = originalBitmap
+            originalBitmap = initialBmp
             displayBitmap = initialBmp
-            if (previous != null && previous !== initialBmp && !previous.isRecycled) {
-                previous.recycle()
+            if (previousDisp != null && previousDisp !== initialBmp && !previousDisp.isRecycled) {
+                previousDisp.recycle()
+            }
+            if (previousOrig != null && previousOrig !== previousDisp && previousOrig !== initialBmp && !previousOrig.isRecycled) {
+                previousOrig.recycle()
             }
             isDecoding = false
         }
     }
 
     val editsSnapshot = edits.toList()
-    LaunchedEffect(editsSnapshot, sourcePixels, imageWidth, imageHeight) {
+    LaunchedEffect(editsSnapshot, sourcePixels, imageWidth, imageHeight, originalBitmap) {
         val rawPx = sourcePixels ?: return@LaunchedEffect
+        val baseOrig = originalBitmap
         if (imageWidth <= 0 || imageHeight <= 0) return@LaunchedEffect
-        val updatedBitmap = withContext(Dispatchers.Default) {
-            val outPixels = BitmapMosaicProcessor.applyMosaicEdits(
-                sourcePixels = rawPx,
-                width = imageWidth,
-                height = imageHeight,
-                edits = editsSnapshot,
-            )
-            Bitmap.createBitmap(outPixels, imageWidth, imageHeight, Bitmap.Config.ARGB_8888)
+        if (editsSnapshot.isEmpty() && baseOrig != null && !baseOrig.isRecycled) {
+            val prev = displayBitmap
+            displayBitmap = baseOrig
+            if (prev != null && prev !== baseOrig && !prev.isRecycled) {
+                prev.recycle()
+            }
+            return@LaunchedEffect
         }
+        val updatedBitmap = withContext(Dispatchers.Default) {
+            try {
+                val outPixels = BitmapMosaicProcessor.applyMosaicEdits(
+                    sourcePixels = rawPx,
+                    width = imageWidth,
+                    height = imageHeight,
+                    edits = editsSnapshot,
+                )
+                Bitmap.createBitmap(outPixels, imageWidth, imageHeight, Bitmap.Config.ARGB_8888)
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+        } ?: return@LaunchedEffect
         val prev = displayBitmap
         displayBitmap = updatedBitmap
-        if (prev != null && prev !== updatedBitmap && !prev.isRecycled) {
+        if (prev != null && prev !== updatedBitmap && prev !== originalBitmap && !prev.isRecycled) {
             prev.recycle()
         }
     }
@@ -566,44 +593,50 @@ fun ImagePrivacyEditorSheet(
                 }
                 Button(
                     onClick = {
-                        val bmp = displayBitmap
-                        if (bmp == null || decodeFailed) {
+                        val rawPx = sourcePixels
+                        val w = imageWidth
+                        val h = imageHeight
+                        if (rawPx == null || w <= 0 || h <= 0 || decodeFailed) {
                             onSkipMosaicUpload()
                             return@Button
                         }
-                        if (edits.isEmpty()) {
-                            // Even without brush edits, re-encoding strips EXIF metadata cleanly if possible,
-                            // or if encoding fails fallback to original.
-                            isEncoding = true
-                            coroutineScope.launch {
-                                val prepared = withContext(Dispatchers.Default) {
-                                    ImagePrivacyBitmapCodec.encodeEditedBitmap(
-                                        bitmap = bmp,
-                                        originalFileName = fileName,
-                                    )
+                        val frozenEdits = edits.toList()
+                        isEncoding = true
+                        coroutineScope.launch {
+                            val prepared = try {
+                                withContext(Dispatchers.Default) {
+                                    // Render a dedicated unshared bitmap from immutable pixels + frozenEdits so
+                                    // concurrent preview updates/recycling can never cause a recycled-bitmap crash,
+                                    // and every stroke is guaranteed to be baked in with EXIF cleanly stripped.
+                                    val exportPixels = if (frozenEdits.isEmpty()) {
+                                        rawPx
+                                    } else {
+                                        BitmapMosaicProcessor.applyMosaicEdits(
+                                            sourcePixels = rawPx,
+                                            width = w,
+                                            height = h,
+                                            edits = frozenEdits,
+                                        )
+                                    }
+                                    val exportBmp = Bitmap.createBitmap(exportPixels, w, h, Bitmap.Config.ARGB_8888)
+                                    try {
+                                        ImagePrivacyBitmapCodec.encodeEditedBitmap(
+                                            bitmap = exportBmp,
+                                            originalFileName = fileName,
+                                        )
+                                    } finally {
+                                        if (!exportBmp.isRecycled) exportBmp.recycle()
+                                    }
                                 }
+                            } catch (_: OutOfMemoryError) {
+                                null
+                            } finally {
                                 isEncoding = false
-                                if (prepared != null) {
-                                    onConfirmUpload(prepared.bytes, prepared.mimeType, prepared.fileName)
-                                } else {
-                                    onSkipMosaicUpload()
-                                }
                             }
-                        } else {
-                            isEncoding = true
-                            coroutineScope.launch {
-                                val prepared = withContext(Dispatchers.Default) {
-                                    ImagePrivacyBitmapCodec.encodeEditedBitmap(
-                                        bitmap = bmp,
-                                        originalFileName = fileName,
-                                    )
-                                }
-                                isEncoding = false
-                                if (prepared != null) {
-                                    onConfirmUpload(prepared.bytes, prepared.mimeType, prepared.fileName)
-                                } else {
-                                    onSkipMosaicUpload()
-                                }
+                            if (prepared != null) {
+                                onConfirmUpload(prepared.bytes, prepared.mimeType, prepared.fileName)
+                            } else {
+                                onSkipMosaicUpload()
                             }
                         }
                     },

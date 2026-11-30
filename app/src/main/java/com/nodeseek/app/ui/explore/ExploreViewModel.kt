@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.nodeseek.app.data.local.BlockedUsersCache
 import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.domain.digest.AwayDigestRepository
 import com.nodeseek.app.domain.digest.AwayDigestState
@@ -16,6 +17,7 @@ import com.nodeseek.app.domain.model.AccountSession
 import com.nodeseek.app.domain.model.AppSettings
 import com.nodeseek.app.domain.model.Category
 import com.nodeseek.app.domain.model.FeedSort
+import com.nodeseek.app.domain.model.FloorAuthor
 import com.nodeseek.app.domain.model.ReadHistoryEntry
 import com.nodeseek.app.domain.model.TopicAccessException
 import com.nodeseek.app.domain.model.TopicSummary
@@ -59,6 +61,7 @@ data class ExploreBoardSliceUiState(
     val errorMessage: String? = null,
     val isChallengeOrAuthRequired: Boolean = false,
     val nextPageError: String? = null,
+    val filteredOutCount: Int = 0,
 )
 
 @Immutable
@@ -70,6 +73,7 @@ data class ExploreUiState(
     val homepageCategoryOrder: List<String> = emptyList(),
     val isSyncingCategories: Boolean = false,
     val isSavingCategories: Boolean = false,
+    val categorySaveCompletedEpoch: Long = 0L,
     val orderedBoardTabs: List<Category> = listOf(Category(slug = "", name = "全部")),
     val slicesBySlug: Map<String, ExploreBoardSliceUiState> = emptyMap(),
     val pinnedTopics: List<TopicSummary> = emptyList(),
@@ -85,6 +89,7 @@ data class ExploreUiState(
     val errorMessage: String? = null,
     val isChallengeOrAuthRequired: Boolean = false,
     val nextPageError: String? = null,
+    val filteredOutCount: Int = 0,
     val session: AccountSession? = null,
     val snackbarMessage: String? = null,
     val awayDigest: AwayDigestState = AwayDigestState(),
@@ -135,6 +140,7 @@ private data class FeedRawStreamState(
     val isAwayDigestExpanded: Boolean = false,
     val isSyncingCategories: Boolean = false,
     val isSavingCategories: Boolean = false,
+    val categorySaveCompletedEpoch: Long = 0L,
 ) {
     val activeKey: FeedSliceKey
         get() = FeedSliceKey(
@@ -162,6 +168,7 @@ class ExploreViewModel(
     private val contentFilterRepository: ContentFilterRepository,
     initialCategorySlug: String = "",
     private val awayDigestRepository: AwayDigestRepository = NoOpAwayDigestRepository,
+    private val blockedUsersCache: BlockedUsersCache? = null,
 ) : ViewModel() {
 
     private val _streamState = MutableStateFlow(
@@ -190,16 +197,23 @@ class ExploreViewModel(
     private var hasReceivedCategories =
         forumRepository.observeCategories() is StateFlow<*>
 
-    private val cachedBookmarkedIds = MutableStateFlow(
-        (bookmarkAndHistoryRepository.observeBookmarkedIds() as? StateFlow<Set<Long>>)?.value
-            ?: emptySet(),
+    private data class BookmarkedIdsSnapshot(
+        val ids: Set<Long>,
+        val isLoaded: Boolean,
     )
 
-    @Volatile
-    private var hasReceivedBookmarkedIds =
-        bookmarkAndHistoryRepository.observeBookmarkedIds() is StateFlow<*>
+    private data class ReadStateSnapshot(
+        val entries: Map<Long, ReadHistoryEntry> = emptyMap(),
+        val isLoaded: Boolean = false,
+    )
 
-    private val readStateMapFlow = _streamState
+    private val cachedBookmarkedSnapshot = MutableStateFlow(
+        (bookmarkAndHistoryRepository.observeBookmarkedIds() as? StateFlow<Set<Long>>)?.let {
+            BookmarkedIdsSnapshot(ids = it.value, isLoaded = true)
+        } ?: BookmarkedIdsSnapshot(ids = emptySet(), isLoaded = false),
+    )
+
+    private val readStateSnapshotFlow = _streamState
         .map { state ->
             buildSet {
                 state.slices.values.forEach { slice ->
@@ -211,19 +225,33 @@ class ExploreViewModel(
         .distinctUntilChanged()
         .flatMapLatest { ids ->
             if (ids.isEmpty()) {
-                flowOf(emptyMap())
+                flowOf(ReadStateSnapshot(emptyMap(), isLoaded = false))
             } else {
                 bookmarkAndHistoryRepository.observeReadStateMap(ids)
+                    .map { ReadStateSnapshot(entries = it, isLoaded = true) }
             }
         }
-        .stateIn(viewModelScope, SharingStarted.Lazily, emptyMap())
+        .stateIn(viewModelScope, SharingStarted.Lazily, ReadStateSnapshot())
+
+    private val blockedUsersFlow: StateFlow<List<FloorAuthor>> = combine(
+        forumRepository.observeBlockedUsers(),
+        sessionRepository.sessionState
+            .map { it?.uid ?: 0L }
+            .distinctUntilChanged()
+            .flatMapLatest { uid ->
+                blockedUsersCache?.observeBlockedUsersForUid(uid) ?: flowOf(emptyList())
+            },
+    ) { repoBlocked, cacheBlocked ->
+        mergeBlockedUsersLists(repoBlocked, cacheBlocked)
+    }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     private data class LocalEnrichmentBundle(
-        val bookmarkedIds: Set<Long>,
-        val readMap: Map<Long, ReadHistoryEntry>,
+        val bookmarkedSnapshot: BookmarkedIdsSnapshot,
+        val readSnapshot: ReadStateSnapshot,
         val filterConfig: com.nodeseek.app.domain.filter.ContentFilterConfig,
         val awayDigest: AwayDigestState,
         val challengeRequired: Boolean,
+        val blockedUsers: List<FloorAuthor>,
     )
 
     private data class FilteredSliceCacheEntry(
@@ -231,6 +259,7 @@ class ExploreViewModel(
         val rawTopics: List<TopicSummary>,
         val filterConfig: com.nodeseek.app.domain.filter.ContentFilterConfig,
         val includeBlocked: Boolean,
+        val blockedUsers: List<FloorAuthor>,
         val filteredPinned: List<TopicSummary>,
         val filteredTopics: List<TopicSummary>,
     )
@@ -243,20 +272,30 @@ class ExploreViewModel(
         settingsRepository.settings,
         sessionRepository.sessionState,
         combine(
-            cachedBookmarkedIds,
-            readStateMapFlow,
+            combine(cachedBookmarkedSnapshot, readStateSnapshotFlow, ::Pair),
             contentFilterRepository.config,
             awayDigestRepository.state,
             sessionRepository.challengeRequired,
-        ) { bookmarks, reads, filterConfig, awayDigest, challengeRequired ->
-            LocalEnrichmentBundle(bookmarks, reads, filterConfig, awayDigest, challengeRequired)
+            blockedUsersFlow,
+        ) { bookmarkAndRead, filterConfig, awayDigest, challengeRequired, blockedUsers ->
+            LocalEnrichmentBundle(
+                bookmarkedSnapshot = bookmarkAndRead.first,
+                readSnapshot = bookmarkAndRead.second,
+                filterConfig = filterConfig,
+                awayDigest = awayDigest,
+                challengeRequired = challengeRequired,
+                blockedUsers = blockedUsers,
+            )
         },
     ) { raw, categories, settings, session, enrichment ->
-        val bookmarkedIds = enrichment.bookmarkedIds
-        val readMap = enrichment.readMap
+        val bookmarkedIds = enrichment.bookmarkedSnapshot.ids
+        val authoritativeBookmarks = enrichment.bookmarkedSnapshot.isLoaded
+        val readMap = enrichment.readSnapshot.entries
+        val authoritativeReadMap = enrichment.readSnapshot.isLoaded
         val filterConfig = enrichment.filterConfig
         val awayDigest = enrichment.awayDigest
         val challengeActive = enrichment.challengeRequired
+        val blockedUsers = enrichment.blockedUsers
         val includeBlocked = settings.includeBlockedTopics
         val orderedTabs = buildOrderedTabs(
             categories = categories,
@@ -290,7 +329,8 @@ class ExploreViewModel(
                     cachedFilter.rawPinned === slice.rawPinnedTopics &&
                     cachedFilter.rawTopics === slice.rawTopics &&
                     cachedFilter.filterConfig == filterConfig &&
-                    cachedFilter.includeBlocked == includeBlocked
+                    cachedFilter.includeBlocked == includeBlocked &&
+                    cachedFilter.blockedUsers == blockedUsers
                 ) {
                     cachedFilter
                 } else {
@@ -302,6 +342,7 @@ class ExploreViewModel(
                             config = filterConfig,
                             includeBlockedTopics = includeBlocked,
                             activeBoardSlug = tab.slug,
+                            blockedUsers = blockedUsers,
                         )
                     }
                     val fTopics = if (slice.rawTopics.isEmpty()) {
@@ -312,6 +353,7 @@ class ExploreViewModel(
                             config = filterConfig,
                             includeBlockedTopics = includeBlocked,
                             activeBoardSlug = tab.slug,
+                            blockedUsers = blockedUsers,
                         )
                     }
                     FilteredSliceCacheEntry(
@@ -319,6 +361,7 @@ class ExploreViewModel(
                         rawTopics = slice.rawTopics,
                         filterConfig = filterConfig,
                         includeBlocked = includeBlocked,
+                        blockedUsers = blockedUsers,
                         filteredPinned = fPinned,
                         filteredTopics = fTopics,
                     ).also { filteredSliceCache[sliceKey] = it }
@@ -327,13 +370,28 @@ class ExploreViewModel(
                 val visiblePinned = if (filteredEntry.filteredPinned.isEmpty()) {
                     emptyList()
                 } else {
-                    filteredEntry.filteredPinned.map { it.enrichWithLocalState(bookmarkedIds, readMap) }
+                    filteredEntry.filteredPinned.map {
+                        it.enrichWithLocalState(
+                            bookmarkedIds = bookmarkedIds,
+                            readMap = readMap,
+                            authoritativeBookmarks = authoritativeBookmarks,
+                            authoritativeReadMap = authoritativeReadMap,
+                        )
+                    }
                 }
                 val visibleTopics = if (filteredEntry.filteredTopics.isEmpty()) {
                     emptyList()
                 } else {
-                    filteredEntry.filteredTopics.map { it.enrichWithLocalState(bookmarkedIds, readMap) }
+                    filteredEntry.filteredTopics.map {
+                        it.enrichWithLocalState(
+                            bookmarkedIds = bookmarkedIds,
+                            readMap = readMap,
+                            authoritativeBookmarks = authoritativeBookmarks,
+                            authoritativeReadMap = authoritativeReadMap,
+                        )
+                    }
                 }
+                val filteredOutCount = (slice.rawTopics.size - filteredEntry.filteredTopics.size).coerceAtLeast(0)
                 put(
                     tab.slug,
                     ExploreBoardSliceUiState(
@@ -352,6 +410,7 @@ class ExploreViewModel(
                         errorMessage = slice.errorMessage,
                         isChallengeOrAuthRequired = slice.isChallengeOrAuthRequired || challengeActive,
                         nextPageError = slice.nextPageError,
+                        filteredOutCount = filteredOutCount,
                     ),
                 )
             }
@@ -370,6 +429,7 @@ class ExploreViewModel(
             homepageCategoryOrder = settings.homepageCategoryOrder,
             isSyncingCategories = raw.isSyncingCategories,
             isSavingCategories = raw.isSavingCategories,
+            categorySaveCompletedEpoch = raw.categorySaveCompletedEpoch,
             orderedBoardTabs = orderedTabs,
             slicesBySlug = enrichedSlices,
             pinnedTopics = activeSlice.pinnedTopics,
@@ -385,6 +445,7 @@ class ExploreViewModel(
             errorMessage = activeSlice.errorMessage,
             isChallengeOrAuthRequired = activeSlice.isChallengeOrAuthRequired,
             nextPageError = activeSlice.nextPageError,
+            filteredOutCount = activeSlice.filteredOutCount,
             session = session,
             snackbarMessage = raw.snackbarMessage,
             awayDigest = awayDigest,
@@ -401,8 +462,7 @@ class ExploreViewModel(
         }
         viewModelScope.launch {
             bookmarkAndHistoryRepository.observeBookmarkedIds().collect { ids ->
-                cachedBookmarkedIds.value = ids
-                hasReceivedBookmarkedIds = true
+                cachedBookmarkedSnapshot.value = BookmarkedIdsSnapshot(ids = ids, isLoaded = true)
             }
         }
         awayDigestRepository.refreshCurrentSessionDigest(forceReload = false)
@@ -480,6 +540,8 @@ class ExploreViewModel(
                 .collect { newUid ->
                     val prev = previousUid
                     previousUid = newUid
+                    neighborPrefetchJob?.cancel()
+                    neighborPrefetchJob = null
                     forumRepository.clearRssFallbackCache()
                     val activeKey = _streamState.value.activeKey
                     val curActiveSlice = _streamState.value.slices[activeKey]
@@ -540,6 +602,8 @@ class ExploreViewModel(
                 if ((prevBlocked != null && prevBlocked != settings.includeBlockedTopics) ||
                     (prevRss != null && prevRss != settings.preferRssFallback)
                 ) {
+                    neighborPrefetchJob?.cancel()
+                    neighborPrefetchJob = null
                     forumRepository.clearRssFallbackCache()
                     activeFeedJobs.values.forEach { it.cancel() }
                     activeFeedJobs.clear()
@@ -665,6 +729,7 @@ class ExploreViewModel(
                     )
                     state.copy(
                         snackbarMessage = message,
+                        categorySaveCompletedEpoch = state.categorySaveCompletedEpoch + 1L,
                     )
                 }
             } finally {
@@ -694,17 +759,18 @@ class ExploreViewModel(
     }
 
     private suspend fun isTopicBookmarked(topic: TopicSummary): Boolean {
+        val snapshot = cachedBookmarkedSnapshot.value
+        if (snapshot.isLoaded) return topic.id in snapshot.ids
         if (topic.isBookmarked) return true
-        if (topic.id in cachedBookmarkedIds.value) return true
         val liveIds = (bookmarkAndHistoryRepository.observeBookmarkedIds() as? StateFlow<Set<Long>>)?.value
-        if (liveIds?.contains(topic.id) == true) return true
-        if (!hasReceivedBookmarkedIds) {
-            val emittedIds = bookmarkAndHistoryRepository.observeBookmarkedIds().firstOrNull()
-            if (emittedIds != null) {
-                cachedBookmarkedIds.value = emittedIds
-                hasReceivedBookmarkedIds = true
-                if (topic.id in emittedIds) return true
-            }
+        if (liveIds != null) {
+            cachedBookmarkedSnapshot.value = BookmarkedIdsSnapshot(ids = liveIds, isLoaded = true)
+            return topic.id in liveIds
+        }
+        val emittedIds = bookmarkAndHistoryRepository.observeBookmarkedIds().firstOrNull()
+        if (emittedIds != null) {
+            cachedBookmarkedSnapshot.value = BookmarkedIdsSnapshot(ids = emittedIds, isLoaded = true)
+            return topic.id in emittedIds
         }
         return bookmarkAndHistoryRepository.getOfflineBookmarkSnapshot(topic.id) != null
     }
@@ -737,7 +803,7 @@ class ExploreViewModel(
                     syncToServer = isSignedIn,
                 )
                 val sameSession = (sessionRepository.sessionState.value?.uid ?: 0L) == targetUid
-                if (result.isSuccess && sameSession) {
+                if (sameSession) {
                     settingsRepository.setHomepageCategoryOrder(targetUid, emptyList())
                     if (settingsRepository.settings.value.pinnedCategorySlugs != AppSettings.DEFAULT_PINNED_CATEGORY_SLUGS) {
                         settingsRepository.setPinnedCategorySlugs(AppSettings.DEFAULT_PINNED_CATEGORY_SLUGS)
@@ -751,6 +817,7 @@ class ExploreViewModel(
                     }
                     state.copy(
                         snackbarMessage = message,
+                        categorySaveCompletedEpoch = state.categorySaveCompletedEpoch + 1L,
                     )
                 }
             } finally {
@@ -794,6 +861,8 @@ class ExploreViewModel(
     }
 
     private fun clearRssSlicesAndReloadActive(forceNetwork: Boolean) {
+        neighborPrefetchJob?.cancel()
+        neighborPrefetchJob = null
         forumRepository.clearRssFallbackCache()
         val activeKey = _streamState.value.activeKey
         val staleKeys = _streamState.value.slices.entries
@@ -840,10 +909,14 @@ class ExploreViewModel(
                     detailSnapshot = null,
                     syncedWithServer = false,
                 )
-                cachedBookmarkedIds.update { it + topic.id }
+                cachedBookmarkedSnapshot.update {
+                    BookmarkedIdsSnapshot(ids = it.ids + topic.id, isLoaded = true)
+                }
             } else {
                 bookmarkAndHistoryRepository.removeLocalBookmark(topic.id)
-                cachedBookmarkedIds.update { it - topic.id }
+                cachedBookmarkedSnapshot.update {
+                    BookmarkedIdsSnapshot(ids = it.ids - topic.id, isLoaded = true)
+                }
             }
 
             if (isSignedIn) {
@@ -1043,7 +1116,9 @@ class ExploreViewModel(
                     return@withLock
                 }
 
+                val startUid = sessionRepository.sessionState.value?.uid
                 val includeBlocked = settingsRepository.settings.value.includeBlockedTopics
+                val startPreferRss = settingsRepository.settings.value.preferRssFallback
                 val result = if (nextSort == FeedSort.CURATED) {
                     forumRepository.getCuratedFeed(page = 1, forceRefresh = false)
                 } else {
@@ -1056,6 +1131,13 @@ class ExploreViewModel(
                     )
                 }
                 lastPrefetchCompletedAtMs = System.currentTimeMillis()
+
+                val sameContext = sessionRepository.sessionState.value?.uid == startUid &&
+                    settingsRepository.settings.value.includeBlockedTopics == includeBlocked &&
+                    settingsRepository.settings.value.preferRssFallback == startPreferRss
+                if (!sameContext) {
+                    return@withLock
+                }
 
                 result.onSuccess { pageResult ->
                     val completedAt = lastPrefetchCompletedAtMs
@@ -1326,6 +1408,7 @@ class ExploreViewModel(
         fun factory(
             container: AppContainer,
             initialCategorySlug: String = "",
+            blockedUsersCache: BlockedUsersCache? = null,
         ): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 ExploreViewModel(
@@ -1336,21 +1419,55 @@ class ExploreViewModel(
                     contentFilterRepository = container.contentFilterRepository,
                     initialCategorySlug = initialCategorySlug,
                     awayDigestRepository = container.awayDigestRepository,
+                    blockedUsersCache = blockedUsersCache,
                 )
             }
         }
     }
 }
 
+internal fun mergeBlockedUsersLists(
+    primary: List<FloorAuthor>,
+    secondary: List<FloorAuthor>,
+): List<FloorAuthor> {
+    if (primary.isEmpty()) return secondary
+    if (secondary.isEmpty()) return primary
+    val seen = LinkedHashMap<String, FloorAuthor>(primary.size + secondary.size)
+    fun addAll(items: List<FloorAuthor>) {
+        items.forEach { user ->
+            val key = if (user.uid > 0L) {
+                "u:${user.uid}"
+            } else {
+                val lower = user.username.trim().lowercase()
+                if (lower.isEmpty()) return@forEach
+                "n:$lower"
+            }
+            val existing = seen[key]
+            if (existing == null || (existing.username.isBlank() && user.username.isNotBlank())) {
+                seen[key] = user
+            }
+        }
+    }
+    addAll(primary)
+    addAll(secondary)
+    return seen.values.toList()
+}
+
 internal fun TopicSummary.enrichWithLocalState(
     bookmarkedIds: Set<Long>,
     readMap: Map<Long, ReadHistoryEntry>,
+    authoritativeBookmarks: Boolean = false,
+    authoritativeReadMap: Boolean = false,
 ): TopicSummary {
     val history = readMap[id]
     return copy(
-        isBookmarked = isBookmarked || (id in bookmarkedIds),
-        isRead = isRead || (history != null),
-        lastReadFloor = history?.lastReadFloor?.takeIf { it > 0 } ?: lastReadFloor,
+        isBookmarked = if (authoritativeBookmarks) (id in bookmarkedIds) else (isBookmarked || (id in bookmarkedIds)),
+        isRead = if (authoritativeReadMap) (history != null) else (isRead || (history != null)),
+        lastReadFloor = if (authoritativeReadMap) {
+            history?.lastReadFloor?.takeIf { it > 0 }
+        } else {
+            history?.lastReadFloor?.takeIf { it > 0 } ?: lastReadFloor
+        },
     )
 }
 

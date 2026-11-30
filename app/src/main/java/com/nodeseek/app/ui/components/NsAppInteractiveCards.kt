@@ -327,10 +327,11 @@ internal fun InteractiveVoteWidgetCard(
                     !poll.isLocked
 
                 if (canVote || isCreator) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (canVote) {
                             Button(
@@ -351,6 +352,8 @@ internal fun InteractiveVoteWidgetCard(
                                     text = if (state.isSubmitting) "提交中…" else "提交投票",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         } else if (poll.hasCurrentUserVoted) {
@@ -362,15 +365,13 @@ internal fun InteractiveVoteWidgetCard(
                             )
                         }
 
-                        Spacer(modifier = Modifier.weight(1f))
-
                         if (isCreator) {
                             if (confirmLockExpanded) {
                                 TextButton(
                                     onClick = { confirmLockExpanded = false },
                                     enabled = !state.isLocking,
                                 ) {
-                                    Text("取消")
+                                    Text("取消", maxLines = 1, softWrap = false)
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -385,6 +386,8 @@ internal fun InteractiveVoteWidgetCard(
                                         text = if (state.isLocking) "锁定中…" else "确认锁定（不可逆）",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.error,
+                                        maxLines = 1,
+                                        softWrap = false,
                                     )
                                 }
                             } else {
@@ -399,7 +402,7 @@ internal fun InteractiveVoteWidgetCard(
                                         modifier = Modifier.size(14.dp),
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text("锁定投票")
+                                    Text("锁定投票", maxLines = 1, softWrap = false)
                                 }
                             }
                         }

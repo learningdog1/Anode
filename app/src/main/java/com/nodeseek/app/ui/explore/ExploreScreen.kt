@@ -80,6 +80,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -91,6 +93,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.nodeseek.app.data.local.BlockedUsersCache
+import com.nodeseek.app.data.local.DataStoreBlockedUsersCache
+import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.digest.AwayDigestState
 import com.nodeseek.app.domain.model.Category
@@ -164,6 +169,7 @@ fun ExploreScreen(
         factory = ExploreViewModel.factory(
             container = LocalAppContainer.current,
             initialCategorySlug = externalCategorySlug.orEmpty(),
+            blockedUsersCache = rememberExploreBlockedUsersCache(LocalAppContainer.current),
         )
     ),
 ) {
@@ -174,7 +180,20 @@ fun ExploreScreen(
     var showBuiltInWebViewSheet by rememberSaveable { mutableStateOf(false) }
     var showAwayDigestSheet by rememberSaveable { mutableStateOf(false) }
     var showCategoryReorderSheet by rememberSaveable { mutableStateOf(false) }
+    var categorySheetOpenedSaveEpoch by rememberSaveable { mutableLongStateOf(0L) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.awayDigest.items.isEmpty()) {
+        if (uiState.awayDigest.items.isEmpty() && showAwayDigestSheet) {
+            showAwayDigestSheet = false
+        }
+    }
+
+    LaunchedEffect(showCategoryReorderSheet, uiState.categorySaveCompletedEpoch) {
+        if (showCategoryReorderSheet && uiState.categorySaveCompletedEpoch > categorySheetOpenedSaveEpoch) {
+            showCategoryReorderSheet = false
+        }
+    }
 
     val boardTabs = uiState.orderedBoardTabs
     val selectedTabIndex = remember(boardTabs, uiState.selectedCategorySlug) {
@@ -476,6 +495,7 @@ fun ExploreScreen(
                                 onClickLabel = "定制频道排序与显示",
                                 showRipple = false,
                                 onClick = {
+                                    categorySheetOpenedSaveEpoch = uiState.categorySaveCompletedEpoch
                                     viewModel.syncHomepageCategories(surfaceError = false)
                                     showCategoryReorderSheet = true
                                 },
@@ -1056,6 +1076,11 @@ private fun ExploreBoardFeedPage(
                                 Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                                     ExploreEmptyCard(
                                         selectedCategorySlug = board.slug,
+                                        filteredOutCount = slice.filteredOutCount,
+                                        canLoadNextPage = slice.hasNextPage &&
+                                            !slice.isFromRssFallback &&
+                                            !slice.isPreviewFromAllFeed,
+                                        onLoadNextPage = onLoadNextPage,
                                         onResetCategory = { onSelectCategory("") },
                                         onRefresh = onRefresh,
                                     )
@@ -1452,8 +1477,22 @@ private fun ExploreRssFallbackCard(
 }
 
 @Composable
+private fun rememberExploreBlockedUsersCache(container: AppContainer): BlockedUsersCache? {
+    if (LocalInspectionMode.current) return null
+    val appContext = LocalContext.current.applicationContext ?: return null
+    return remember(appContext, container) {
+        DataStoreBlockedUsersCache(appContext) {
+            container.sessionRepository.sessionState.value?.uid ?: 0L
+        }
+    }
+}
+
+@Composable
 private fun ExploreEmptyCard(
     selectedCategorySlug: String,
+    filteredOutCount: Int = 0,
+    canLoadNextPage: Boolean = false,
+    onLoadNextPage: () -> Unit = {},
     onResetCategory: () -> Unit,
     onRefresh: () -> Unit,
 ) {
@@ -1490,18 +1529,30 @@ private fun ExploreEmptyCard(
             )
         }
         Text(
-            text = "当前版块暂无内容",
+            text = if (filteredOutCount > 0) "当前页主题已全部被过滤" else "当前版块暂无内容",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
         )
         Text(
-            text = "尝试左右滑动切换版块，或下拉刷新获取最新讨论。",
+            text = if (filteredOutCount > 0) {
+                "已加载的 $filteredOutCount 条主题被内容过滤规则或屏蔽列表隐藏，可继续加载下一页或调整过滤设置。"
+            } else {
+                "尝试左右滑动切换版块，或下拉刷新获取最新讨论。"
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (filteredOutCount > 0 && canLoadNextPage) {
+                Button(onClick = onLoadNextPage, shape = CircleShape) {
+                    Text(text = "加载下一页", maxLines = 1, softWrap = false)
+                }
+            }
             if (selectedCategorySlug.isNotBlank()) {
                 FilledTonalButton(onClick = onResetCategory, shape = CircleShape) {
                     Text(text = "返回全部", maxLines = 1, softWrap = false)

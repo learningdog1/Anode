@@ -115,7 +115,7 @@ internal fun detectImageMimeType(
     }
 }
 
-private fun detectMimeFromMagicBytes(bytes: ByteArray): String? {
+internal fun detectMimeFromMagicBytes(bytes: ByteArray): String? {
     if (bytes.size >= 8 &&
         bytes[0] == 0x89.toByte() &&
         bytes[1] == 0x50.toByte() &&
@@ -169,11 +169,24 @@ private fun detectMimeFromMagicBytes(bytes: ByteArray): String? {
         bytes[6] == 'y'.code.toByte() &&
         bytes[7] == 'p'.code.toByte()
     ) {
-        val brand = String(bytes, 8, 4, Charsets.US_ASCII).lowercase(Locale.US)
+        val boxSize = (((bytes[0].toInt() and 0xFF) shl 24) or
+            ((bytes[1].toInt() and 0xFF) shl 16) or
+            ((bytes[2].toInt() and 0xFF) shl 8) or
+            (bytes[3].toInt() and 0xFF))
+        val effectiveEnd = if (boxSize in 12..bytes.size) boxSize else bytes.size.coerceAtMost(64)
+        val majorBrand = String(bytes, 8, 4, Charsets.US_ASCII).lowercase(Locale.US)
+        val compatibleBrands = buildList {
+            var pos = 16
+            while (pos + 4 <= effectiveEnd) {
+                add(String(bytes, pos, 4, Charsets.US_ASCII).lowercase(Locale.US))
+                pos += 4
+            }
+        }
         when {
-            brand.startsWith("avif") || brand.startsWith("avis") -> return "image/avif"
-            brand.startsWith("heic") || brand.startsWith("heix") ||
-                brand.startsWith("hevc") || brand.startsWith("mif1") -> return "image/heic"
+            majorBrand == "avif" || majorBrand == "avis" ||
+                compatibleBrands.any { it == "avif" || it == "avis" } -> return "image/avif"
+            majorBrand in setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1") ||
+                compatibleBrands.any { it in setOf("heic", "heix", "hevc", "hevx") } -> return "image/heic"
         }
     }
     val head = String(bytes, 0, minOf(bytes.size, 128), Charsets.UTF_8).trimStart()

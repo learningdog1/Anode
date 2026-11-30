@@ -2,6 +2,7 @@
 
 package com.nodeseek.app.data.repository
 
+import com.nodeseek.app.data.local.BlockedUsersCache
 import com.nodeseek.app.data.local.BookmarkDao
 import com.nodeseek.app.data.local.CachedFeedSnapshot
 import com.nodeseek.app.data.local.CategoryDao
@@ -17,9 +18,12 @@ import com.nodeseek.app.data.network.NodeSeekApiException
 import com.nodeseek.app.data.parser.CategoryDto
 import com.nodeseek.app.data.parser.NodeSeekPostAccessException
 import com.nodeseek.app.data.parser.ParsedFeedPageDto
+import com.nodeseek.app.domain.filter.ContentFilterConfig
+import com.nodeseek.app.domain.filter.ContentFilterEngine
 import com.nodeseek.app.domain.model.Category
 import com.nodeseek.app.domain.model.FeedPageResult
 import com.nodeseek.app.domain.model.FeedSort
+import com.nodeseek.app.domain.model.FloorAuthor
 import com.nodeseek.app.domain.model.ReactionResult
 import com.nodeseek.app.domain.model.ReactionType
 import com.nodeseek.app.domain.model.TopicDetailPage
@@ -34,6 +38,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -58,6 +63,7 @@ class ForumRepositoryImpl(
     private val backgroundScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val feedDiskCache: FeedDiskCache? = null,
     private val clockMillis: () -> Long = System::currentTimeMillis,
+    private val blockedUsersCache: BlockedUsersCache? = null,
 ) : ForumRepository {
 
     private data class FeedRequestKey(
@@ -92,6 +98,14 @@ class ForumRepositoryImpl(
 
     private val currentUid: Long
         get() = sessionRepository.sessionState.value?.uid ?: 0L
+
+    override fun observeBlockedUsers(): Flow<List<FloorAuthor>> {
+        val cache = blockedUsersCache ?: return flowOf(emptyList())
+        return sessionRepository.sessionState
+            .map { it?.uid ?: 0L }
+            .distinctUntilChanged()
+            .flatMapLatest { uid -> cache.observeBlockedUsersForUid(uid) }
+    }
 
     fun onEmbeddedCategoriesObserved(dtos: List<CategoryDto>, accountUid: Long) {
         val capturedGeneration = sessionRepository.currentSessionGeneration()
@@ -570,9 +584,10 @@ class ForumRepositoryImpl(
         sort: FeedSort,
     ): FeedPageResult? {
         val trimmed = categorySlug.trim()
+        val uid = currentUid
         val includeBlocked = settingsRepository.settings.value.includeBlockedTopics
         val snap = getMemorySnapshot(
-            uid = currentUid,
+            uid = uid,
             categorySlug = trimmed,
             sort = sort,
             includeBlocked = includeBlocked,
@@ -583,7 +598,28 @@ class ForumRepositoryImpl(
         ) {
             return null
         }
-        return snap.result
+        val blockedUsers = if (includeBlocked) {
+            emptyList()
+        } else {
+            blockedUsersCache?.peekBlockedUsersForUid(uid).orEmpty()
+        }
+        if (blockedUsers.isEmpty()) {
+            return snap.result
+        }
+        return snap.result.copy(
+            pinnedTopics = ContentFilterEngine.filterTopics(
+                topics = snap.result.pinnedTopics,
+                config = ContentFilterConfig(isEnabled = false),
+                includeBlockedTopics = false,
+                blockedUsers = blockedUsers,
+            ),
+            topics = ContentFilterEngine.filterTopics(
+                topics = snap.result.topics,
+                config = ContentFilterConfig(isEnabled = false),
+                includeBlockedTopics = false,
+                blockedUsers = blockedUsers,
+            ),
+        )
     }
 
     override fun isFeedFresh(
@@ -626,6 +662,7 @@ class ForumRepositoryImpl(
         val effectiveIncludeBlocked = includeBlocked || settings.includeBlockedTopics
         val trimmedSlug = categorySlug.trim()
         val uid = currentUid
+        val startGeneration = sessionRepository.currentSessionGeneration()
         val now = clockMillis()
         val usePreferredRss = safePage == 1 && shouldPreferRssForPage1(trimmedSlug)
 
@@ -641,7 +678,7 @@ class ForumRepositoryImpl(
                 (!cached.result.isFromRssFallback || usePreferredRss)
 
             if (forceRefresh && cacheFreshEnoughForForceCooldown) {
-                return Result.success(reEnrichFeedResult(cached!!.result))
+                return Result.success(reEnrichFeedResult(cached!!.result, includeBlocked = effectiveIncludeBlocked))
             }
         }
 
@@ -653,7 +690,7 @@ class ForumRepositoryImpl(
                     sort = sort,
                     includeBlocked = effectiveIncludeBlocked,
                 )?.let { cached ->
-                    return Result.success(reEnrichFeedResult(cached.result))
+                    return Result.success(reEnrichFeedResult(cached.result, includeBlocked = effectiveIncludeBlocked))
                 }
             }
             return Result.failure(
@@ -680,15 +717,18 @@ class ForumRepositoryImpl(
                         categorySlug = trimmedSlug,
                         sort = sort,
                         forceRefresh = forceRefresh,
-                    )
-                    saveSnapshot(
-                        uid = uid,
-                        categorySlug = trimmedSlug,
-                        sort = sort,
-                        result = result,
                         includeBlocked = effectiveIncludeBlocked,
-                        persistToDisk = false,
                     )
+                    if (currentUid == uid && sessionRepository.currentSessionGeneration() == startGeneration) {
+                        saveSnapshot(
+                            uid = uid,
+                            categorySlug = trimmedSlug,
+                            sort = sort,
+                            result = result,
+                            includeBlocked = effectiveIncludeBlocked,
+                            persistToDisk = false,
+                        )
+                    }
                     result
                 }
             }
@@ -706,10 +746,13 @@ class ForumRepositoryImpl(
                     page = safePage,
                     includeBlocked = effectiveIncludeBlocked,
                 )
-                val result = parsed.toEnrichedFeedResult(sort = sort)
-                if (safePage == 1) {
+                val result = parsed.toEnrichedFeedResult(sort = sort, includeBlocked = effectiveIncludeBlocked)
+                if (safePage == 1 &&
+                    currentUid == uid &&
+                    sessionRepository.currentSessionGeneration() == startGeneration
+                ) {
                     saveSnapshot(
-                        uid = currentUid,
+                        uid = uid,
                         categorySlug = trimmedSlug,
                         sort = sort,
                         result = result,
@@ -728,17 +771,20 @@ class ForumRepositoryImpl(
                             categorySlug = trimmedSlug,
                             sort = sort,
                             forceRefresh = false,
+                            includeBlocked = effectiveIncludeBlocked,
                         )
                     }.getOrNull()
                     if (rssFallback != null) {
-                        saveSnapshot(
-                            uid = uid,
-                            categorySlug = trimmedSlug,
-                            sort = sort,
-                            result = rssFallback,
-                            includeBlocked = effectiveIncludeBlocked,
-                            persistToDisk = false,
-                        )
+                        if (currentUid == uid && sessionRepository.currentSessionGeneration() == startGeneration) {
+                            saveSnapshot(
+                                uid = uid,
+                                categorySlug = trimmedSlug,
+                                sort = sort,
+                                result = rssFallback,
+                                includeBlocked = effectiveIncludeBlocked,
+                                persistToDisk = false,
+                            )
+                        }
                         return@singleFlightFeed Result.success(rssFallback)
                     }
                 }
@@ -769,6 +815,7 @@ class ForumRepositoryImpl(
     ): Result<FeedPageResult> {
         val safePage = page.coerceAtLeast(1)
         val uid = currentUid
+        val startGeneration = sessionRepository.currentSessionGeneration()
         val now = clockMillis()
         val includeBlocked = settingsRepository.settings.value.includeBlockedTopics
 
@@ -780,7 +827,7 @@ class ForumRepositoryImpl(
                 includeBlocked = includeBlocked,
             )
             if (cached != null && (now - cached.fetchedAtEpochMillis) in 0L until MIN_FORCE_REFRESH_INTERVAL_MS) {
-                return Result.success(reEnrichFeedResult(cached.result))
+                return Result.success(reEnrichFeedResult(cached.result, includeBlocked = includeBlocked))
             }
         }
 
@@ -792,7 +839,7 @@ class ForumRepositoryImpl(
                     sort = FeedSort.CURATED,
                     includeBlocked = includeBlocked,
                 )?.let { cached ->
-                    return Result.success(reEnrichFeedResult(cached.result))
+                    return Result.success(reEnrichFeedResult(cached.result, includeBlocked = includeBlocked))
                 }
             }
             return Result.failure(
@@ -818,10 +865,13 @@ class ForumRepositoryImpl(
                     page = safePage,
                     includeBlocked = includeBlocked,
                 )
-                val result = parsed.toEnrichedFeedResult(sort = FeedSort.CURATED)
-                if (safePage == 1) {
+                val result = parsed.toEnrichedFeedResult(sort = FeedSort.CURATED, includeBlocked = includeBlocked)
+                if (safePage == 1 &&
+                    currentUid == uid &&
+                    sessionRepository.currentSessionGeneration() == startGeneration
+                ) {
                     saveSnapshot(
-                        uid = currentUid,
+                        uid = uid,
                         categorySlug = "",
                         sort = FeedSort.CURATED,
                         result = result,
@@ -883,7 +933,7 @@ class ForumRepositoryImpl(
                 }
                 throw err
             }
-            parsed.toEnrichedFeedResult(sort = sort)
+            parsed.toEnrichedFeedResult(sort = sort, includeBlocked = includeBlocked)
         }
 
     override suspend fun getTopicDetail(
@@ -1153,7 +1203,26 @@ class ForumRepositoryImpl(
         }
     }
 
-    private suspend fun reEnrichFeedResult(result: FeedPageResult): FeedPageResult {
+    private suspend fun filterBlockedAuthorsIfNeeded(
+        topics: List<TopicSummary>,
+        includeBlocked: Boolean,
+    ): List<TopicSummary> {
+        if (includeBlocked || topics.isEmpty()) return topics
+        val cache = blockedUsersCache ?: return topics
+        val blockedUsers = runSuspendCatching { cache.getBlockedUsers() }.getOrDefault(emptyList())
+        if (blockedUsers.isEmpty()) return topics
+        return ContentFilterEngine.filterTopics(
+            topics = topics,
+            config = ContentFilterConfig(isEnabled = false),
+            includeBlockedTopics = false,
+            blockedUsers = blockedUsers,
+        )
+    }
+
+    private suspend fun reEnrichFeedResult(
+        result: FeedPageResult,
+        includeBlocked: Boolean = settingsRepository.settings.value.includeBlockedTopics,
+    ): FeedPageResult {
         val uid = currentUid
         val allIds = buildList(result.pinnedTopics.size + result.topics.size) {
             result.pinnedTopics.forEach { add(it.id) }
@@ -1172,15 +1241,24 @@ class ForumRepositoryImpl(
         fun TopicSummary.withFreshState(): TopicSummary {
             val readEntry = readMap[id]
             return copy(
-                isRead = isRead || readEntry != null,
-                lastReadFloor = readEntry?.lastReadFloor ?: lastReadFloor,
+                isRead = readEntry != null,
+                lastReadFloor = readEntry?.lastReadFloor,
                 isBookmarked = id in bookmarkedIds,
             )
         }
 
-        return result.copy(
-            pinnedTopics = result.pinnedTopics.map { it.withFreshState() },
+        val freshPinned = filterBlockedAuthorsIfNeeded(
+            topics = result.pinnedTopics.map { it.withFreshState() },
+            includeBlocked = includeBlocked,
+        )
+        val freshTopics = filterBlockedAuthorsIfNeeded(
             topics = result.topics.map { it.withFreshState() },
+            includeBlocked = includeBlocked,
+        )
+
+        return result.copy(
+            pinnedTopics = freshPinned,
+            topics = freshTopics,
         )
     }
 
@@ -1188,6 +1266,7 @@ class ForumRepositoryImpl(
         categorySlug: String,
         sort: FeedSort,
         forceRefresh: Boolean = false,
+        includeBlocked: Boolean = settingsRepository.settings.value.includeBlockedTopics,
     ): FeedPageResult {
         val rssDto = rssCacheMutex.withLock {
             val now = clockMillis()
@@ -1212,10 +1291,13 @@ class ForumRepositoryImpl(
                 topics = rssDto.topics.filter { it.categoryKey.equals(categorySlug, ignoreCase = true) },
             )
         }
-        return filtered.toEnrichedFeedResult(sort = sort)
+        return filtered.toEnrichedFeedResult(sort = sort, includeBlocked = includeBlocked)
     }
 
-    private suspend fun ParsedFeedPageDto.toEnrichedFeedResult(sort: FeedSort): FeedPageResult {
+    private suspend fun ParsedFeedPageDto.toEnrichedFeedResult(
+        sort: FeedSort,
+        includeBlocked: Boolean = settingsRepository.settings.value.includeBlockedTopics,
+    ): FeedPageResult {
         val uid = currentUid
         val allIds = buildList(pinnedTopics.size + topics.size) {
             pinnedTopics.forEach { add(it.id) }
@@ -1235,19 +1317,25 @@ class ForumRepositoryImpl(
             bookmarkDao.getBookmarkedTopicIds(uid).toSet()
         }.getOrDefault(emptySet())
 
-        val mappedPinned = pinnedTopics.map { dto ->
-            dto.toDomainSummary(
-                readEntry = readMap[dto.id],
-                isBookmarked = dto.id in bookmarkedIds,
-            )
-        }
+        val mappedPinned = filterBlockedAuthorsIfNeeded(
+            topics = pinnedTopics.map { dto ->
+                dto.toDomainSummary(
+                    readEntry = readMap[dto.id],
+                    isBookmarked = dto.id in bookmarkedIds,
+                )
+            },
+            includeBlocked = includeBlocked,
+        )
 
-        val mappedTopicsRaw = topics.map { dto ->
-            dto.toDomainSummary(
-                readEntry = readMap[dto.id],
-                isBookmarked = dto.id in bookmarkedIds,
-            )
-        }
+        val mappedTopicsRaw = filterBlockedAuthorsIfNeeded(
+            topics = topics.map { dto ->
+                dto.toDomainSummary(
+                    readEntry = readMap[dto.id],
+                    isBookmarked = dto.id in bookmarkedIds,
+                )
+            },
+            includeBlocked = includeBlocked,
+        )
 
         val sortedTopics = if (sort == FeedSort.HOT) {
             mappedTopicsRaw.sortedByDescending { topic ->

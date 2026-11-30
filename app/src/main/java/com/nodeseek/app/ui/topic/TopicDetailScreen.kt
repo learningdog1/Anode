@@ -281,6 +281,9 @@ fun TopicDetailScreen(
     onNavigateToCategory: (slug: String) -> Unit = {},
     onOpenTopic: (topicId: Long, initialFloor: Int, titleHint: String) -> Unit = { _, _, _ -> },
     onEditTopic: (topicId: Long, categorySlug: String) -> Unit = { _, _ -> },
+    onOpenCurated: (() -> Unit)? = null,
+    onOpenCheckIn: (() -> Unit)? = null,
+    onOpenInbox: (() -> Unit)? = null,
     onRequestWebViewAuth: ((url: String) -> Unit)? = null,
     onStartDirectMessage: ((peerUid: Long, peerName: String) -> Unit)? = null,
     onOpenFullNetBench: ((initialTarget: String) -> Unit)? = null,
@@ -380,9 +383,11 @@ fun TopicDetailScreen(
 
     var lastAppliedInitialFloor by remember(topicId) { mutableIntStateOf(initialFloor) }
     LaunchedEffect(topicId, initialFloor) {
-        if (initialFloor > 0 && initialFloor != lastAppliedInitialFloor) {
+        if (initialFloor != lastAppliedInitialFloor) {
             lastAppliedInitialFloor = initialFloor
-            viewModel.jumpToFloor(initialFloor)
+            if (initialFloor > 0) {
+                viewModel.jumpToFloor(initialFloor)
+            }
         }
     }
 
@@ -503,19 +508,20 @@ fun TopicDetailScreen(
             lazyListState.animateScrollToItem(0)
             viewModel.consumePendingScrollFloor()
         } else {
-            val replyIndex = uiState.displayedReplies.indexOfFirst { it.floorNumber == targetFloor }
+            val replyIndex = resolveReplyScrollIndex(uiState.displayedReplies, targetFloor)
+            var prefixCount = 1 // article_header
+            if (pageData.isOfflineSnapshot) prefixCount += 1
+            if (uiState.openingFloor != null || uiState.loadedStartPage > 1) prefixCount += 1
+            prefixCount += 1 // replies_section_bar
+            if (uiState.hasPreviousUnloadedPages) prefixCount += 1 // earlier_pages_bar
+
             if (replyIndex >= 0) {
-                var prefixCount = 1 // article_header
-                if (pageData.isOfflineSnapshot) prefixCount += 1
-                if (uiState.openingFloor != null || uiState.loadedStartPage > 1) prefixCount += 1
-                prefixCount += 1 // replies_section_bar
-                if (uiState.hasPreviousUnloadedPages) prefixCount += 1 // earlier_pages_bar
                 val targetListIndex = prefixCount + replyIndex
                 lazyListState.scrollToItem(targetListIndex)
                 viewModel.consumePendingScrollFloor()
             } else if (!uiState.isPageSwitching && !uiState.isInitialLoading) {
-                // Floor not present (e.g. deleted floor on target page): scroll to start of replies
-                lazyListState.scrollToItem(0)
+                // No replies available on target page: scroll to replies section instead of jumping back to top
+                lazyListState.scrollToItem((prefixCount - 1).coerceAtLeast(0))
                 viewModel.consumePendingScrollFloor()
             }
         }
@@ -532,6 +538,9 @@ fun TopicDetailScreen(
         onNavigateToUser,
         onNavigateToCategory,
         onOpenTopic,
+        onOpenCurated,
+        onOpenCheckIn,
+        onOpenInbox,
         uriHandler,
     ) {
         { url ->
@@ -543,6 +552,9 @@ fun TopicDetailScreen(
                 onOpenTopic = onOpenTopic,
                 onOpenUser = onNavigateToUser,
                 onOpenCategory = onNavigateToCategory,
+                onOpenCurated = onOpenCurated,
+                onOpenCheckIn = onOpenCheckIn,
+                onOpenInbox = onOpenInbox,
                 onOpenLuckyDraw = { deepLink ->
                     activeLuckyDrawSpec = deepLink.toSpec()
                     activeLuckyDrawMode = LuckyDrawSheetMode.VERIFY
@@ -1339,7 +1351,7 @@ fun TopicDetailScreen(
                     openingMarkdown = valuationSourceMarkdown,
                 )
         }
-        val fxSnapshot = appContainer.exchangeRateRepository.state.value
+        val fxSnapshot by appContainer.exchangeRateRepository.state.collectAsStateWithLifecycle()
         val valuationPrefill = remember(
             valuationSourceTitle,
             valuationSourceMarkdown,

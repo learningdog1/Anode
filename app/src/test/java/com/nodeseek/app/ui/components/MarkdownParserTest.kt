@@ -890,4 +890,46 @@ class MarkdownParserTest {
         )
         assertEquals(listOf("https://example.com/topic"), externalUrls)
     }
+
+    @Test
+    fun `tabs container ignores colons inside fenced code blocks, supports compact tab-item syntax, and preserves double-backtick pipes in tables`() {
+        val tabsMd = """
+            :::: tabs
+            :::tab-item 脚本示例
+            ```bash
+            echo ":::"
+            echo "::::"
+            ```
+            :::
+            ::: tab-item 表格验证
+            | 命令 | 说明 |
+            | --- | --- |
+            | ``a | b`` | 管道测试 |
+            :::
+            ::::
+        """.trimIndent()
+
+        val blocks = parseNodeSeekMarkdownBlocks(tabsMd)
+        assertEquals(1, blocks.size)
+        val tabs = (blocks.single() as MdBlock.TabsContainer).tabs
+        assertEquals(2, tabs.size)
+        assertEquals("脚本示例", tabs[0].title)
+        val codeFence = tabs[0].children.single() as MdBlock.CodeFence
+        assertTrue(codeFence.code.contains(":::"))
+        assertTrue(codeFence.code.contains("::::"))
+
+        assertEquals("表格验证", tabs[1].title)
+        val table = tabs[1].children.single() as MdBlock.Table
+        assertEquals(listOf("命令", "说明"), table.headers)
+        assertEquals(listOf("``a | b``", "管道测试"), table.rows.single())
+
+        // Malformed :::: tabs with no tab-item degrades to inner content instead of dropping it
+        val malformedTabs = """
+            :::: tabs
+            降级正文内容
+            ::::
+        """.trimIndent()
+        val fallbackBlocks = parseNodeSeekMarkdownBlocks(malformedTabs)
+        assertEquals(listOf(MdBlock.Paragraph("降级正文内容")), fallbackBlocks)
+    }
 }

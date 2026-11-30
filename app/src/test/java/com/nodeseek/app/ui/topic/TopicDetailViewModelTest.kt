@@ -1093,6 +1093,179 @@ class TopicDetailViewModelTest {
         eJob3.cancel()
     }
 
+    @Test
+    fun `cache-hit floor jump disables opOnly, tail jump snaps to last existing floor, and refresh resets bookmarkCountDelta`() = runTest {
+        val op = FloorAuthor(uid = 1L, username = "op", isTopicAuthor = true)
+        val guest = FloorAuthor(uid = 2L, username = "guest", isTopicAuthor = false)
+        val recordedHistoryFloors = mutableListOf<Int>()
+        var page1BookmarkCount = 10
+
+        val bookmarkRepo = object : BookmarkAndHistoryRepository by FakeTopicBookmarkRepository() {
+            override suspend fun recordTopicVisit(entry: ReadHistoryEntry) {
+                recordedHistoryFloors += entry.lastReadFloor
+            }
+        }
+        val forum = FakeTopicForumRepository { topicId, pageNum ->
+            when (pageNum) {
+                1 -> Result.success(
+                    TopicDetailPage(
+                        topicId = topicId,
+                        title = "楼层与收藏测试帖",
+                        categorySlug = "tech",
+                        categoryName = "技术",
+                        author = op,
+                        currentPage = 1,
+                        totalPages = 3,
+                        bookmarkCount = page1BookmarkCount,
+                        openingFloor = FloorComment(
+                            commentId = 1L,
+                            floorNumber = 0,
+                            author = op,
+                            createdAtIso = "",
+                            markdownBody = "主楼",
+                        ),
+                        replies = (1..10).map { f ->
+                            FloorComment(
+                                commentId = f.toLong() + 100L,
+                                floorNumber = f,
+                                author = if (f == 1) op else guest,
+                                createdAtIso = "",
+                                markdownBody = "回复 $f",
+                            )
+                        },
+                    ),
+                )
+                2 -> Result.success(
+                    TopicDetailPage(
+                        topicId = topicId,
+                        title = "楼层与收藏测试帖",
+                        categorySlug = "tech",
+                        categoryName = "技术",
+                        author = op,
+                        currentPage = 2,
+                        totalPages = 3,
+                        bookmarkCount = page1BookmarkCount,
+                        replies = (11..20).map { f ->
+                            FloorComment(
+                                commentId = f.toLong() + 100L,
+                                floorNumber = f,
+                                author = guest,
+                                createdAtIso = "",
+                                markdownBody = "回复 $f",
+                            )
+                        },
+                    ),
+                )
+                else -> Result.success(
+                    TopicDetailPage(
+                        topicId = topicId,
+                        title = "楼层与收藏测试帖",
+                        categorySlug = "tech",
+                        categoryName = "技术",
+                        author = op,
+                        currentPage = 3,
+                        totalPages = 3,
+                        bookmarkCount = page1BookmarkCount,
+                        // Partial last page: only floors 21..23 exist even though estimate was 30
+                        replies = (21..23).map { f ->
+                            FloorComment(
+                                commentId = f.toLong() + 100L,
+                                floorNumber = f,
+                                author = guest,
+                                createdAtIso = "",
+                                markdownBody = "回复 $f",
+                            )
+                        },
+                    ),
+                )
+            }
+        }
+        val session = FakeTopicSessionRepository().apply {
+            sessionState.value = AccountSession(uid = 99L, username = "reader", stardust = 100)
+        }
+        val failingPreparePollRepo = object : PollAndStardustRepository {
+            var sendCalls = 0
+            override suspend fun getVote(voteId: Long) = Result.failure<com.nodeseek.app.domain.model.PollDetail>(UnsupportedOperationException())
+            override suspend fun createVote(title: String, multiple: Boolean, isPublic: Boolean, options: List<String>) =
+                Result.failure<com.nodeseek.app.domain.model.PollDetail>(UnsupportedOperationException())
+            override suspend fun castVote(voteId: Long, voteItemIds: List<Long>) =
+                Result.failure<com.nodeseek.app.domain.model.PollDetail>(UnsupportedOperationException())
+            override suspend fun lockVote(voteId: Long) =
+                Result.failure<com.nodeseek.app.domain.model.PollDetail>(UnsupportedOperationException())
+            override suspend fun prepareStardustTransfer(receiverId: Long) =
+                Result.failure<com.nodeseek.app.domain.model.StardustTransferPreview>(RuntimeException("接收者不存在"))
+            override suspend fun sendStardust(memberId: Long, amount: Int, refId: Long): Result<Unit> {
+                sendCalls++
+                return Result.success(Unit)
+            }
+        }
+
+        val vm = TopicDetailViewModel(
+            container = buildContainer(
+                forum = forum,
+                session = session,
+                bookmarks = bookmarkRepo,
+                drafts = InMemoryDraftRepository(),
+                users = FakeTopicUserRepository(),
+            ),
+            topicId = 950L,
+            pollAndStardustRepositoryOverride = failingPreparePollRepo,
+        )
+        val collectJob = launch(testDispatcher) { vm.uiState.collect {} }
+        vm.uiState.first { it.pageData?.currentPage == 1 }
+
+        // 1. Overestimated tail jump ("直达末楼" #30 when only 21..23 exist) snaps to #23
+        vm.jumpToFloor(30)
+        val tailState = vm.uiState.first { it.currentPage == 3 }
+        assertEquals(23, tailState.pendingScrollFloor)
+        assertEquals(23, vm.visibleFloor.value)
+        assertEquals(23, tailState.estimatedTotalFloors)
+
+        // 2. Cache page 2, go back to page 1, enable opOnly, then jump to non-OP floor #15 on CACHED page 2
+        vm.selectPage(2)
+        vm.uiState.first { it.currentPage == 2 }
+        vm.selectPage(1)
+        vm.uiState.first { it.currentPage == 1 }
+        vm.toggleOpOnly()
+        assertTrue(vm.uiState.value.opOnly)
+
+        vm.jumpToFloor(15)
+        val cachedJumpState = vm.uiState.first { it.currentPage == 2 }
+        assertFalse("Cache-hit jump to non-OP floor must turn off opOnly", cachedJumpState.opOnly)
+        assertEquals(15, cachedJumpState.pendingScrollFloor)
+
+        // 3. Bookmark toggle increments count optimistically; fresh server refresh resets delta so count never double-counts
+        vm.selectPage(1)
+        vm.uiState.first { it.currentPage == 1 }
+        assertEquals(10, vm.uiState.value.effectiveBookmarkCount)
+        vm.toggleBookmark()
+        assertEquals(11, vm.uiState.value.effectiveBookmarkCount)
+        page1BookmarkCount = 11
+        vm.refreshCurrentPage()
+        assertEquals(11, vm.uiState.first { !it.isRefreshing }.effectiveBookmarkCount)
+
+        // 4. Stardust tip cannot submit when prepareError != null
+        vm.openStardustTip(com.nodeseek.app.domain.model.StardustTipTarget(receiverUid = 2L, suggestedAmount = 10))
+        assertTrue(!vm.uiState.value.stardustTipDialog?.prepareError.isNullOrBlank())
+        vm.submitStardustTip()
+        assertEquals(0, failingPreparePollRepo.sendCalls)
+        assertTrue(!vm.uiState.value.stardustTipDialog?.sendError.isNullOrBlank())
+
+        // 5. Debounced visible floor change flushed immediately by flushHistorySaveNow()
+        vm.consumePendingScrollFloor()
+        vm.onVisibleFloorChanged(7)
+        vm.flushHistorySaveNow()
+        // Wait briefly for nonCancellableDraftScope IO flush
+        var waited = 0
+        while (7 !in recordedHistoryFloors && waited < 40) {
+            Thread.sleep(15)
+            waited++
+        }
+        assertTrue("Expected flushed floor 7 in $recordedHistoryFloors", 7 in recordedHistoryFloors)
+
+        collectJob.cancel()
+    }
+
     private class InMemoryDraftRepository : DraftRepository {
         private val map = linkedMapOf<Pair<Long, String>, EditorDraft>()
         fun saveImmediate(draft: EditorDraft) {

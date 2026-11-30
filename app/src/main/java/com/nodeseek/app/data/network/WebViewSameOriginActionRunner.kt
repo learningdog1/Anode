@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.http.SslError
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -265,6 +266,26 @@ class WebViewSameOriginActionRunner(
                 override fun onPageFinished(view: WebView?, url: String?) {
                     cookieBridge.flush()
                     activePageLoadDeferred?.complete(PageLoadOutcome.Finished(url))
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?,
+                ): Boolean {
+                    if (view != null && webView === view) {
+                        webView = null
+                    }
+                    runCatching {
+                        view?.stopLoading()
+                        view?.destroy()
+                    }
+                    activePageLoadDeferred?.complete(PageLoadOutcome.NetworkError("网页渲染进程已重启，请重试"))
+                    val pending = pendingFetchCallbacks.entries.toList()
+                    pendingFetchCallbacks.clear()
+                    pending.forEach { (_, deferred) ->
+                        deferred.completeExceptionally(IOException("网页渲染进程已重启，请重试"))
+                    }
+                    return true
                 }
             }
         }.also { created ->

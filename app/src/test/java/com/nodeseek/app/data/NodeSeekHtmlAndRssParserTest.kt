@@ -568,4 +568,56 @@ class NodeSeekHtmlAndRssParserTest {
         assertTrue(articleMarkdown.contains("# 帮助文档"))
         assertEquals(1, articleMarkdown.split("第一条规则").size - 1)
     }
+
+    @Test
+    fun `htmlFragmentToMarkdown converts HTML tables and fenced code blocks with nested backticks, detects both private phrasings, and RssFeedParser normalizes ISO and space-separated timestamps`() {
+        val htmlWithTableAndCode = """
+            <table>
+              <thead><tr><th align="left">节点</th><th align="right">延迟</th></tr></thead>
+              <tbody><tr><td>HK | BGP</td><td style="text-align: center">18ms</td></tr></tbody>
+            </table>
+            <pre><code class="language-markdown">```bash
+echo hi
+```</code></pre>
+        """.trimIndent()
+        val md = NodeSeekHtmlParser.htmlFragmentToMarkdown(htmlWithTableAndCode)
+        assertTrue("Expected GFM header row in:\n$md", md.contains("| 节点 | 延迟 |"))
+        assertTrue("Expected GFM alignment divider in:\n$md", md.contains("| :--- | ---: |"))
+        assertTrue("Expected escaped pipe inside table cell in:\n$md", md.contains("""HK \| BGP"""))
+        assertTrue("Expected 4-backtick fence with language tag in:\n$md", md.contains("````markdown"))
+
+        // Both private topic phrasings are detected
+        val shortPrivateHtml = """<html><body><div id="nsk-body">本帖已被用户设为私有</div></body></html>"""
+        val longPrivateHtml = """<html><body><div id="nsk-body">本帖已经被用户设为私有</div></body></html>"""
+        assertTrue(
+            NodeSeekHtmlParser.detectPostAccessFailure(org.jsoup.Jsoup.parse(shortPrivateHtml))
+                is com.nodeseek.app.data.parser.NodeSeekPostAccessException.PrivatePost,
+        )
+        assertTrue(
+            NodeSeekHtmlParser.detectPostAccessFailure(org.jsoup.Jsoup.parse(longPrivateHtml))
+                is com.nodeseek.app.data.parser.NodeSeekPostAccessException.PrivatePost,
+        )
+
+        // RSS parser handles ISO-8601 and space-separated timestamps
+        val rssXml = """
+            <rss version="2.0"><channel>
+              <item>
+                <title>ISO Topic</title>
+                <link>https://www.nodeseek.com/post-801-1</link>
+                <pubDate>2026-10-15T14:30:00+08:00</pubDate>
+                <category>tech</category>
+              </item>
+              <item>
+                <title>Space Date Topic</title>
+                <link>https://www.nodeseek.com/post-802-1</link>
+                <pubDate>2026-10-15 06:30:00</pubDate>
+                <category>tech</category>
+              </item>
+            </channel></rss>
+        """.trimIndent()
+        val rssTopics = com.nodeseek.app.data.parser.RssFeedParser.parse(rssXml).topics
+        assertEquals(2, rssTopics.size)
+        assertEquals("2026-10-15T06:30:00Z", rssTopics[0].activityDate)
+        assertEquals("2026-10-15T06:30:00Z", rssTopics[1].activityDate)
+    }
 }

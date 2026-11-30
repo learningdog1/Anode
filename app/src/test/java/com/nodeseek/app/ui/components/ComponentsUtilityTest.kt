@@ -154,6 +154,11 @@ class ComponentsUtilityTest {
                     m.bookmarkTouchWidth.value,
                     0.01f,
                 )
+                // Row 1 clearance always exceeds the bookmark touch box encroachment into Row 1
+                assertTrue(
+                    "bookmarkEndClearance=${m.bookmarkEndClearance} must >= encroachment=${m.bookmarkTouchWidth - m.innerHorizontalPadding}",
+                    m.bookmarkEndClearance.value >= (m.bookmarkTouchWidth.value - m.innerHorizontalPadding.value),
+                )
             }
         }
 
@@ -161,5 +166,61 @@ class ComponentsUtilityTest {
         val at100 = resolvePulseTopicCardMetrics(fontScale = 1.00f, cardScale = 1.00f)
         assertTrue("60% 2-line card should be <= 70dp (was ${at60.estimatedHeightDp(2)})", at60.estimatedHeightDp(2) <= 70f)
         assertTrue("100% 2-line card should be >= 125dp (was ${at100.estimatedHeightDp(2)})", at100.estimatedHeightDp(2) >= 125f)
+    }
+
+    @Test
+    fun `shouldWrapTopicCardFooterTrailing wraps cleanly on narrow or large-font cards and keeps single row on standard width`() {
+        // Standard 340px card with compact trailing badges stays single-row
+        assertFalse(
+            shouldWrapTopicCardFooterTrailing(
+                maxWidthPx = 340,
+                trailingWidthPx = 120,
+                horizontalGapPx = 6,
+                minLeadingInlineWidthPx = 96,
+            ),
+        )
+        // Narrow dual-pane card with large-font trailing badges ("读至 #128 楼" + category) wraps cleanly
+        assertTrue(
+            shouldWrapTopicCardFooterTrailing(
+                maxWidthPx = 260,
+                trailingWidthPx = 170,
+                horizontalGapPx = 6,
+                minLeadingInlineWidthPx = 120,
+            ),
+        )
+    }
+
+    @Test
+    fun `ISO-BMFF mif1 container with avif compatible brand is detected as AVIF instead of HEIC`() {
+        fun buildFtyp(major: String, vararg compat: String): ByteArray {
+            val totalSize = 16 + compat.size * 4
+            val out = ByteArray(totalSize)
+            out[0] = ((totalSize shr 24) and 0xFF).toByte()
+            out[1] = ((totalSize shr 16) and 0xFF).toByte()
+            out[2] = ((totalSize shr 8) and 0xFF).toByte()
+            out[3] = (totalSize and 0xFF).toByte()
+            "ftyp".toByteArray(Charsets.US_ASCII).copyInto(out, 4)
+            major.toByteArray(Charsets.US_ASCII).copyInto(out, 8)
+            var pos = 16
+            for (brand in compat) {
+                brand.toByteArray(Charsets.US_ASCII).copyInto(out, pos)
+                pos += 4
+            }
+            return out
+        }
+
+        val mif1Avif = buildFtyp("mif1", "avif", "miaf")
+        val mif1Heic = buildFtyp("mif1", "heic", "miaf")
+
+        val saverAvif = detectImageFormat(mif1Avif, null, "https://example.com/a")
+        assertEquals("image/avif", saverAvif.mimeType)
+        assertEquals("avif", saverAvif.extension)
+
+        val saverHeic = detectImageFormat(mif1Heic, null, "https://example.com/b")
+        assertEquals("image/heic", saverHeic.mimeType)
+        assertEquals("heic", saverHeic.extension)
+
+        assertEquals("image/avif", com.nodeseek.app.ui.composer.detectMimeFromMagicBytes(mif1Avif))
+        assertEquals("image/heic", com.nodeseek.app.ui.composer.detectMimeFromMagicBytes(mif1Heic))
     }
 }

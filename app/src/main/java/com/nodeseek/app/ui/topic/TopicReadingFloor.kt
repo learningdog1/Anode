@@ -1,5 +1,6 @@
 package com.nodeseek.app.ui.topic
 
+import com.nodeseek.app.domain.model.FloorComment
 import com.nodeseek.app.domain.model.TopicDetailPage
 
 /**
@@ -99,4 +100,49 @@ internal fun resolveTotalFloors(pages: Collection<TopicDetailPage>, totalPages: 
     if (lastPageFloor != null) return maxOf(lastPageFloor, maxSeenFloor)
     val estimate = pages.maxOf { it.estimatedTotalFloors }
     return maxOf(estimate, maxSeenFloor)
+}
+
+/**
+ * Resolves the nearest existing reply floor when [targetFloor] is absent from [replies]
+ * (for example, a deleted floor or an overestimated "jump to last floor" on a partial tail page).
+ *
+ * - Exact match wins.
+ * - Otherwise picks the smallest existing reply floor greater than [targetFloor].
+ * - If [targetFloor] exceeds all replies in [replies], snaps to the highest reply floor.
+ * - Returns `null` when [replies] is empty or [targetFloor] <= 0.
+ */
+internal fun resolveNearestReplyFloor(
+    replies: List<FloorComment>,
+    targetFloor: Int,
+): Int? {
+    if (replies.isEmpty() || targetFloor <= 0) return null
+    var minAbove: Int? = null
+    var maxFloor = Int.MIN_VALUE
+    for (reply in replies) {
+        val f = reply.floorNumber
+        if (f == targetFloor) return f
+        if (f > targetFloor && (minAbove == null || f < minAbove)) {
+            minAbove = f
+        }
+        if (f > maxFloor) {
+            maxFloor = f
+        }
+    }
+    return minAbove ?: maxFloor.takeIf { it != Int.MIN_VALUE }
+}
+
+/**
+ * Resolves the index inside [displayedReplies] (ascending or reverse-ordered) to scroll to
+ * when jumping to [targetFloor], falling back to the nearest surviving floor instead of the top
+ * of the topic when the exact floor was deleted or overestimated.
+ */
+internal fun resolveReplyScrollIndex(
+    displayedReplies: List<FloorComment>,
+    targetFloor: Int,
+): Int {
+    if (displayedReplies.isEmpty() || targetFloor <= 0) return -1
+    val exactIndex = displayedReplies.indexOfFirst { it.floorNumber == targetFloor }
+    if (exactIndex >= 0) return exactIndex
+    val nearestFloor = resolveNearestReplyFloor(displayedReplies, targetFloor) ?: return -1
+    return displayedReplies.indexOfFirst { it.floorNumber == nearestFloor }
 }

@@ -170,4 +170,25 @@ class TopicReadingFloorTest {
         assertEquals(5, resolveTotalFloors(pages, totalPages = 1))
         assertEquals(0, resolveTotalFloors(emptyList(), totalPages = 1))
     }
+
+    @Test
+    fun `resolveNearestReplyFloor and resolveReplyScrollIndex handle deleted floors, overestimated tail jumps, and reverse order`() {
+        val repliesWithGap = listOf(41, 42, 44, 45).map { f ->
+            FloorComment(commentId = f.toLong(), floorNumber = f, author = author, createdAtIso = "", markdownBody = "")
+        }
+        // Exact match
+        assertEquals(42, resolveNearestReplyFloor(repliesWithGap, 42))
+        assertEquals(1, resolveReplyScrollIndex(repliesWithGap, 42))
+        // Deleted floor #43 -> snaps to next surviving floor #44
+        assertEquals(44, resolveNearestReplyFloor(repliesWithGap, 43))
+        assertEquals(2, resolveReplyScrollIndex(repliesWithGap, 43))
+        // Overestimated "直达末楼" #50 -> snaps to highest existing floor #45
+        assertEquals(45, resolveNearestReplyFloor(repliesWithGap, 50))
+        assertEquals(3, resolveReplyScrollIndex(repliesWithGap, 50))
+        // Reverse order resolves the correct index for #45 (index 0) and #43 -> #44 (index 1)
+        val reversed = repliesWithGap.reversed()
+        assertEquals(0, resolveReplyScrollIndex(reversed, 50))
+        assertEquals(1, resolveReplyScrollIndex(reversed, 43))
+        assertEquals(-1, resolveReplyScrollIndex(emptyList(), 10))
+    }
 }

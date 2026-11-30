@@ -1361,6 +1361,71 @@ class AwayDigestFeatureTest {
         }
     }
 
+    @Test
+    fun `mergeTopicCandidate backfills missing metadata and AwayDigest hides blocked users`() = runTest {
+        val rssCandidate = TopicSummary(
+            id = 501L,
+            title = "RSS 候选帖",
+            categorySlug = "",
+            categoryName = "",
+            authorId = null,
+            authorName = "Alice",
+            authorAvatarUrl = "",
+            replyCount = 0,
+            viewCount = 0,
+            lastActivityIso = "2026-11-22T10:00:00Z",
+        )
+        val htmlCandidate = TopicSummary(
+            id = 501L,
+            title = "RSS 候选帖",
+            categorySlug = "tech",
+            categoryName = "技术",
+            authorId = 1001L,
+            authorName = "Alice",
+            authorAvatarUrl = "https://www.nodeseek.com/avatar/1001.png",
+            authorLevel = 5,
+            replyCount = 18,
+            viewCount = 420,
+            lastActivityIso = "2026-11-22T12:30:00Z",
+        )
+        val merged = AwayDigestEngine.mergeTopicCandidate(rssCandidate, htmlCandidate)
+        assertEquals(1001L, merged.authorId)
+        assertEquals("tech", merged.categorySlug)
+        assertEquals("技术", merged.categoryName)
+        assertEquals("https://www.nodeseek.com/avatar/1001.png", merged.authorAvatarUrl)
+        assertEquals(5, merged.authorLevel)
+        assertEquals("2026-11-22T12:30:00Z", merged.lastActivityIso)
+
+        // Blocked author is excluded from AwayDigest even when keyword filter is disabled
+        val awayStart = Instant.parse("2026-11-22T09:00:00Z").toEpochMilli()
+        val reopenedAt = awayStart + 4L * 3_600_000L
+        val blockedCache = com.nodeseek.app.data.local.InMemoryBlockedUsersCache(
+            initial = listOf(FloorAuthor(uid = 1601L, username = "author_601")),
+        )
+        val forum = FakeDigestForumRepository(
+            pagesByNumber = mapOf(
+                1 to listOf(
+                    buildTopic(601L, "屏蔽用户发的帖子", "tech", replies = 40, views = 2000, iso = "2026-11-22T11:00:00Z"),
+                    buildTopic(602L, "正常用户的帖子", "tech", replies = 12, views = 500, iso = "2026-11-22T11:30:00Z"),
+                ),
+            ),
+        )
+        val repo = AwayDigestRepositoryImpl(
+            store = InMemoryAwayDigestStore(initialLastActiveTimestampMillis = awayStart),
+            forumRepository = forum,
+            bookmarkAndHistoryRepository = FakeDigestHistoryRepository(),
+            sessionRepository = FakeDigestSessionRepository(),
+            settingsRepository = FakeSettingsRepository(),
+            contentFilterRepository = FakeDigestFilterRepository(ContentFilterConfig(isEnabled = false)),
+            scope = backgroundScope,
+            clockMillis = { reopenedAt },
+            blockedUsersCache = blockedCache,
+        )
+        repo.onAppForegrounded(reopenedAt)
+        val state = repo.state.first { !it.isLoading && it.items.isNotEmpty() }
+        assertEquals(listOf(602L), state.items.map { it.topic.id })
+    }
+
     private fun buildTopic(
         id: Long,
         title: String,

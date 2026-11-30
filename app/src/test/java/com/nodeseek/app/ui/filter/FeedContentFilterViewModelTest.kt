@@ -209,6 +209,92 @@ class FeedContentFilterViewModelTest {
 
         collectJob.cancel()
     }
+
+    @Test
+    fun `ExploreViewModel and BoardsViewModel reactively hide blocked users, track filteredOutCount, and clear stale bookmark flags on unbookmark`() = runTest {
+        val blockedCache = com.nodeseek.app.data.local.InMemoryBlockedUsersCache(
+            initial = listOf(FloorAuthor(uid = 500L, username = "BlockedAuthor")),
+        )
+        val bookmarkedFlow = MutableStateFlow(setOf(201L))
+        val bookmarkRepo = object : BookmarkAndHistoryRepository by FakeBookmarkAndHistoryRepository() {
+            override fun observeBookmarkedIds(): Flow<Set<Long>> = bookmarkedFlow
+            override suspend fun removeLocalBookmark(topicId: Long) {
+                bookmarkedFlow.update { it - topicId }
+            }
+        }
+        val topics = listOf(
+            topic(201L, "正常帖子", "tech", "技术").copy(authorId = 10L, authorName = "GoodUser", isBookmarked = true),
+            topic(202L, "被屏蔽作者的帖子", "tech", "技术").copy(authorId = 500L, authorName = "BlockedAuthor"),
+        )
+        val forumRepo = FakeForumRepository(
+            feedsByCategory = mapOf("" to FeedPageResult(topics = topics)),
+            searchResults = FeedPageResult(topics = topics),
+        )
+        val disabledFilter = FakeContentFilterRepository(ContentFilterConfig(isEnabled = false))
+        val settingsRepo = FakeSettingsRepository()
+
+        val exploreVm = ExploreViewModel(
+            forumRepository = forumRepo,
+            sessionRepository = FakeSessionRepository(),
+            bookmarkAndHistoryRepository = bookmarkRepo,
+            settingsRepository = settingsRepo,
+            contentFilterRepository = disabledFilter,
+            blockedUsersCache = blockedCache,
+        )
+        val exploreJob = launch(testDispatcher) { exploreVm.uiState.collect {} }
+        val loadedExplore = exploreVm.uiState.first { !it.isInitialLoading }
+        assertEquals(listOf(201L), loadedExplore.topics.map { it.id })
+        assertEquals(1, loadedExplore.filteredOutCount)
+        assertEquals(true, loadedExplore.topics.single().isBookmarked)
+
+        // Unbookmarking a topic that originally arrived with isBookmarked=true must clear its bookmark flag
+        exploreVm.toggleBookmark(loadedExplore.topics.single())
+        val afterUnbookmark = exploreVm.uiState.first { it.topics.singleOrNull()?.isBookmarked == false }
+        assertEquals(false, afterUnbookmark.topics.single().isBookmarked)
+
+        // Unblocking reactively restores the hidden author's topic
+        blockedCache.replaceAll(emptyList())
+        val afterUnblock = exploreVm.uiState.first { it.topics.size == 2 }
+        assertEquals(0, afterUnblock.filteredOutCount)
+        exploreJob.cancel()
+
+        // BoardsViewModel also reactively filters blocked users and tracks filteredOutSearchTopicCount
+        blockedCache.replaceAll(listOf(FloorAuthor(uid = 500L, username = "BlockedAuthor")))
+        val boardsVm = BoardsViewModel(
+            forumRepository = forumRepo,
+            userRepository = object : UserRepository by FakeUserRepository() {
+                override suspend fun searchUsers(keyword: String): Result<List<FloorAuthor>> =
+                    Result.success(
+                        listOf(
+                            FloorAuthor(uid = 0L, username = "Alpha"),
+                            FloorAuthor(uid = 0L, username = "Beta"),
+                            FloorAuthor(uid = 0L, username = "alpha"),
+                        ),
+                    )
+            },
+            sessionRepository = FakeSessionRepository(),
+            bookmarkAndHistoryRepository = bookmarkRepo,
+            settingsRepository = settingsRepo,
+            contentFilterRepository = disabledFilter,
+            blockedUsersCache = blockedCache,
+        )
+        val boardsJob = launch(testDispatcher) { boardsVm.uiState.collect {} }
+        boardsVm.submitSearch("测试")
+        val searched = boardsVm.uiState.first { it.submittedQuery == "测试" && !it.isSearching }
+        assertEquals(listOf(201L), searched.searchTopics.map { it.id })
+        assertEquals(1, searched.filteredOutSearchTopicCount)
+
+        // Clearing input then switching scope clears stale submittedQuery instead of flashing empty user state
+        boardsVm.updateQueryInput("")
+        boardsVm.selectSearchScope(com.nodeseek.app.ui.boards.SearchScope.USERS)
+        assertEquals("", boardsVm.uiState.value.submittedQuery)
+
+        // User search preserves distinct uid=0 usernames while deduplicating case-insensitively
+        boardsVm.submitSearch("a")
+        val userSearched = boardsVm.uiState.first { it.submittedQuery == "a" && !it.isSearching }
+        assertEquals(listOf("Alpha", "Beta"), userSearched.searchUsers.map { it.username })
+        boardsJob.cancel()
+    }
 }
 
 private class FakeContentFilterRepository(
