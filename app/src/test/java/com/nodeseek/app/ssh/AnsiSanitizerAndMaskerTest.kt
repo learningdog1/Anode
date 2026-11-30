@@ -814,4 +814,40 @@ class AnsiSanitizerAndMaskerTest {
             assertEquals("Iteration 14 idempotency failed for: $input", once, IpPrivacyMasker.mask(once))
         }
     }
+
+    @Test
+    fun `AnsiStreamSanitizer collapses CSI CHA 1G progress bars cleanly`() {
+        val sanitizer = AnsiStreamSanitizer()
+        sanitizer.append("Downloading: 10%\u001B[1G\u001B[KDownloading: 50%\u001B[G\u001B[KDownloading: 100%\nDone")
+        assertEquals("Downloading: 100%\nDone", sanitizer.snapshot())
+    }
+
+    @Test
+    fun `IpPrivacyMasker preserves 4-part software versions while masking real IPs and compressed IPv6 host IDs`() {
+        // Software / kernel / tool / browser version numbers must NEVER be corrupted into *.*
+        val versionsPreserved = listOf(
+            "Linux kernel 5.15.0.105-generic x86_64",
+            "NextTrace 1.3.4.2 (2026-01-01)",
+            "OpenSSL 3.0.13.1 30 Jan 2024",
+            "User-Agent: Chrome/124.0.63.207 Safari/537.36",
+            "Debian Linux 6.1.0.18-amd64",
+            "App version 1.2.3.4 build 5",
+            "curl/8.5.0.1",
+        )
+        for (line in versionsPreserved) {
+            assertEquals("Version number must NOT be masked: $line", line, IpPrivacyMasker.mask(line))
+        }
+
+        // Genuine IPs near tool names, ports, CIDRs, OkHttp host/ip, or knownServerHost MUST still be masked!
+        assertEquals("nexttrace 203.0.*.*", IpPrivacyMasker.mask("nexttrace 203.0.113.42"))
+        assertEquals("Failed to connect to node.example.com/203.0.*.*:8443", IpPrivacyMasker.mask("Failed to connect to node.example.com/203.0.113.42:8443"))
+        assertEquals("IP: 1.2.*.*:443 subnet 1.2.*.*/24", IpPrivacyMasker.mask("IP: 1.2.3.4:443 subnet 1.2.3.4/24"))
+        assertEquals("target=2001:db8:*:*", IpPrivacyMasker.mask("target=2001:db8:abcd::1", knownServerHost = "[2001:db8:abcd::1]"))
+
+        // Compressed IPv6 with 1 hextet before '::' must NEVER leak the host ID after '::'
+        val maskedShortV6 = IpPrivacyMasker.mask("Client 240e::1234 connected")
+        assertEquals("Client 240e:*:* connected", maskedShortV6)
+        assertFalse("Host ID 1234 leaked in compressed IPv6", maskedShortV6.contains("1234"))
+        assertEquals(maskedShortV6, IpPrivacyMasker.mask(maskedShortV6))
+    }
 }

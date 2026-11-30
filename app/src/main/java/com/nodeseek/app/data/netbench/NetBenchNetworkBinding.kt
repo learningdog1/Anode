@@ -33,7 +33,11 @@ import java.net.Socket
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 
@@ -274,6 +278,100 @@ internal fun OkHttpClient.Builder.bindToChannel(
 interface NetBenchNetworkBridge {
     fun inspectCurrentNetworks(): ResolvedNetworkBinding
     fun observeNetworkChanges(): Flow<Unit> = emptyFlow()
+
+    /** Releases any held OS network request leases (safe no-op by default). */
+    fun release() = Unit
+}
+
+/**
+ * Bounded single-slot lease holding at most one active `ConnectivityManager.requestNetwork`
+ * callback alive for [leaseTtlMs] so a newly brought-up non-default physical network (e.g.
+ * cellular while Wi-Fi/VPN is default) is NOT immediately torn down before callers bind sockets.
+ *
+ * Automatically unregisters on TTL expiration, replacement by a newer lease, or [releaseAll].
+ */
+internal class DirectNetworkRequestLease<T : Any>(
+    private val leaseTtlMs: Long = DEFAULT_LEASE_TTL_MS,
+    private val scheduler: ScheduledExecutorService = SHARED_LEASE_SCHEDULER,
+) {
+    private val lock = Any()
+    private var currentToken: T? = null
+    private var currentReleaseAction: ((T) -> Unit)? = null
+    private var currentGeneration: Long = 0L
+    private var pendingExpiry: ScheduledFuture<*>? = null
+
+    val isHeld: Boolean
+        get() = synchronized(lock) { currentToken != null }
+
+    fun acquire(token: T, onRelease: (T) -> Unit) {
+        val previousToRelease: Pair<T, (T) -> Unit>?
+        val generation: Long
+        synchronized(lock) {
+            pendingExpiry?.cancel(false)
+            pendingExpiry = null
+            previousToRelease = currentToken?.let { prev ->
+                currentReleaseAction?.let { action -> prev to action }
+            }
+            currentToken = token
+            currentReleaseAction = onRelease
+            generation = ++currentGeneration
+            if (leaseTtlMs > 0L) {
+                pendingExpiry = runCatching {
+                    scheduler.schedule(
+                        { releaseIfGenerationMatches(generation) },
+                        leaseTtlMs,
+                        TimeUnit.MILLISECONDS,
+                    )
+                }.getOrNull()
+            }
+        }
+        if (previousToRelease != null) {
+            runCatching { previousToRelease.second(previousToRelease.first) }
+        }
+    }
+
+    fun releaseAll() {
+        val toRelease: Pair<T, (T) -> Unit>?
+        synchronized(lock) {
+            pendingExpiry?.cancel(false)
+            pendingExpiry = null
+            currentGeneration++
+            toRelease = currentToken?.let { cur ->
+                currentReleaseAction?.let { action -> cur to action }
+            }
+            currentToken = null
+            currentReleaseAction = null
+        }
+        if (toRelease != null) {
+            runCatching { toRelease.second(toRelease.first) }
+        }
+    }
+
+    private fun releaseIfGenerationMatches(expectedGeneration: Long) {
+        val toRelease: Pair<T, (T) -> Unit>?
+        synchronized(lock) {
+            if (currentGeneration != expectedGeneration) return
+            pendingExpiry = null
+            toRelease = currentToken?.let { cur ->
+                currentReleaseAction?.let { action -> cur to action }
+            }
+            currentToken = null
+            currentReleaseAction = null
+        }
+        if (toRelease != null) {
+            runCatching { toRelease.second(toRelease.first) }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_LEASE_TTL_MS: Long = 20_000L
+
+        private val SHARED_LEASE_SCHEDULER: ScheduledExecutorService by lazy {
+            Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "NetBenchDirectNetLease").apply { isDaemon = true }
+            }
+        }
+    }
 }
 
 /**
@@ -352,6 +450,11 @@ class AndroidNetBenchNetworkBridge(
     private val trackedInterfaceNames = ConcurrentHashMap<Long, String>()
     private val cachedDirectEntries = ConcurrentHashMap<Long, CachedDirectEntry>()
     private val lastActiveProbeNanos = AtomicLong(0L)
+    private val directRequestLease = DirectNetworkRequestLease<ConnectivityManager.NetworkCallback>()
+
+    override fun release() {
+        directRequestLease.releaseAll()
+    }
 
     override fun inspectCurrentNetworks(): ResolvedNetworkBinding {
         val cm = connectivityManager ?: return SystemDefaultNetworkBridge.inspectCurrentNetworks()
@@ -583,6 +686,7 @@ class AndroidNetBenchNetworkBridge(
 
             var registeredListen = false
             var requestCallback: ConnectivityManager.NetworkCallback? = null
+            val activeRequestAvailable = AtomicBoolean(false)
             try {
                 registeredListen = runCatching {
                     cm.registerNetworkCallback(notVpnRequest, listenCallback, handler)
@@ -591,12 +695,30 @@ class AndroidNetBenchNetworkBridge(
                 if (!latch.await(110L, TimeUnit.MILLISECONDS)) {
                     val activeReqCallback = object : ConnectivityManager.NetworkCallback() {
                         override fun onAvailable(network: Network) {
+                            activeRequestAvailable.set(true)
                             trackedNetworks[network.networkHandle] = network
                             latch.countDown()
                         }
+
+                        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                            trackedNetworks[network.networkHandle] = network
+                            linkProperties.interfaceName?.trim()?.takeIf { it.isNotEmpty() }?.let { iface ->
+                                trackedInterfaceNames[network.networkHandle] = iface
+                            }
+                        }
+
+                        override fun onLost(network: Network) {
+                            val handle = network.networkHandle
+                            trackedNetworks.remove(handle)
+                            trackedInterfaceNames.remove(handle)
+                            cachedDirectEntries.remove(handle)
+                        }
                     }
                     val requested = runCatching {
-                        cm.requestNetwork(notVpnRequest, activeReqCallback, handler, 120)
+                        // Use ConnectivityManager's own ConnectivityThread (not our ephemeral
+                        // probe HandlerThread) so the leased callback remains valid after this
+                        // probe call returns and shuts down handlerThread.
+                        cm.requestNetwork(notVpnRequest, activeReqCallback, 120)
                     }.isSuccess
                     if (requested) {
                         requestCallback = activeReqCallback
@@ -611,8 +733,18 @@ class AndroidNetBenchNetworkBridge(
                 if (registeredListen) {
                     runCatching { cm.unregisterNetworkCallback(listenCallback) }
                 }
-                if (requestCallback != null) {
-                    runCatching { cm.unregisterNetworkCallback(requestCallback) }
+                val reqCb = requestCallback
+                if (reqCb != null) {
+                    if (activeRequestAvailable.get()) {
+                        // Keep the single brought-up physical network request alive under a bounded
+                        // lease so Android does not tear down the non-default interface right before
+                        // inspectCurrentNetworks() callers bind sockets to it.
+                        directRequestLease.acquire(reqCb) { leasedCb ->
+                            runCatching { cm.unregisterNetworkCallback(leasedCb) }
+                        }
+                    } else {
+                        runCatching { cm.unregisterNetworkCallback(reqCb) }
+                    }
                 }
             }
         } catch (_: Throwable) {

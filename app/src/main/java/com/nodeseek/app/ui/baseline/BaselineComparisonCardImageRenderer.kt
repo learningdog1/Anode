@@ -13,8 +13,9 @@ import com.nodeseek.app.domain.baseline.BaselineComparisonFormatter
 import com.nodeseek.app.domain.baseline.BaselineDiffReport
 import com.nodeseek.app.domain.baseline.BaselineOverallVerdict
 import com.nodeseek.app.domain.baseline.MetricTrend
-import com.nodeseek.app.domain.netbench.IpFamily
-import com.nodeseek.app.domain.netbench.NetBenchTargetParser
+import com.nodeseek.app.domain.baseline.RoutingShiftDiff
+import com.nodeseek.app.domain.baseline.StreamingChangeType
+import com.nodeseek.app.domain.netbench.IpOriginType
 import com.nodeseek.app.domain.valuation.VALUATION_ZONE_ID
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -67,11 +68,7 @@ object AndroidBaselineComparisonCardImageGenerator {
         maskTargetIp: Boolean,
     ): BaselineComparisonCardModel {
         val rawHost = diff.current.hostDisplay.ifBlank { diff.baseline.hostDisplay }
-        val safeHost = if (maskTargetIp && NetBenchTargetParser.detectIpFamily(rawHost) != IpFamily.UNKNOWN) {
-            NetBenchTargetParser.maskTargetIpLastSegment(rawHost)
-        } else {
-            rawHost
-        }
+        val safeHost = BaselineComparisonFormatter.maskDisplayHost(rawHost, maskTargetIp)
         val beforeDate = DATE_FORMATTER.format(
             Instant.ofEpochMilli(diff.baseline.capturedAtEpochMillis).atZone(VALUATION_ZONE_ID).toLocalDate(),
         )
@@ -99,20 +96,35 @@ object AndroidBaselineComparisonCardImageGenerator {
                 category = shift.directionLabel,
                 beforeText = shift.beforeRoute?.take(22) ?: "-",
                 afterText = shift.afterRoute?.take(22) ?: "-",
-                deltaText = when {
-                    shift.detourIntroduced -> "绕美"
-                    shift.backboneDowngraded -> "降级"
-                    shift.trend == MetricTrend.IMPROVED -> "升级"
-                    else -> "变化"
-                },
+                deltaText = formatRoutingShiftBadge(shift),
                 trend = shift.trend,
             )
         }
-        for (unlock in diff.streamingDiffs.filter { it.changeType.name != "UNCHANGED" }.take(3)) {
-            val trend = when (unlock.changeType.name) {
-                "GAINED_UNLOCK" -> MetricTrend.IMPROVED
-                "REGION_CHANGED" -> MetricTrend.DEGRADED_WARN
-                else -> MetricTrend.DEGRADED_SEVERE
+        if (diff.baseline.ipMetrics != null || diff.current.ipMetrics != null) {
+            val bOrigin = diff.baseline.ipMetrics?.originType
+            val aOrigin = diff.current.ipMetrics?.originType
+            val originTrend = when {
+                diff.ipOriginChanged && bOrigin == IpOriginType.NATIVE && aOrigin == IpOriginType.BROADCAST ->
+                    MetricTrend.DEGRADED_SEVERE
+                diff.ipOriginChanged -> MetricTrend.DEGRADED_WARN
+                else -> MetricTrend.UNCHANGED
+            }
+            rows += BaselineCardMetricRow(
+                category = "IP 原生/广播",
+                beforeText = bOrigin?.label ?: "-",
+                afterText = aOrigin?.label ?: "-",
+                deltaText = if (diff.ipOriginChanged) "属性变更" else "保持不变",
+                trend = originTrend,
+            )
+        }
+        for (unlock in diff.streamingDiffs.filter { it.changeType != StreamingChangeType.UNCHANGED }.take(3)) {
+            val trend = when (unlock.changeType) {
+                StreamingChangeType.GAINED_UNLOCK -> MetricTrend.IMPROVED
+                StreamingChangeType.REGION_CHANGED -> MetricTrend.DEGRADED_WARN
+                StreamingChangeType.LOST_UNLOCK,
+                StreamingChangeType.DOWNGRADED_TO_ORIGINALS,
+                -> MetricTrend.DEGRADED_SEVERE
+                StreamingChangeType.UNCHANGED -> MetricTrend.UNCHANGED
             }
             rows += BaselineCardMetricRow(
                 category = unlock.displayName,
@@ -365,6 +377,23 @@ object AndroidBaselineComparisonCardImageGenerator {
 
         // Footer
         emitText(model.footerText, contentLeft, y + 10f, 9.5f, palette.onSurfaceMuted)
+    }
+
+    internal fun formatRoutingShiftBadge(shift: RoutingShiftDiff): String = when {
+        shift.detourIntroduced -> if (
+            shift.shiftSummary.contains("美") ||
+            shift.shiftSummary.contains("US", ignoreCase = true)
+        ) {
+            "绕美"
+        } else {
+            "绕行"
+        }
+        shift.backboneDowngraded -> "降级"
+        shift.trend == MetricTrend.DEGRADED_SEVERE -> "劣化"
+        shift.trend == MetricTrend.DEGRADED_WARN -> "波动"
+        shift.trend == MetricTrend.IMPROVED -> "改善"
+        shift.trend == MetricTrend.UNCHANGED -> "稳定"
+        else -> "变化"
     }
 
     private data class CardColors(

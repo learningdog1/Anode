@@ -221,4 +221,36 @@ class BackboneRouteTaggerTest {
             assertFalse("Expected isNonPublicIp=false for $addr", BackboneRouteTagger.isNonPublicIp(addr))
         }
     }
+
+    @Test
+    fun `unwraps ipv4-mapped ipv6 in classifyHop enforces prefix boundaries and separates CMI from CMNET`() {
+        assertTrue(BackboneRouteTag.CN2_GIA in BackboneRouteTagger.classifyHop(ip = "::ffff:59.43.138.10"))
+        assertTrue(BackboneRouteTag.CU_9929 in BackboneRouteTagger.classifyHop(ip = "::ffff:218.105.2.5"))
+
+        // Non-digit boundary guards prevent substring false positives
+        assertFalse(
+            BackboneRouteTag.CU_9929 in BackboneRouteTagger.classifyHop(
+                ip = "203.0.113.10",
+                rdns = "node19929.example.com",
+            ),
+        )
+        assertFalse(
+            BackboneRouteTag.CN2_GIA in BackboneRouteTagger.classifyHop(
+                ip = "203.0.113.10",
+                rdns = "host-159.43.1.1.example.com",
+            ),
+        )
+        assertFalse(
+            BackboneRouteTag.CT_163 in BackboneRouteTagger.classifyHop(
+                ip = "203.0.113.10",
+                rdns = "host-1202.97.1.1.example.com",
+            ),
+        )
+
+        // 221.183.0.0/16 is CMI only, must NOT duplicate CMNET; 221.176.0.0/16 stays CMNET
+        val cmiTags = BackboneRouteTagger.classifyHop(ip = "221.183.55.1")
+        assertTrue(BackboneRouteTag.CMI in cmiTags)
+        assertFalse("221.183.* should not be doubly tagged as CMNET", BackboneRouteTag.CMNET in cmiTags)
+        assertTrue(BackboneRouteTag.CMNET in BackboneRouteTagger.classifyHop(ip = "221.176.10.1"))
+    }
 }

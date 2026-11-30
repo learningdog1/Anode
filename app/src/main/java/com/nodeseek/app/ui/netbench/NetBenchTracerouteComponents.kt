@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.AltRoute
 import androidx.compose.material.icons.rounded.Public
@@ -266,9 +267,11 @@ internal fun NetBenchTracerouteCard(
             } else {
                 0.2f
             }
+            val activeRound = (forwardProgress.completedRounds + 1)
+                .coerceIn(1, forwardProgress.totalRounds.coerceAtLeast(1))
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "正在追踪 Hop ${forwardProgress.currentHop}/${forwardProgress.maxHops} · 第 ${forwardProgress.completedRounds.coerceAtLeast(1)}/${forwardProgress.totalRounds} 轮",
+                    text = "正在追踪 Hop ${forwardProgress.currentHop}/${forwardProgress.maxHops} · 第 $activeRound/${forwardProgress.totalRounds} 轮",
                     style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -540,10 +543,13 @@ internal fun ReverseTraceHostKeyMismatchDialog(
     onDismiss: () -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
+    val formattedHost = mismatch.actualHostKey.host.let { host ->
+        if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+    }
     PulseAlertDialog(
         onDismissRequest = onDismiss,
         title = "反向回程 SSH 主机指纹变更",
-        message = "经由「${mismatch.serverAlias}」(${mismatch.actualHostKey.host}:${mismatch.actualHostKey.port}) 发起回程路由追踪时，检测到服务器主机密钥与本地 TOFU 记录不一致。",
+        message = "经由「${mismatch.serverAlias}」($formattedHost:${mismatch.actualHostKey.port}) 发起回程路由追踪时，检测到服务器主机密钥与本地 TOFU 记录不一致。",
         icon = Icons.Rounded.WarningAmber,
         tone = PulseDialogTone.DESTRUCTIVE,
         confirmText = "信任新指纹并继续",
@@ -559,17 +565,24 @@ internal fun ReverseTraceHostKeyMismatchDialog(
                 .border(0.8.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f), PulseArchitecturalShapes.CodeBlock)
                 .padding(10.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "已记录：${mismatch.expectedFingerprint}",
-                    style = NodePulseThemeTokens.extraTypography.codeLabel.copy(fontSize = 11.sp),
-                    color = ext.onCodeSurface,
-                )
-                Text(
-                    text = "当前：${mismatch.actualHostKey.fingerprintSha256}",
-                    style = NodePulseThemeTokens.extraTypography.codeLabel.copy(fontSize = 11.sp),
-                    color = MaterialTheme.colorScheme.error,
-                )
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "算法类型：${mismatch.actualHostKey.algorithm}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.onCodeMuted,
+                    )
+                    Text(
+                        text = "已记录：${mismatch.expectedFingerprint}",
+                        style = NodePulseThemeTokens.extraTypography.codeLabel.copy(fontSize = 11.sp),
+                        color = ext.onCodeSurface,
+                    )
+                    Text(
+                        text = "当前：${mismatch.actualHostKey.fingerprintSha256}",
+                        style = NodePulseThemeTokens.extraTypography.codeLabel.copy(fontSize = 11.sp),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         }
     }

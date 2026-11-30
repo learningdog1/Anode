@@ -88,6 +88,7 @@ data class SshSftpOpenFileState(
     val originalText: String,
     val editedText: String,
     val totalBytes: Long = 0L,
+    val readBytes: Long = totalBytes,
     val isTruncatedFromHead: Boolean = false,
     val isBinaryDetected: Boolean = false,
     val canEdit: Boolean = true,

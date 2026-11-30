@@ -127,7 +127,7 @@ class IpIntelligenceClient(
      * Queries target IP GeoIP/ASN + RIR WHOIS/RDAP concurrently and classifies Native vs Broadcast.
      */
     suspend fun lookupTargetIp(rawIp: String): IpIntelligenceReport = withContext(ioDispatcher) {
-        val cleanIp = rawIp.trim().removePrefix("[").removeSuffix("]")
+        val cleanIp = rawIp.trim().removePrefix("[").removeSuffix("]").substringBefore('%').trim()
         val family = NetBenchTargetParser.detectIpFamily(cleanIp)
 
         if (cleanIp.isEmpty()) {
@@ -537,12 +537,23 @@ class IpIntelligenceClient(
 
     private suspend fun fetchTargetWhoisWithFallback(ip: String): WhoisRirSnapshot? {
         val encoded = encodePathSegment(ip)
+        var bestPartialFallback: WhoisRirSnapshot? = null
+
+        fun recordPartial(snapshot: WhoisRirSnapshot) {
+            val hasUsefulMeta = !snapshot.rirAuthority.isNullOrBlank() ||
+                !snapshot.orgFallback.isNullOrBlank() ||
+                snapshot.isAnycastHint
+            if (hasUsefulMeta && bestPartialFallback == null) {
+                bestPartialFallback = snapshot
+            }
+        }
 
         // 1. RIPEstat WHOIS
         val ripeStatUrl = endpoints.ripeStatWhoisTemplate.replace("{ip}", encoded)
         fetchJsonText(ripeStatUrl)?.let { body ->
             parseRipeStatWhois(body)?.let { snapshot ->
                 if (snapshot.rirCountryCode != null) return snapshot
+                recordPartial(snapshot)
             }
         }
 
@@ -552,11 +563,12 @@ class IpIntelligenceClient(
             fetchJsonText(rdapUrl)?.let { body ->
                 parseRdapResponse(body)?.let { snapshot ->
                     if (snapshot.rirCountryCode != null) return snapshot
+                    recordPartial(snapshot)
                 }
             }
         }
 
-        return null
+        return bestPartialFallback
     }
 
     private fun parseIpWhoIs(rawJson: String, source: String): GeoAsnSnapshot? {

@@ -21,6 +21,11 @@ object BackboneRouteTagger {
         val downgradedCn2ToGt: Boolean = false,
     )
 
+    private val CN2_PREFIX_HINT_REGEX = Regex("""(?<!\d)59\.43\.""")
+    private val CN2_WORD_REGEX = Regex("""\bcn2\b""")
+    private val CU9929_WORD_REGEX = Regex("""(?<!\d)9929(?!\d)""")
+    private val CT163_PREFIX_HINT_REGEX = Regex("""(?<!\d)202\.97\.""")
+
     private val CMIN2_IPV4_CIDRS: List<Pair<Int, Int>> = listOf(
         cidr("223.119.26.0", 23),
         cidr("223.119.28.0", 23),
@@ -160,15 +165,16 @@ object BackboneRouteTagger {
         val orgLower = listOfNotNull(orgName, ispName).joinToString(" ").lowercase(Locale.US)
         val metaText = "$rdnsLower $orgLower".trim()
         val v4 = parseIpv4ToIntOrNull(cleanIp)
+            ?: NetBenchTargetParser.parseIpv6Hextets(cleanIp)?.let(::unwrapIpv4MappedToInt)
 
         val tags = LinkedHashSet<BackboneRouteTag>()
 
         // 1. China Telecom CN2 (GIA / GT)
         val explicitCn2Gt = "cn2 gt" in metaText || "cn2-gt" in metaText
         val is5943 = v4 != null && matchesCidr(v4, "59.43.0.0", 16)
-        val isCn2Meta = "59.43." in metaText || "ctgnet" in metaText ||
+        val isCn2Meta = CN2_PREFIX_HINT_REGEX.containsMatchIn(metaText) || "ctgnet" in metaText ||
             "china telecom next" in metaText ||
-            (Regex("""\bcn2\b""").containsMatchIn(metaText) && !explicitCn2Gt)
+            (CN2_WORD_REGEX.containsMatchIn(metaText) && !explicitCn2Gt)
         if (explicitCn2Gt) {
             tags += BackboneRouteTag.CN2_GT
         } else if (normAsn == "AS4809" || normAsn == "AS23764" || is5943 || isCn2Meta) {
@@ -180,7 +186,7 @@ object BackboneRouteTagger {
             matchesCidr(v4, "218.105.0.0", 16) ||
                 matchesCidr(v4, "210.51.0.0", 16)
             )
-        val is9929Meta = "as9929" in metaText || "9929" in rdnsLower || "cuii" in metaText ||
+        val is9929Meta = "as9929" in metaText || CU9929_WORD_REGEX.containsMatchIn(rdnsLower) || "cuii" in metaText ||
             "cncnet" in metaText || "unicom-a" in metaText || "china unicom industrial" in metaText
         val is10099As9929 = normAsn == "AS10099" && (is9929Prefix || is9929Meta)
         if (normAsn == "AS9929" || is10099As9929 || is9929Prefix || is9929Meta) {
@@ -229,7 +235,7 @@ object BackboneRouteTagger {
 
         // 7. China Telecom 163 Backbone
         val is163Prefix = v4 != null && matchesCidr(v4, "202.97.0.0", 16)
-        val is163Meta = "202.97." in metaText || "chinanet" in metaText || "china163" in metaText
+        val is163Meta = CT163_PREFIX_HINT_REGEX.containsMatchIn(metaText) || "chinanet" in metaText || "china163" in metaText
         if (normAsn == "AS4134" || is163Prefix || is163Meta) {
             if (BackboneRouteTag.CN2_GIA !in tags && BackboneRouteTag.CN2_GT !in tags) {
                 tags += BackboneRouteTag.CT_163
@@ -246,8 +252,10 @@ object BackboneRouteTagger {
             tags += BackboneRouteTag.CMI
         }
 
-        // 9. China Mobile CMNET (AS9808)
-        val isCmnetPrefix = v4 != null && matchesCidr(v4, "221.176.0.0", 13)
+        // 9. China Mobile CMNET (AS9808) — exclude 221.183.0.0/16 already classified as CMI
+        val isCmnetPrefix = v4 != null &&
+            matchesCidr(v4, "221.176.0.0", 13) &&
+            !matchesCidr(v4, "221.183.0.0", 16)
         val isCmnetMeta = "cmnet" in metaText || "china mobile communications" in orgLower
         if (BackboneRouteTag.CMIN2 !in tags && (normAsn == "AS9808" || isCmnetPrefix || isCmnetMeta)) {
             tags += BackboneRouteTag.CMNET

@@ -135,7 +135,7 @@ fun insertNetBenchMarkdownAtCursor(
  */
 internal class NetBenchQuickSheetViewModel(
     historyStore: NetBenchHistoryStore,
-    networkBridge: AndroidNetBenchNetworkBridge,
+    private val networkBridge: AndroidNetBenchNetworkBridge,
     imageHostRepository: ImageHostRepository?,
     settingsRepository: SettingsRepository?,
     sshVaultRepository: SshVaultRepository?,
@@ -161,6 +161,7 @@ internal class NetBenchQuickSheetViewModel(
 
     override fun onCleared() {
         controller.stopBenchmark(silent = true)
+        networkBridge.release()
         super.onCleared()
     }
 

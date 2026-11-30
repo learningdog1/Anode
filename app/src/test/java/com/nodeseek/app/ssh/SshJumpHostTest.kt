@@ -25,6 +25,7 @@ import com.nodeseek.app.ui.ssh.SshConnectionPhase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -890,6 +891,135 @@ class SshJumpHostTest {
                 prompt = arrayOf("请输入动态验证码: "),
                 echo = booleanArrayOf(false),
             ),
+        )
+    }
+
+    @Test
+    fun `lazy jumpHostId works for transient target without decrypting target and openSftpSession cancels cleanly`() = runTest {
+        val vaultFile = File(tempFolder.root, "strict_transient_vault_${System.nanoTime()}.json")
+        val strictCipher = object : com.nodeseek.app.domain.ssh.SecretCipher {
+            override fun encrypt(plaintext: String): String = "ENC:$plaintext"
+            override fun decrypt(ciphertext: String): String {
+                require(ciphertext.startsWith("ENC:")) { "Invalid ciphertext: $ciphertext" }
+                return ciphertext.removePrefix("ENC:")
+            }
+        }
+        val vault = SshServerVault(
+            vaultFile = vaultFile,
+            cipher = strictCipher,
+            ioDispatcher = testDispatcher,
+            clock = { 1_750_000_000_000L },
+        )
+        val bastion = vault.saveServer(
+            SshServerDraft(
+                id = "hop-strict",
+                alias = "StrictBastion",
+                host = "198.51.100.1",
+                port = 22,
+                username = "root",
+                secret = "pw-bastion",
+            ),
+        )
+
+        // 1. Transient target (serverId = null, not saved in vault) must resolve jump hops without calling decryptCredentials(target)
+        val seenSpecs = Collections.synchronizedList(mutableListOf<SshHopEndpointSpec>())
+        val okConnector = SshSessionConnector { spec ->
+            seenSpecs += spec
+            object : ManagedSshSession {
+                override val lastTunnelError: String? = null
+                override fun connect(connectTimeoutMillis: Int): HostKeyVerificationResult? = null
+                override fun setPortForwardingL(
+                    bindAddress: String,
+                    localPort: Int,
+                    targetHost: String,
+                    targetPort: Int,
+                    connectTimeoutMillis: Int,
+                ): Int = 53001
+                override fun delPortForwardingL(bindAddress: String, localPort: Int) = Unit
+                override fun openExecChannel(): ManagedExecChannel = object : ManagedExecChannel {
+                    override val inputStream: InputStream = ByteArrayInputStream("ok\n".toByteArray())
+                    override val isClosed: Boolean = true
+                    override val exitStatus: Int = 0
+                    override fun connect(connectTimeoutMillis: Int) = Unit
+                    override fun disconnect() = Unit
+                }
+                override fun disconnect() = Unit
+            }
+        }
+        // Cold vault reload (deferInitialLoad=true) tests ensureLoaded() before lazy resolution
+        val coldVault = SshServerVault(
+            vaultFile = vaultFile,
+            cipher = strictCipher,
+            ioDispatcher = testDispatcher,
+            deferInitialLoad = true,
+        )
+        val transport = JSchSshTransport(testDispatcher, coldVault, okConnector)
+        val transientRequest = com.nodeseek.app.domain.ssh.SshConnectionRequest(
+            host = "10.0.0.42",
+            port = 22,
+            username = "root",
+            authMethod = SshAuthMethod.PASSWORD,
+            secret = "pw-transient",
+            serverId = null,
+            alias = "TransientTarget",
+            jumpHostId = bastion.id,
+            jumpHosts = emptyList(),
+        )
+        val events = transport.execute(transientRequest, "id").toList()
+        assertTrue(events.any { it is SshStreamEvent.Completed && it.exitCode == 0 })
+        assertEquals(2, seenSpecs.size)
+        assertEquals("pw-bastion", seenSpecs[0].secret)
+        assertEquals("pw-transient", seenSpecs[1].secret)
+
+        // 2. Cancelling openSftpSession mid-connect disconnects blocked target and tears down jump hop in reverse order
+        val teardownLog = Collections.synchronizedList(mutableListOf<String>())
+        val targetConnectEntered = java.util.concurrent.CountDownLatch(1)
+        val targetConnectInterrupted = java.util.concurrent.CountDownLatch(1)
+        val blockingConnector = SshSessionConnector { spec ->
+            object : ManagedSshSession {
+                override val lastTunnelError: String? = null
+                override fun connect(connectTimeoutMillis: Int): HostKeyVerificationResult? {
+                    if (spec.logicalHost == "10.0.0.42") {
+                        targetConnectEntered.countDown()
+                        targetConnectInterrupted.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        throw java.io.IOException("Session disconnected during cancel")
+                    }
+                    return null
+                }
+                override fun setPortForwardingL(
+                    bindAddress: String,
+                    localPort: Int,
+                    targetHost: String,
+                    targetPort: Int,
+                    connectTimeoutMillis: Int,
+                ): Int = 54001
+                override fun delPortForwardingL(bindAddress: String, localPort: Int) {
+                    teardownLog += "delForward:${spec.logicalHost}:$localPort"
+                }
+                override fun openExecChannel(): ManagedExecChannel = error("unused")
+                override fun disconnect() {
+                    teardownLog += "disconnect:${spec.logicalHost}"
+                    if (spec.logicalHost == "10.0.0.42") {
+                        targetConnectInterrupted.countDown()
+                    }
+                }
+            }
+        }
+        val cancelTransport = JSchSshTransport(Dispatchers.IO, coldVault, blockingConnector)
+        val job = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            runCatching { cancelTransport.openSftpSession(transientRequest) }
+        }
+        assertTrue(targetConnectEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        job.cancel()
+        job.join()
+
+        assertEquals(
+            listOf(
+                "disconnect:10.0.0.42",
+                "delForward:198.51.100.1:54001",
+                "disconnect:198.51.100.1",
+            ),
+            teardownLog,
         )
     }
 }

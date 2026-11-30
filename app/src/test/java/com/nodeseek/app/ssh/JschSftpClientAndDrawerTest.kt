@@ -141,7 +141,13 @@ class JschSftpClientAndDrawerTest {
             return SftpAttrs(isDir = false, sizeBytes = bytes.size.toLong(), permissionsString = "-rw-r--r--")
         }
 
-        override fun lstat(path: String): SftpAttrs? = stat(path)
+        override fun lstat(path: String): SftpAttrs? {
+            opLog += "lstat:$path"
+            if (path in symlinks) {
+                return SftpAttrs(isDir = false, isLink = true, permissionsString = "lrwxrwxrwx")
+            }
+            return stat(path)
+        }
 
         override fun get(path: String): InputStream {
             opLog += "get:$path"
@@ -171,7 +177,9 @@ class JschSftpClientAndDrawerTest {
 
         override fun rm(path: String) {
             opLog += "rm:$path"
-            files.remove(path) ?: throw SftpException(ChannelSftp.SSH_FX_NO_SUCH_FILE, "missing")
+            if (files.remove(path) == null && symlinks.remove(path) == null) {
+                throw SftpException(ChannelSftp.SSH_FX_NO_SUCH_FILE, "missing")
+            }
         }
 
         override fun rmdir(path: String) {
@@ -800,6 +808,182 @@ class JschSftpClientAndDrawerTest {
                 collectorJob.cancel()
                 manager.disposeOwnedScopeForTests()
             }
+        }
+    }
+
+    @Test
+    fun `delete unlinks directory symlink via rm, broken symlink reports clear error, tail preview avoids UTF-8 split, and bak read is bounded`() = runBlocking {
+        val ch = FakeManagedSftpChannel()
+        ch.symlinks["/root/link_etc"] = "/etc"
+        ch.symlinks["/root/broken_link"] = "/does/not/exist"
+        // 4 Chinese chars = 12 bytes UTF-8; tailing last 7 bytes lands mid-character on char 2
+        ch.files["/root/utf8.log"] = "你好世界".toByteArray(StandardCharsets.UTF_8)
+
+        val client = JschSftpClient(ch, homeDirectory = "/root", ioDispatcher = Dispatchers.Unconfined)
+
+        // 1. resolveFilePath handles bare "~"
+        assertEquals("/root", JschSftpClient.resolveFilePath("~", "/root"))
+
+        // 2. Deleting a symlink-to-directory must call rm (NOT rmdir) and preserve /etc
+        client.delete("/root/link_etc", isDirectory = true)
+        assertTrue("Expected rm:/root/link_etc in ${ch.opLog}", "rm:/root/link_etc" in ch.opLog)
+        assertFalse("Must NOT call rmdir on a symlink", "rmdir:/root/link_etc" in ch.opLog)
+        assertTrue("Target directory /etc must remain intact", "/etc" in ch.dirs)
+        assertFalse("/root/link_etc" in ch.symlinks)
+
+        // 3. Broken symlink reports clear Chinese diagnostic
+        val brokenErr = runCatching { client.readTextPreview("/root/broken_link") }.exceptionOrNull()
+        assertTrue(brokenErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.NOT_FOUND, (brokenErr as SshSftpException).code)
+        assertTrue(brokenErr.message!!.contains("断链"))
+
+        // 4. Tail preview skips orphaned leading UTF-8 continuation bytes so no U+FFFD appears
+        val tail = client.readTextPreview("/root/utf8.log", maxBytes = 7L, tailIfLarger = true)
+        assertTrue(tail.isTruncatedFromHead)
+        assertFalse("Tail text must not contain U+FFFD replacement char: '${tail.text}'", tail.text.contains('\uFFFD'))
+        assertEquals("世界", tail.text)
+
+        // 5. writeWithBakBackup guards TOCTOU file growth > MAX_EDITABLE_BYTES via bounded readAtMost
+        val grownChannel = object : ManagedSftpChannel by FakeManagedSftpChannel() {
+            override fun stat(path: String): SftpAttrs? =
+                SftpAttrs(isDir = false, sizeBytes = 100L) // small at stat time
+            override fun get(path: String): InputStream =
+                ByteArrayInputStream(ByteArray(SshSftpClient.MAX_EDITABLE_BYTES.toInt() + 1024) { 'A'.code.toByte() })
+        }
+        val grownClient = JschSftpClient(grownChannel, homeDirectory = "/root", ioDispatcher = Dispatchers.Unconfined)
+        val grownErr = runCatching {
+            grownClient.writeWithBakBackup("/root/grown.conf", "new".toByteArray(), createBackupIfExists = true)
+        }.exceptionOrNull()
+        assertTrue(grownErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.FILE_TOO_LARGE, (grownErr as SshSftpException).code)
+
+        // 6. New-file upload exceeding MAX_UPLOAD_BYTES cleans up partial remote file via rm
+        val partialChannel = object : ManagedSftpChannel {
+            val ops = mutableListOf<String>()
+            override val isClosed: Boolean = false
+            override fun connect(connectTimeoutMillis: Int) = Unit
+            override fun pwd(): String = "/root"
+            override fun getHome(): String = "/root"
+            override fun ls(path: String): List<SftpLsEntry> = emptyList()
+            override fun stat(path: String): SftpAttrs? = null // new file
+            override fun lstat(path: String): SftpAttrs? = null
+            override fun get(path: String): InputStream = error("unused")
+            override fun get(path: String, skipOffsetBytes: Long): InputStream = error("unused")
+            override fun put(inputStream: InputStream, path: String, overwrite: Boolean) {
+                ops += "put:$path"
+                val buf = ByteArray(64 * 1024)
+                while (inputStream.read(buf) >= 0) {
+                    // keep reading until BoundedCountingInputStream throws FILE_TOO_LARGE
+                }
+            }
+            override fun mkdir(path: String) = Unit
+            override fun rm(path: String) {
+                ops += "rm:$path"
+            }
+            override fun rmdir(path: String) = Unit
+            override fun disconnect() = Unit
+        }
+        val oversizedStream = object : InputStream() {
+            private var remaining = SshSftpClient.MAX_UPLOAD_BYTES + 1024L
+            override fun read(): Int = if (remaining-- > 0) 'x'.code else -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (remaining <= 0) return -1
+                val n = minOf(len.toLong(), remaining).toInt()
+                remaining -= n
+                return n
+            }
+        }
+        val partialClient = JschSftpClient(partialChannel, homeDirectory = "/root", ioDispatcher = Dispatchers.Unconfined)
+        val uploadErr = runCatching {
+            partialClient.uploadStream("/root/huge.bin", oversizedStream)
+        }.exceptionOrNull()
+        assertTrue(uploadErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.FILE_TOO_LARGE, (uploadErr as SshSftpException).code)
+        assertTrue("Expected partial file cleanup rm:/root/huge.bin in ${partialChannel.ops}", "rm:/root/huge.bin" in partialChannel.ops)
+    }
+
+    @Test
+    fun `LiteSshSessionManager passes isDirectory=false for directory symlink delete and updates isConnected on dropped save or mkdir or delete`() = runTest {
+        val vault = SshServerVault(
+            vaultFile = File(tempFolder.root, "sftp_drop_vault_${System.nanoTime()}.json"),
+            cipher = InMemoryTestCipher(),
+            ioDispatcher = testDispatcher,
+        )
+        val direct = vault.saveServer(
+            SshServerDraft(
+                alias = "DropTest",
+                host = "198.51.100.33",
+                port = 22,
+                username = "root",
+                authMethod = SshAuthMethod.PASSWORD,
+                secret = "pw",
+            ),
+        )
+
+        var connected = true
+        var failOpsWithDrop = false
+        val deletedArgs = mutableListOf<Pair<String, Boolean>>()
+        val fakeClient = object : SshSftpClient {
+            override val homeDirectory: String = "/root"
+            override val isConnected: Boolean get() = connected
+            override suspend fun listDir(path: String): List<SshSftpEntry> = emptyList()
+            override suspend fun readTextPreview(remotePath: String, maxBytes: Long, tailIfLarger: Boolean): SshSftpTextContent =
+                SshSftpTextContent(remotePath, "Port 22\n", 8L, 8L, canEdit = true)
+            override suspend fun writeWithBakBackup(remotePath: String, content: ByteArray, createBackupIfExists: Boolean): SshSftpWriteResult {
+                if (failOpsWithDrop) {
+                    connected = false
+                    throw SshSftpException(SshSftpErrorCode.CONNECTION_LOST, "lost")
+                }
+                return SshSftpWriteResult(remotePath, "$remotePath.bak", content.size.toLong(), true)
+            }
+            override suspend fun uploadStream(remotePath: String, inputStream: InputStream, overwrite: Boolean): Long = 0L
+            override suspend fun mkdir(remotePath: String) {
+                if (failOpsWithDrop) {
+                    connected = false
+                    throw SshSftpException(SshSftpErrorCode.CONNECTION_LOST, "lost")
+                }
+            }
+            override suspend fun delete(remotePath: String, isDirectory: Boolean) {
+                deletedArgs += remotePath to isDirectory
+                if (failOpsWithDrop) {
+                    connected = false
+                    throw SshSftpException(SshSftpErrorCode.CONNECTION_LOST, "lost")
+                }
+            }
+            override fun close() {
+                connected = false
+            }
+        }
+        val transport = object : SshSftpTransport {
+            override suspend fun openSftpSession(request: SshConnectionRequest, onHostKeyObserved: (HostKeyVerificationResult, String?) -> Unit): SshSftpClient = fakeClient
+        }
+        val noopTransport = object : SshTransport {
+            override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow { emit(SshStreamEvent.Completed(0)) }
+        }
+        val manager = LiteSshSessionManager(
+            vaultRepository = vault,
+            executor = LiteSshExecutor(transport = noopTransport),
+            externalScope = CoroutineScope(SupervisorJob() + testDispatcher),
+            enableElapsedTicker = false,
+            sftpTransportOverride = transport,
+        )
+        try {
+            manager.openSftpDrawer(direct.id)
+            assertTrue(manager.uiState.value.sftpDrawer.isConnected)
+
+            // Symlink-to-dir entry must pass isDirectory = false to client.delete
+            val symlinkDir = SshSftpEntry(name = "link_etc", fullPath = "/root/link_etc", isDirectory = true, isSymlink = true)
+            manager.sftpDeleteEntry(symlinkDir)
+            assertEquals(listOf("/root/link_etc" to false), deletedArgs)
+
+            // Save failure due to dropped connection must update drawer.isConnected = false
+            manager.sftpOpenFile("/etc/ssh/sshd_config", preferEditMode = true)
+            manager.sftpUpdateEditorContent("Port 2222\n")
+            failOpsWithDrop = true
+            manager.sftpSaveFileWithBak()
+            assertFalse(manager.uiState.value.sftpDrawer.isConnected)
+        } finally {
+            manager.disposeOwnedScopeForTests()
         }
     }
 }

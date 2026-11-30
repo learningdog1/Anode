@@ -368,4 +368,71 @@ class NetBenchReportFormatterTest {
         assertFalse(md.contains("AS4837"))
         assertFalse(md.contains("123.125.10.20"))
     }
+
+    @Test
+    fun `sanitizer scrubs underscore PTRs and reverseTraceroute targetInput while preserving version strings`() {
+        val target = ResolvedTarget("203.0.113.42", "203.0.113.42", IpFamily.IPV4)
+        val report = NetBenchReport(
+            targetInput = "203.0.113.42",
+            resolvedTarget = target,
+            clientNetwork = ClientNetworkInfo(
+                carrier = ClientCarrier.CHINA_TELECOM,
+                carrierDisplayName = "中国电信",
+                ipFamily = IpFamily.IPV4,
+                maskedIp = "180.168.*.*",
+                rawIp = "180.168.12.88",
+            ),
+            ipIntelligence = IpIntelligenceReport(
+                ip = "203.0.113.42",
+                ipFamily = IpFamily.IPV4,
+                countryCode = "JP",
+                countryName = "Japan",
+                regionName = "Tokyo",
+                cityName = "Tokyo",
+                asn = "AS2497",
+                orgName = "ptr-203_0_113_42.isp.jp / client-180_168_12_88.sh.ct",
+                ispName = "IIJ",
+                usageType = IpUsageType.HOSTING_DATACENTER,
+                originType = IpOriginType.NATIVE,
+                rirCountryCode = "JP",
+                rirAuthority = "APNIC",
+                originEvidence = "OpenSSL 3.0.13.1 kernel 5.15.0.105-generic",
+            ),
+            reverseTraceroute = com.nodeseek.app.domain.netbench.TracerouteSummary(
+                direction = com.nodeseek.app.domain.netbench.TracerouteDirection.REVERSE,
+                targetInput = "180.168.12.88",
+                targetIp = "180.168.12.88",
+                hops = listOf(
+                    com.nodeseek.app.domain.netbench.TracerouteHop(
+                        hopNumber = 1,
+                        ip = "59.43.138.1",
+                        hostname = "gw-180_168_12_88.ct.cn",
+                        sent = 3,
+                        received = 3,
+                        avgMs = 15.0,
+                    ),
+                ),
+                reachedTarget = false,
+                totalHops = 1,
+            ),
+        )
+
+        val md = NetBenchMarkdownFormatter.format(
+            report = report,
+            options = NetBenchMarkdownOptions(
+                style = NetBenchMarkdownStyle.FULL_TABLE,
+                maskTargetIp = true,
+                includeClientNetwork = true,
+            ),
+        )
+        assertFalse("Underscore target PTR leaked:\n$md", md.contains("203_0_113_42"))
+        assertFalse("Underscore client PTR leaked:\n$md", md.contains("180_168_12_88"))
+        assertFalse("Raw client IP leaked:\n$md", md.contains("180.168.12.88"))
+        assertEquals(
+            "OpenSSL 3.0.13.1 kernel 5.15.0.105-generic ip=203.0.113.*",
+            NetBenchReportSanitizer.maskAnyRemainingIpLiterals(
+                "OpenSSL 3.0.13.1 kernel 5.15.0.105-generic ip=203.0.113.42",
+            ),
+        )
+    }
 }

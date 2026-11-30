@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -72,6 +73,7 @@ import com.nodeseek.app.domain.ssh.SshFormattedPost
 import com.nodeseek.app.domain.ssh.SshVaultRepository
 import com.nodeseek.app.ui.components.AnsiAndCodeFormatter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseAccentPill
@@ -383,6 +385,14 @@ fun SshQuickInsertSheet(
                     }
                 }
 
+                var copiedJustNow by remember { mutableStateOf(false) }
+                LaunchedEffect(copiedJustNow) {
+                    if (copiedJustNow) {
+                        delay(2_000L)
+                        copiedJustNow = false
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -390,14 +400,21 @@ fun SshQuickInsertSheet(
                     OutlinedButton(
                         enabled = currentFormattedPost != null,
                         onClick = {
-                            currentFormattedPost?.let { copyTextToClipboard(context, it.markdownContent) }
+                            currentFormattedPost?.let {
+                                copyTextToClipboard(context, it.markdownContent)
+                                copiedJustNow = true
+                            }
                         },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(
+                            imageVector = if (copiedJustNow) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = "复制",
+                            text = if (copiedJustNow) "已复制" else "复制",
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,

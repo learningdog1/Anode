@@ -424,4 +424,34 @@ class ReverseTracerouteCodecAndSshTest {
         assertEquals("gw.example.cn", mtrSummary.hops[1].hostname)
         assertTrue(mtrSummary.reachedTarget)
     }
+
+    @Test
+    fun `extracts MTR ASN, traceroute rDNS hostnames, and normalizes bracketed zoned targetIp`() {
+        val mtrWithAsn = """
+            __ANODE_RTRACE_TOOL__=mtr
+            HOST: vps                         Loss%   Snt   Last   Avg  Best  Wrst StDev
+              1.|-- AS4809 59.43.138.1         0.0%     5   1.2   1.3   1.1   1.5   0.1
+              2.|-- AS???  10.0.0.1            0.0%     5   2.0   2.1   1.9   2.3   0.1
+              3.|-- AS4134 2408:8207::1        0.0%     5  40.0  41.0  39.5  42.0   0.5
+        """.trimIndent()
+        val mtrSummary = ReverseTracerouteCodec.parseOutput(mtrWithAsn, targetIp = "[2408:8207::1%rmnet0]")
+        assertEquals("AS4809", mtrSummary.hops[0].asn)
+        assertEquals(null, mtrSummary.hops[1].asn)
+        assertEquals("AS4134", mtrSummary.hops[2].asn)
+        assertTrue("Bracketed/zoned targetIp should match hop IP", mtrSummary.reachedTarget)
+
+        val trWithRdns = """
+            __ANODE_RTRACE_TOOL__=traceroute
+            traceroute to 114.240.88.123 (114.240.88.123), 25 hops max
+             1  tky001bb01.iij.net (203.0.113.5)  1.23 ms  1.45 ms  1.30 ms
+             2  client-edge.example.cn (114.240.88.123)  42.1 ms  43.0 ms  41.8 ms
+        """.trimIndent()
+        val trSummary = ReverseTracerouteCodec.parseOutput(trWithRdns, targetIp = "114.240.88.123")
+        assertEquals(2, trSummary.totalHops)
+        assertEquals("tky001bb01.iij.net", trSummary.hops[0].hostname)
+        assertEquals("203.0.113.5", trSummary.hops[0].ip)
+        assertTrue("rDNS hostname should enable IIJ backbone detection", BackboneRouteTag.IIJ in trSummary.hops[0].backboneTags)
+        assertEquals("client-edge.example.cn", trSummary.hops[1].hostname)
+        assertTrue(trSummary.reachedTarget)
+    }
 }

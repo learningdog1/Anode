@@ -1,5 +1,6 @@
 package com.nodeseek.app.netbench
 
+import com.nodeseek.app.data.netbench.DirectNetworkRequestLease
 import com.nodeseek.app.domain.netbench.DirectBindFailureReason
 import com.nodeseek.app.domain.netbench.IpClassificationEngine
 import com.nodeseek.app.domain.netbench.NetBenchNetworkSelector
@@ -395,5 +396,36 @@ class NetBenchNetworkSelectionTest {
             SuspectResolvedIpKind.NONE,
             NetBenchTargetParser.classifySuspectIp("::1", targetHost = "dev.localhost", checkLoopbackForPublicHost = true),
         )
+    }
+
+    @Test
+    fun `DirectNetworkRequestLease keeps requested physical network alive until replacement TTL or releaseAll`() {
+        val released = mutableListOf<String>()
+        val lease = DirectNetworkRequestLease<String>(leaseTtlMs = 10_000L)
+
+        // Acquire lease 1 -> must NOT be released immediately
+        lease.acquire("cb-1") { token -> released += token }
+        assertTrue(lease.isHeld)
+        assertTrue(released.isEmpty())
+
+        // Acquiring lease 2 replaces and releases lease 1 cleanly
+        lease.acquire("cb-2") { token -> released += token }
+        assertEquals(listOf("cb-1"), released)
+
+        // releaseAll releases lease 2 once and is idempotent on repeat calls
+        lease.releaseAll()
+        lease.releaseAll()
+        assertFalse(lease.isHeld)
+        assertEquals(listOf("cb-1", "cb-2"), released)
+
+        // Short TTL auto-releases without manual intervention
+        val ttlReleased = java.util.concurrent.CountDownLatch(1)
+        val shortLease = DirectNetworkRequestLease<String>(leaseTtlMs = 60L)
+        shortLease.acquire("cb-ttl") { ttlReleased.countDown() }
+        assertTrue(
+            "Expected short TTL lease to auto-release",
+            ttlReleased.await(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS),
+        )
+        shortLease.releaseAll()
     }
 }

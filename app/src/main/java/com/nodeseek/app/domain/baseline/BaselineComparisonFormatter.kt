@@ -131,17 +131,13 @@ object BaselineComparisonFormatter {
         val trimmed = rawHost.trim()
         if (trimmed.isEmpty()) return rawHost
         val parsed = NetBenchTargetParser.parse(trimmed)
-        if (parsed != null && parsed.isLiteralIp) {
-            val masked = NetBenchTargetParser.maskTargetIpLastSegment(parsed.host)
-            val port = parsed.explicitPort
-            return if (port != null) {
-                if (parsed.literalFamily == com.nodeseek.app.domain.netbench.IpFamily.IPV6) {
-                    "[$masked]:$port"
-                } else {
-                    "$masked:$port"
-                }
-            } else {
-                masked
+        if (parsed != null) {
+            if (parsed.isLiteralIp) {
+                // Hide explicit port alongside IP when target privacy masking is enabled.
+                return NetBenchTargetParser.maskTargetIpLastSegment(parsed.host)
+            }
+            if (parsed.explicitPort != null) {
+                return parsed.host
             }
         }
         return if (NetBenchTargetParser.detectIpFamily(trimmed) != com.nodeseek.app.domain.netbench.IpFamily.UNKNOWN) {
@@ -166,8 +162,16 @@ object BaselineComparisonFormatter {
             }
             if (extractedIp != null) {
                 val masked = NetBenchTargetParser.maskTargetIpLastSegment(extractedIp)
-                for (form in NetBenchTargetParser.allCanonicalIpForms(extractedIp)) {
-                    out = out.replace(form, masked, ignoreCase = true)
+                val isIpv6 = NetBenchTargetParser.detectIpFamily(extractedIp) == com.nodeseek.app.domain.netbench.IpFamily.IPV6
+                val forms = NetBenchTargetParser.allCanonicalIpForms(extractedIp)
+                    .sortedByDescending { it.length }
+                for (form in forms) {
+                    out = replaceIpLiteralBoundarySafe(
+                        text = out,
+                        needle = form,
+                        replacement = masked,
+                        isIpv6 = isIpv6,
+                    )
                 }
             }
         }
@@ -175,6 +179,81 @@ object BaselineComparisonFormatter {
         out = NetBenchReportSanitizer.maskAnyRemainingIpLiterals(out)
         return out
     }
+
+    private fun replaceIpLiteralBoundarySafe(
+        text: String,
+        needle: String,
+        replacement: String,
+        isIpv6: Boolean,
+    ): String {
+        if (needle.isEmpty() || text.length < needle.length) return text
+        val sb = StringBuilder(text.length)
+        var cursor = 0
+        while (cursor < text.length) {
+            val matchStart = text.indexOf(needle, startIndex = cursor, ignoreCase = true)
+            if (matchStart < 0) {
+                sb.append(text, cursor, text.length)
+                break
+            }
+            val matchEnd = matchStart + needle.length
+            val prev = if (matchStart > 0) text[matchStart - 1] else null
+            val next = if (matchEnd < text.length) text[matchEnd] else null
+
+            val leftOk = if (isIpv6) {
+                prev == null || !(isAsciiHex(prev) || prev == ':')
+            } else {
+                prev == null || !(isAsciiAlnum(prev) || prev == '.')
+            }
+            val rightOk = if (isIpv6) {
+                next == null || !(isAsciiHex(next) || next == ':' || next == '.')
+            } else {
+                next == null || !(isAsciiAlnum(next) || next == '.')
+            }
+
+            if (!leftOk || !rightOk) {
+                sb.append(text, cursor, matchStart + 1)
+                cursor = matchStart + 1
+                continue
+            }
+
+            // Strip brackets and optional explicit :port immediately attached to the matched IP.
+            var replaceStart = matchStart
+            var replaceEnd = matchEnd
+            if (isIpv6 && prev == '[' && next == ']') {
+                replaceStart = matchStart - 1
+                replaceEnd = matchEnd + 1
+                replaceEnd = consumeOptionalPortSuffix(text, replaceEnd)
+            } else if (!isIpv6) {
+                replaceEnd = consumeOptionalPortSuffix(text, replaceEnd)
+            }
+
+            sb.append(text, cursor, replaceStart)
+            sb.append(replacement)
+            cursor = replaceEnd
+        }
+        return sb.toString()
+    }
+
+    private fun consumeOptionalPortSuffix(text: String, index: Int): Int {
+        if (index >= text.length || text[index] != ':') return index
+        var p = index + 1
+        while (p < text.length && text[p] in '0'..'9' && (p - (index + 1)) <= 5) {
+            p++
+        }
+        val digitsLen = p - (index + 1)
+        if (digitsLen !in 1..5) return index
+        val portNum = text.substring(index + 1, p).toIntOrNull() ?: return index
+        if (portNum !in 1..65535) return index
+        val after = if (p < text.length) text[p] else null
+        if (after != null && (isAsciiAlnum(after) || after == '.' || after == ':')) return index
+        return p
+    }
+
+    private fun isAsciiHex(c: Char): Boolean =
+        c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
+
+    private fun isAsciiAlnum(c: Char): Boolean =
+        c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z'
 
     private fun formatDate(epochMillis: Long): String =
         DATE_FORMATTER.format(Instant.ofEpochMilli(epochMillis).atZone(VALUATION_ZONE_ID).toLocalDate())

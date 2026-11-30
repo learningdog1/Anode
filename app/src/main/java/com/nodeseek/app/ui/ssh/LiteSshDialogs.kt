@@ -28,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.AltRoute
@@ -844,54 +845,59 @@ internal fun HostKeyMismatchWarningDialog(
     onTrustAndContinue: () -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
+    val formattedHost = prompt.actualHostKey.host.let { host ->
+        if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+    }
 
     PulseAlertDialog(
         onDismissRequest = onDismiss,
         title = "主机密钥指纹已变更",
-        message = "连接「${prompt.serverAlias}」(${prompt.actualHostKey.host}:${prompt.actualHostKey.port}) 时检测到服务器主机密钥与本地记录不一致。如果你刚刚重装过系统可选择信任新指纹；否则可能存在中间人攻击风险，请立即取消。",
+        message = "连接「${prompt.serverAlias}」($formattedHost:${prompt.actualHostKey.port}) 时检测到服务器主机密钥与本地记录不一致。如果你刚刚重装过系统可选择信任新指纹；否则可能存在中间人攻击风险，请立即取消。",
         icon = Icons.Rounded.WarningAmber,
         tone = PulseDialogTone.DESTRUCTIVE,
         confirmText = "信任新指纹并继续",
         onConfirm = onTrustAndContinue,
         dismissText = "取消连接",
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(PulseArchitecturalShapes.CodeBlock)
-                .background(ext.codeSurface)
-                .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f), PulseArchitecturalShapes.CodeBlock)
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "算法类型：${prompt.actualHostKey.algorithm}",
-                style = MaterialTheme.typography.labelSmall,
-                color = ext.onCodeMuted,
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        SelectionContainer {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(PulseArchitecturalShapes.CodeBlock)
+                    .background(ext.codeSurface)
+                    .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f), PulseArchitecturalShapes.CodeBlock)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
-                    text = "已记录指纹 (TOFU)",
+                    text = "算法类型：${prompt.actualHostKey.algorithm}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = ext.onCodeSurface,
+                    color = ext.onCodeMuted,
                 )
-                Text(
-                    text = prompt.expectedFingerprint,
-                    style = NodePulseThemeTokens.extraTypography.codeLabel.copy(fontSize = 11.sp),
-                    color = ext.onCodeSurface,
-                )
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "当前服务器指纹",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                Text(
-                    text = prompt.actualHostKey.fingerprintSha256,
-                    style = NodePulseThemeTokens.extraTypography.codeLabel.copy(fontSize = 11.sp),
-                    color = MaterialTheme.colorScheme.error,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "已记录指纹 (TOFU)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.onCodeSurface,
+                    )
+                    Text(
+                        text = prompt.expectedFingerprint,
+                        style = NodePulseThemeTokens.extraTypography.codeLabel.copy(fontSize = 11.sp),
+                        color = ext.onCodeSurface,
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "当前服务器指纹",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Text(
+                        text = prompt.actualHostKey.fingerprintSha256,
+                        style = NodePulseThemeTokens.extraTypography.codeLabel.copy(fontSize = 11.sp),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         }
     }

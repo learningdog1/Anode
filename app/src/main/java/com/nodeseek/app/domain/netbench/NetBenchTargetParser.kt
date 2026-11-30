@@ -61,18 +61,20 @@ object NetBenchTargetParser {
         if (schemeMatch != null) {
             scheme = schemeMatch.groupValues[1].lowercase()
             working = schemeMatch.groupValues[2]
+        } else if (working.startsWith("//")) {
+            working = working.substring(2)
         }
 
-        // Strip userinfo if present (user:pass@host)
-        val atIndex = working.indexOf('@')
-        if (atIndex >= 0 && working.substring(0, atIndex).none { it == '/' || it == '?' || it == '#' }) {
-            working = working.substring(atIndex + 1)
-        }
-
-        // Strip path, query, fragment
+        // Strip path, query, fragment before stripping userinfo so '@' in path/query is ignored
         val pathCut = working.indexOfAny(charArrayOf('/', '?', '#'))
         if (pathCut >= 0) {
             working = working.substring(0, pathCut)
+        }
+
+        // Strip userinfo if present (user:pass@host — use lastIndexOf so '@' inside password works)
+        val atIndex = working.lastIndexOf('@')
+        if (atIndex >= 0) {
+            working = working.substring(atIndex + 1)
         }
 
         working = working.trim()
@@ -82,12 +84,12 @@ object NetBenchTargetParser {
         if (working.startsWith('[')) {
             val closeIdx = working.indexOf(']')
             if (closeIdx <= 1) return null
-            val rawIpv6 = stripIpv6Zone(working.substring(1, closeIdx))
+            val rawIpv6 = stripIpv6Zone(working.substring(1, closeIdx).trim()).trim()
             if (!isIpv6Literal(rawIpv6)) return null
-            val remainder = working.substring(closeIdx + 1)
+            val remainder = working.substring(closeIdx + 1).trim()
             val port = when {
                 remainder.isEmpty() -> inferDefaultPortFromScheme(scheme)
-                remainder.startsWith(':') -> parseValidPort(remainder.substring(1)) ?: return null
+                remainder.startsWith(':') -> parseValidPort(remainder.substring(1).trim()) ?: return null
                 else -> return null
             }
             return ParsedTarget(
@@ -103,7 +105,7 @@ object NetBenchTargetParser {
         // Case 2: Raw IPv6 (contains >= 2 colons)
         val colonCount = working.count { it == ':' }
         if (colonCount >= 2) {
-            val rawIpv6 = stripIpv6Zone(working)
+            val rawIpv6 = stripIpv6Zone(working).trim()
             if (!isIpv6Literal(rawIpv6)) return null
             return ParsedTarget(
                 rawInput = trimmed,
@@ -120,7 +122,7 @@ object NetBenchTargetParser {
         val explicitPort: Int?
         if (colonCount == 1) {
             val idx = working.indexOf(':')
-            hostPart = working.substring(0, idx).trim()
+            hostPart = working.substring(0, idx).trim().trimEnd('.')
             val portStr = working.substring(idx + 1).trim()
             if (hostPart.isEmpty() || portStr.isEmpty()) return null
             explicitPort = parseValidPort(portStr) ?: return null
@@ -218,17 +220,38 @@ object NetBenchTargetParser {
 
     /**
      * Masks an IP address for local privacy preview (e.g., `114.240.88.123` -> `114.240.*.*`).
+     * Uses semantic IPv6 hextet expansion so compressed addresses (`240e::1234`) and IPv4-mapped
+     * IPv6 (`::ffff:114.240.88.123`) never leak host identifiers.
      */
     fun maskClientIpForDisplay(ip: String?): String? {
-        val clean = ip?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val raw = ip?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val clean = stripIpv6Zone(raw.removePrefix("[").removeSuffix("]").trim()).trim()
+        if (clean.isEmpty()) return null
         return when (detectIpFamily(clean)) {
             IpFamily.IPV4 -> {
                 val parts = clean.split('.')
                 if (parts.size == 4) "${parts[0]}.${parts[1]}.*.*" else "***.***.***.***"
             }
             IpFamily.IPV6 -> {
-                val parts = clean.split(':').filter { it.isNotEmpty() }
-                if (parts.size >= 2) "${parts[0]}:${parts[1]}::****" else "****::****"
+                val hextets = parseIpv6Hextets(clean) ?: return "****::****"
+                val isV4Mapped = hextets[0] == 0 &&
+                    hextets[1] == 0 &&
+                    hextets[2] == 0 &&
+                    hextets[3] == 0 &&
+                    hextets[4] == 0 &&
+                    hextets[5] == 0xFFFF
+                if (isV4Mapped) {
+                    val a = (hextets[6] ushr 8) and 0xFF
+                    val b = hextets[6] and 0xFF
+                    return "::ffff:$a.$b.*.*"
+                }
+                val h0 = hextets[0]
+                val h1 = hextets[1]
+                when {
+                    h0 == 0 && h1 == 0 -> "****::****"
+                    h1 == 0 -> "${h0.toString(16)}::****"
+                    else -> "${h0.toString(16)}:${h1.toString(16)}::****"
+                }
             }
             IpFamily.UNKNOWN -> "****"
         }

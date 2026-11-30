@@ -1992,7 +1992,7 @@ class NetBenchSessionController(
  */
 class MobileNetBenchViewModel(
     historyStore: NetBenchHistoryStore,
-    networkBridge: NetBenchNetworkBridge = SystemDefaultNetworkBridge,
+    private val networkBridge: NetBenchNetworkBridge = SystemDefaultNetworkBridge,
     targetResolver: NetBenchTargetResolver = NetBenchTargetResolver(networkBridge = networkBridge),
     icmpPingRunner: IcmpPingRunner = IcmpPingRunner(resolver = targetResolver, networkBridge = networkBridge),
     tcpPingRunner: TcpPingRunner = TcpPingRunner(resolver = targetResolver, networkBridge = networkBridge),
@@ -2096,6 +2096,7 @@ class MobileNetBenchViewModel(
 
     override fun onCleared() {
         controller.stopBenchmark(silent = true)
+        networkBridge.release()
         super.onCleared()
     }
 
