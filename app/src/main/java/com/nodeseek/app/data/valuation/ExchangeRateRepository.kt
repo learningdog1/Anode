@@ -272,7 +272,14 @@ class ExchangeRateRepository(
         mutex.withLock {
             ensureDiskLoadedLocked()
             if (!cachedPayload.manualOverridesToCny.containsKey(currency.code)) {
-                return@withLock _state.value
+                val current = buildFxRatesState(
+                    payload = cachedPayload,
+                    isOnlineFresh = isCacheFreshLocked(nowMillisProvider()),
+                    isRefreshing = _state.value.isRefreshing,
+                    lastSyncError = _state.value.lastSyncError,
+                )
+                _state.value = current
+                return@withLock current
             }
             val updatedOverrides = cachedPayload.manualOverridesToCny.toMutableMap().apply {
                 remove(currency.code)

@@ -113,6 +113,13 @@ fun CarpoolCalculatorSheet(
     val parsedFxRate = fxRateText.toBigDecimalOrNull() ?: currency.defaultCnyRate
     val parsedCustomDays = customDaysText.toIntOrNull()
     val parsedPenalty = jumpPenaltyText.toBigDecimalOrNull() ?: BigDecimal.ZERO
+    val totalCostInvalid = totalCostText.isNotBlank() && parsedTotalCost <= BigDecimal.ZERO
+    val fxRateInvalid = currency != ValuationCurrency.CNY && fxRateText.isNotBlank() && (fxRateText.toBigDecimalOrNull()?.let { it <= BigDecimal.ZERO } ?: true)
+    val customDaysInvalid = billingCycle == CarpoolBillingCycle.CUSTOM_DAYS &&
+        customDaysText.isNotBlank() &&
+        (parsedCustomDays == null || parsedCustomDays !in 1..3660)
+    val penaltyInvalid = jumpPenaltyText.isNotBlank() &&
+        (jumpPenaltyText.toBigDecimalOrNull()?.let { it < BigDecimal.ZERO || it > BigDecimal("100") } ?: true)
 
     val outcome = remember(
         serviceName,
@@ -349,6 +356,7 @@ fun CarpoolCalculatorSheet(
                         onValueChange = { totalCostText = sanitizeDecimal(it) },
                         label = "整车周期总价 (${currency.code})",
                         placeholder = "240",
+                        isError = totalCostInvalid,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -360,6 +368,7 @@ fun CarpoolCalculatorSheet(
                             onValueChange = { fxRateText = sanitizeDecimal(it) },
                             label = "汇率 (1=${currency.code}->CNY)",
                             placeholder = currency.defaultCnyRate.toPlainString(),
+                            isError = fxRateInvalid,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -378,6 +387,12 @@ fun CarpoolCalculatorSheet(
                         ValuationCurrency.EUR,
                         ValuationCurrency.HKD,
                         ValuationCurrency.TRY,
+                        ValuationCurrency.JPY,
+                        ValuationCurrency.GBP,
+                        ValuationCurrency.SGD,
+                        ValuationCurrency.TWD,
+                        ValuationCurrency.KRW,
+                        ValuationCurrency.BRL,
                     ).forEach { cur ->
                         FilterChip(
                             selected = currency == cur,
@@ -424,6 +439,7 @@ fun CarpoolCalculatorSheet(
                         onValueChange = { customDaysText = it.filter(Char::isDigit).take(4) },
                         label = "自定义周期天数",
                         placeholder = "90",
+                        isError = customDaysInvalid,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -489,10 +505,19 @@ fun CarpoolCalculatorSheet(
                             onValueChange = { jumpPenaltyText = sanitizeDecimal(it) },
                             label = "跳车折损 %",
                             placeholder = "10",
+                            isError = penaltyInvalid,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier.weight(1f),
+                        )
+                    }
+                    val rawUsedDays = simulatedUsedDaysText.toIntOrNull()
+                    if (rawUsedDays != null && successResult != null && rawUsedDays > successResult.effectiveCycleDays) {
+                        Text(
+                            text = "已用天数超过周期 ${successResult.effectiveCycleDays} 天，已按满周期折算",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
                         )
                     }
                     Text(

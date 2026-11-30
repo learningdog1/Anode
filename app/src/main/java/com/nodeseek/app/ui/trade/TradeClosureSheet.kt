@@ -340,30 +340,53 @@ fun TradeClosureSheet(
                         )
                     }
 
+                    if (openingMarkdown != null && sanitizePreview.redactionCount > 0) {
+                        val breakdownText = remember(sanitizePreview) {
+                            buildList {
+                                if (sanitizePreview.ipRedactions > 0) add("IP ${sanitizePreview.ipRedactions}")
+                                if (sanitizePreview.emailRedactions > 0) add("邮箱 ${sanitizePreview.emailRedactions}")
+                                if (sanitizePreview.credentialRedactions > 0) add("密钥/密码 ${sanitizePreview.credentialRedactions}")
+                                if (sanitizePreview.orderAndContactRedactions > 0) add("订单/联系 ${sanitizePreview.orderAndContactRedactions}")
+                            }.joinToString(" · ")
+                        }
+                        if (breakdownText.isNotEmpty()) {
+                            Text(
+                                text = "命中明细：$breakdownText",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
+                            )
+                        }
+                    }
+
                     PrivacySwitchRow(
                         title = "隐藏公网 IPv4 / IPv6",
                         subtitle = "保留网段与测评格式，不破坏 Markdown 与 ANSI",
                         checked = maskIps,
                         onCheckedChange = { maskIps = it },
                     )
+
                     PrivacySwitchRow(
                         title = "隐藏邮箱地址",
                         subtitle = "脱敏个人邮箱，保留图床链接与 @提及",
                         checked = maskEmails,
                         onCheckedChange = { maskEmails = it },
                     )
+
                     PrivacySwitchRow(
                         title = "隐藏密码 / Token / UUID",
                         subtitle = "替换 Root 密码、密钥与 API Token 为 ******",
                         checked = maskCredentials,
                         onCheckedChange = { maskCredentials = it },
                     )
+
                     PrivacySwitchRow(
                         title = "隐藏订单号与联系方式",
                         subtitle = "遮罩订单号、Invoice、TG、QQ、微信 ID",
                         checked = maskOrders,
                         onCheckedChange = { maskOrders = it },
                     )
+
                     PrivacySwitchRow(
                         title = "文末追加已出脱敏说明",
                         subtitle = "幂等追加「已出结帖」引用提示",
@@ -396,18 +419,26 @@ fun TradeClosureSheet(
                             )
                         }
                         AnimatedVisibility(visible = showDiffPreview) {
-                            Box(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                     .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Text(
                                     text = sanitizePreview.sanitizedMarkdown.take(900).ifBlank { "(主楼正文为空)" },
                                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                if (sanitizePreview.sanitizedMarkdown.length > 900) {
+                                    Text(
+                                        text = "已预览前 900 字（共 ${sanitizePreview.sanitizedMarkdown.length} 字），提交时将应用完整脱敏正文",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.outline,
+                                    )
+                                }
                             }
                         }
                     }

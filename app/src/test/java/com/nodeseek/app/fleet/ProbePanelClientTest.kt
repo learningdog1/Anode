@@ -1002,6 +1002,85 @@ class ProbePanelClientTest {
         assertFalse(offline.isOnline)
     }
 
+    @Test
+    fun `Komari explicit mode falls back to rpc2 getNodes when api nodes returns 200 HTML SPA`() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/nodes" && request.method == "GET" -> MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/html; charset=utf-8")
+                    .setBody("<!doctype html><html><body><div id=\"root\">Komari SPA</div></body></html>")
+                request.path == "/api/rpc2" && request.method == "POST" -> {
+                    val body = request.body.readUtf8()
+                    when {
+                        body.contains("common:getNodesLatestStatus") -> MockResponse().setResponseCode(200).setBody(
+                            """{"jsonrpc":"2.0","id":1,"result":{"spa-node-1":{"client":"spa-node-1","cpu":12.5,"ram":536870912,"ram_total":2147483648,"online":true,"uptime":3600}}}""",
+                        )
+                        body.contains("common:getNodes") -> MockResponse().setResponseCode(200).setBody(
+                            """{"jsonrpc":"2.0","id":1,"result":{"spa-node-1":{"uuid":"spa-node-1","name":"SPA-RPC2-Node","region":"JP","cpu_cores":2,"mem_total":2147483648}}}""",
+                        )
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val client = ProbePanelClient(
+            nowMillisProvider = { fixedNowMillis },
+            allowLoopbackHttpWithCredentials = true,
+        )
+        val fetched = client.fetchPanelServers(
+            ProbePanelConfig(
+                id = "p-komari-spa",
+                name = "Komari SPA",
+                baseUrl = server.url("/").toString(),
+                panelType = ProbePanelType.KOMARI,
+            ),
+        )
+        assertEquals(ProbePanelType.KOMARI, fetched.detectedPanelType)
+        assertEquals(1, fetched.snapshots.size)
+        val node = fetched.snapshots.single()
+        assertEquals("SPA-RPC2-Node", node.name)
+        assertTrue(node.isOnline)
+        assertEquals(12.5, node.cpuPercent, 0.01)
+    }
+
+    @Test
+    fun `Komari rpc2 null result does not poison telemetry cache or mark all nodes offline and falls back to api recent`() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/api/nodes" && request.method == "GET" -> MockResponse().setResponseCode(200).setBody(
+                    """{"status":"success","data":[{"uuid":"n-1","name":"Node-1","region":"SG","cpu_cores":2,"mem_total":2147483648}]}""",
+                )
+                request.path == "/api/rpc2" && request.method == "POST" -> MockResponse().setResponseCode(200).setBody(
+                    """{"jsonrpc":"2.0","id":1,"result":null}""",
+                )
+                request.path == "/api/recent" && request.method == "GET" -> MockResponse().setResponseCode(200).setBody(
+                    """{"status":"success","data":{"online":["n-1"],"data":{"n-1":{"cpu":{"usage":22.0},"ram":{"used":536870912,"total":2147483648},"uptime":7200,"updated_at":"2025-11-19T14:00:40Z"}}}}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val client = ProbePanelClient(
+            nowMillisProvider = { fixedNowMillis },
+            allowLoopbackHttpWithCredentials = true,
+        )
+        val fetched = client.fetchPanelServers(
+            ProbePanelConfig(
+                id = "p-komari-null-rpc",
+                name = "Komari Null RPC",
+                baseUrl = server.url("/").toString(),
+                panelType = ProbePanelType.KOMARI,
+            ),
+        )
+        assertEquals(1, fetched.snapshots.size)
+        val node = fetched.snapshots.single()
+        assertTrue("Expected fallback to /api/recent instead of marking node offline on null RPC result", node.isOnline)
+        assertEquals(22.0, node.cpuPercent, 0.01)
+    }
+
     companion object {
         private lateinit var tlsTempDir: File
         private lateinit var tlsFixture: ProbeTestTlsFixture

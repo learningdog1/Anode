@@ -462,6 +462,29 @@ class TrustRiskEvaluatorTest {
         assertTrue(deepClear.headline.contains("全站深搜未命中曝光记录"))
     }
 
+    @Test
+    fun filterExposureHits_normalizesLeadingAtSignInTargetUsername() {
+        val candidates = listOf(
+            ExposureCandidate(
+                topic = topic(id = 401L, title = "曝光 alphaSeller 骗子跑路", categorySlug = "expose", categoryName = "曝光", authorId = 900L, authorName = "victim1"),
+            ),
+            ExposureCandidate(
+                topic = topic(id = 402L, title = "关于 @alphaSeller 的纠纷说明", categorySlug = "expose", categoryName = "曝光", authorId = 901L, authorName = "victim2"),
+            ),
+            // Self-authored post must still be excluded when targetUsername starts with @
+            ExposureCandidate(
+                topic = topic(id = 403L, title = "曝光骗子商家", categorySlug = "expose", categoryName = "曝光", authorId = 500L, authorName = "alphaSeller"),
+            ),
+        )
+        val hits = TrustRiskEvaluator.filterExposureHits(
+            candidates = candidates,
+            targetUid = 500L,
+            targetUsername = "@alphaSeller",
+        )
+        assertEquals(setOf(401L, 402L), hits.map { it.topicId }.toSet())
+        assertTrue(TrustRiskEvaluator.referencesTargetUsername("曝光 alphaSeller 骗子", "@alphaSeller"))
+    }
+
     private fun topic(
         id: Long,
         title: String,

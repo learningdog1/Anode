@@ -1166,7 +1166,13 @@ class TradeMarketReferenceRepositoryImpl(
 
     private suspend fun resolveFxState(allowNetworkRefresh: Boolean): FxRatesState? {
         val fxRepo = exchangeRateRepository ?: return null
-        val persisted = runCatching { fxRepo.loadPersistedState() }.getOrElse { fxRepo.state.value }
+        val persisted = try {
+            fxRepo.loadPersistedState()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            fxRepo.state.value
+        }
         if (!allowNetworkRefresh) return persisted
         val hasFreshOnline = persisted.fetchedAtEpochMillis > 0L && !persisted.isCacheExpired
         if (hasFreshOnline) return persisted
@@ -1279,7 +1285,7 @@ class TradeMarketReferenceRepositoryImpl(
         private const val MAX_SEARCH_QUERY_LENGTH: Int = 64
 
         private val BUY_TITLE_HINT_REGEX = Regex(
-            """(?:^\s*(?:\[(?:收|求购)]|【(?:收|求购)】|诚收|急收|慢收|求购|收一台|收个|收\s)|(?:原价收|溢价收|折价收))""",
+            """(?:^\s*(?:\[(?:收|已收|求购|求|wtb)]|【(?:收|已收|求购|求|wtb)】|\bwtb\b|诚[心意]?收|急收|慢收|求购|求收|想收|要收|蹲(?:一?[台个只枚]|个|只|台|\s|$)|收一台|收个|收\s)|(?:\bwtb\b|求购|求收|想收|要收|原价收|溢价收|折价收|诚[心意]?收))""",
             RegexOption.IGNORE_CASE,
         )
         private val BODY_FENCED_CODE_REGEX = Regex("""```[\s\S]*?```""")
@@ -1290,15 +1296,21 @@ class TradeMarketReferenceRepositoryImpl(
 
         internal fun normalizeCurrencyCode(rawCode: String): String =
             when (val upper = rawCode.trim().uppercase(Locale.ROOT)) {
-                "RMB", "CNH", "¥", "￥", "元", "R" -> "CNY"
-                "US$", "$", "刀", "U" -> "USD"
-                "€", "欧" -> "EUR"
-                "£", "镑" -> "GBP"
-                "HK$" -> "HKD"
-                "S$" -> "SGD"
-                "C$" -> "CAD"
-                "A$" -> "AUD"
-                "NT$" -> "TWD"
+                "RMB", "CNH", "¥", "￥", "元", "块", "R", "人民币" -> "CNY"
+                "US$", "$", "刀", "美刀", "美元", "美金", "U", "USDT" -> "USD"
+                "€", "欧", "欧元" -> "EUR"
+                "£", "镑", "英镑" -> "GBP"
+                "HK$", "港币", "港元", "港刀" -> "HKD"
+                "円", "日元" -> "JPY"
+                "S$", "新币", "新加坡元" -> "SGD"
+                "C$", "CA$", "加元", "加币" -> "CAD"
+                "A$", "AU$", "澳元", "澳币" -> "AUD"
+                "NT$", "台币", "新台币" -> "TWD"
+                "₩", "韩元", "韩币" -> "KRW"
+                "₽", "卢布" -> "RUB"
+                "₺", "里拉", "土耳其里拉" -> "TRY"
+                "R$", "雷亚尔" -> "BRL"
+                "瑞郎", "瑞士法郎" -> "CHF"
                 else -> upper
             }
 

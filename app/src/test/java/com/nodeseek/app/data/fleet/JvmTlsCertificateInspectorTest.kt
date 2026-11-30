@@ -236,4 +236,45 @@ class JvmTlsCertificateInspectorTest {
             assertTrue(res.isTrusted)
         }
     }
+
+    @Test
+    fun `parseHostAndPort and JvmTlsCertificateInspector preserve explicit custom port from pasted URLs and IDNs`() = runTest {
+        assertEquals(
+            "example.com" to 8443,
+            com.nodeseek.app.domain.fleet.VpsAssetRecord.parseHostAndPort("https://example.com:8443/panel?tab=1#top"),
+        )
+        assertEquals(
+            "xn--0zwm56d.xn--fiqs8s" to 8443,
+            com.nodeseek.app.domain.fleet.VpsAssetRecord.parseHostAndPort("https://测试.中国:8443/"),
+        )
+        assertEquals(
+            "example.com" to 443,
+            com.nodeseek.app.domain.fleet.VpsAssetRecord.parseHostAndPort("https://example.com/"),
+        )
+        assertNull(com.nodeseek.app.domain.fleet.VpsAssetRecord.parseHostAndPort("example.com:99999"))
+
+        val material = generateSelfSignedMaterial(
+            commonName = "custom-port.nodeseek.test",
+            sanDnsNames = listOf("custom-port.nodeseek.test"),
+        )
+        var capturedHost: String? = null
+        var capturedPort: Int? = null
+        val inspector = JvmTlsCertificateInspector(
+            socketOps = object : com.nodeseek.app.domain.fleet.TlsSocketOps {
+                override suspend fun fetchPeerCertificates(host: String, port: Int, timeoutMillis: Int) =
+                    com.nodeseek.app.domain.fleet.TlsPeerChain(
+                        certificates = listOf(material.certificate),
+                        isTrusted = true,
+                    ).also {
+                        capturedHost = host
+                        capturedPort = port
+                    }
+            },
+        )
+        val res = inspector.inspect("https://custom-port.nodeseek.test:8443/status").getOrThrow()
+        assertEquals("custom-port.nodeseek.test", capturedHost)
+        assertEquals(8443, capturedPort)
+        assertEquals(8443, res.port)
+        assertEquals("custom-port.nodeseek.test", res.host)
+    }
 }

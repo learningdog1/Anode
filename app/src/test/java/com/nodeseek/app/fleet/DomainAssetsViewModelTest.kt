@@ -221,6 +221,63 @@ class DomainAssetsViewModelTest {
             assertEquals(2, vm.uiState.value.filteredDomains.size)
         }
 
+    @Test
+    fun `checkTlsForDraft preserves pasted URL custom port and formats same-day expired cert without zero-day wording`() =
+        runTest(testDispatcher) {
+            val today = LocalDate.of(2026, 11, 27)
+            // 2026-11-27 12:00 Shanghai vs cert expired 2026-11-27 08:00 Shanghai -> daysRemaining == 0, isExpired == true
+            val nowMillis = today.atTime(12, 0).atZone(VALUATION_ZONE_ID).toInstant().toEpochMilli()
+            val expiredTodayMillis = today.atTime(8, 0).atZone(VALUATION_ZONE_ID).toInstant().toEpochMilli()
+            val notBeforeMillis = today.minusDays(60).atStartOfDay(VALUATION_ZONE_ID).toInstant().toEpochMilli()
+
+            val fleetRepo = FleetRepositoryImpl(
+                storeFile = File(tempDir, "fleet_same_day_tls.json"),
+                tokenCipher = SoftwareAesGcmTokenCipher(SoftwareAesGcmTokenCipher.randomKey()),
+                ioDispatcher = testDispatcher,
+            )
+            val fxRepo = ExchangeRateRepository(
+                cacheFile = File(tempDir, "fx_same_day_tls.json"),
+                ioDispatcher = testDispatcher,
+            )
+            var inspectedHost: String? = null
+            var inspectedPort: Int? = null
+            val fakeTlsInspector = JvmTlsCertificateInspector(
+                socketOps = object : TlsSocketOps {
+                    override suspend fun fetchPeerCertificates(host: String, port: Int, timeoutMillis: Int): TlsPeerChain {
+                        inspectedHost = host
+                        inspectedPort = port
+                        return TlsPeerChain(
+                            certificates = listOf(simpleCert(notBeforeMillis, expiredTodayMillis)),
+                            isTrusted = true,
+                        )
+                    }
+                },
+                nowMillisProvider = { nowMillis },
+            )
+            val vm = DomainAssetsViewModel(
+                fleetRepository = fleetRepo,
+                exchangeRateRepository = fxRepo,
+                todayProvider = { today },
+                nowMillisProvider = { nowMillis },
+                tlsCertificateInspector = fakeTlsInspector,
+            )
+            advanceUntilIdle()
+
+            vm.openAddDomainSheet()
+            advanceUntilIdle()
+            vm.checkTlsForDraft("https://expired-today.example:8443/login")
+            advanceUntilIdle()
+
+            assertEquals("expired-today.example", inspectedHost)
+            assertEquals(8443, inspectedPort)
+            val draft = vm.uiState.value.assetEditorDraft!!
+            assertEquals("expired-today.example", draft.tlsHost)
+            assertEquals("8443", draft.tlsPort)
+            assertEquals("证书已于今日过期", draft.tlsCheckError)
+            assertTrue(vm.uiState.value.tlsCheckResultMessage.orEmpty().contains("证书已于今日过期"))
+            assertTrue(!vm.uiState.value.tlsCheckResultMessage.orEmpty().contains("已过期 0 天"))
+        }
+
     private fun simpleCert(notBeforeMillis: Long, notAfterMillis: Long): X509Certificate =
         object : X509Certificate() {
             override fun getNotBefore() = Date(notBeforeMillis)

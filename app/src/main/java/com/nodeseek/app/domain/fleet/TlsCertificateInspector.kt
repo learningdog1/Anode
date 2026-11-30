@@ -25,7 +25,14 @@ data class TlsCertificateInspectionResult(
     val sanDnsNames: List<String>,
     val checkedAtEpochMillis: Long,
     val warningMessage: String? = null,
-)
+) {
+    /**
+     * Human-readable expiry notice when [isExpired] is true, distinguishing same-day expiry
+     * (`daysRemaining == 0`) from past-day expiry (`daysRemaining < 0`).
+     */
+    fun formatExpiredNotice(): String =
+        if (daysRemaining >= 0L) "证书已于今日过期" else "证书已过期 ${-daysRemaining} 天"
+}
 
 /**
  * Captured TLS peer certificate chain and trust evaluation outcome.

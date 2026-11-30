@@ -1070,6 +1070,86 @@ class TradeListingPriceParserTest {
         assertTrue("Intent accuracy $intentAcc < 0.90", intentAcc >= 0.90)
     }
 
+    @Test
+    fun `handles negative premiums without ask leakage, all 15 currencies including high-nominal KRW, and CNY cycle-first renewals`() {
+        // 1. Negative premium must parse as DISCOUNT and never leak as askPriceCny
+        val negSpread = TradeListingPriceParser.inferSpread("出 DMIT LAX Pro Wee 溢价-20", fxToCny = fixedFx, now = fixedNow)!!
+        assertTrue(negSpread.hasSpread)
+        assertFalse(negSpread.isDerived)
+        assertEquals(BigDecimal("-20.00"), negSpread.spreadDeltaCny)
+        assertEquals(DealSpreadStatus.DISCOUNT, negSpread.spreadStatus)
+        assertNull(negSpread.askPriceCny)
+
+        val negWordSpread = TradeListingPriceParser.inferSpread("出 DMIT LAX Pro Wee 负溢价 30 元", fxToCny = fixedFx, now = fixedNow)!!
+        assertEquals(BigDecimal("-30.00"), negWordSpread.spreadDeltaCny)
+        assertEquals(DealSpreadStatus.DISCOUNT, negWordSpread.spreadStatus)
+        assertNull(negWordSpread.askPriceCny)
+
+        // 2. All 15 currencies including high-nominal KRW (₩68000/年) and ISO prefix codes
+        val krwAnnual = TradeListingPriceParser.parse("出 Oracle 首尔 ₩68000/年 2026-12-01到期 200r", now = fixedNow)
+        assertEquals(ValuationCurrency.KRW, krwAnnual.renewal?.currency)
+        assertEquals(BigDecimal("68000.00"), krwAnnual.renewal?.amount)
+        assertEquals(BillingCyclePreset.ANNUAL, krwAnnual.renewal?.cycle)
+        assertEquals(BigDecimal("200.00"), krwAnnual.askPrice?.amountCny)
+
+        val krwMonthly = TradeListingPriceParser.parse("出 韩国机 ₩5000/月 30r", now = fixedNow)
+        assertEquals(ValuationCurrency.KRW, krwMonthly.renewal?.currency)
+        assertEquals(BigDecimal("5000.00"), krwMonthly.renewal?.amount)
+        assertEquals(BillingCyclePreset.MONTHLY, krwMonthly.renewal?.cycle)
+
+        val tryMonthly = TradeListingPriceParser.parse("出 土区机 ₺200/月 50r", now = fixedNow)
+        assertEquals(ValuationCurrency.TRY, tryMonthly.renewal?.currency)
+        assertEquals(BigDecimal("200.00"), tryMonthly.renewal?.amount)
+        assertEquals(BillingCyclePreset.MONTHLY, tryMonthly.renewal?.cycle)
+
+        val brlAnnual = TradeListingPriceParser.parse("出 巴西机 R\$50/年 100r", now = fixedNow)
+        assertEquals(ValuationCurrency.BRL, brlAnnual.renewal?.currency)
+        assertEquals(BigDecimal("50.00"), brlAnnual.renewal?.amount)
+        assertEquals(BillingCyclePreset.ANNUAL, brlAnnual.renewal?.cycle)
+
+        val rubAnnual = TradeListingPriceParser.parse("出 俄鸡 ₽1200/年 80r", now = fixedNow)
+        assertEquals(ValuationCurrency.RUB, rubAnnual.renewal?.currency)
+        assertEquals(BigDecimal("1200.00"), rubAnnual.renewal?.amount)
+        assertEquals(BillingCyclePreset.ANNUAL, rubAnnual.renewal?.cycle)
+
+        val cadMonthly = TradeListingPriceParser.parse("出 加拿大鸡 CA\$12/月 60r", now = fixedNow)
+        assertEquals(ValuationCurrency.CAD, cadMonthly.renewal?.currency)
+        assertEquals(BigDecimal("12.00"), cadMonthly.renewal?.amount)
+        assertEquals(BillingCyclePreset.MONTHLY, cadMonthly.renewal?.cycle)
+
+        val audAnnual = TradeListingPriceParser.parse("出 澳洲鸡 AU\$18/年 90r", now = fixedNow)
+        assertEquals(ValuationCurrency.AUD, audAnnual.renewal?.currency)
+        assertEquals(BigDecimal("18.00"), audAnnual.renewal?.amount)
+        assertEquals(BillingCyclePreset.ANNUAL, audAnnual.renewal?.cycle)
+
+        val chfAnnual = TradeListingPriceParser.parse("出 瑞士鸡 CHF 15/年 120r", now = fixedNow)
+        assertEquals(ValuationCurrency.CHF, chfAnnual.renewal?.currency)
+        assertEquals(BigDecimal("15.00"), chfAnnual.renewal?.amount)
+        assertEquals(BillingCyclePreset.ANNUAL, chfAnnual.renewal?.cycle)
+
+        val usdIsoPrefix = TradeListingPriceParser.parse("出 DMIT LAX Pro Wee USD 36.9/yr 280r", now = fixedNow)
+        assertEquals(ValuationCurrency.USD, usdIsoPrefix.renewal?.currency)
+        assertEquals(BigDecimal("36.90"), usdIsoPrefix.renewal?.amount)
+        assertEquals(BillingCyclePreset.ANNUAL, usdIsoPrefix.renewal?.cycle)
+        assertEquals(BigDecimal("280.00"), usdIsoPrefix.askPrice?.amountCny)
+
+        // 3. CNY cycle-first renewal disambiguation without regressing "三年付 330r" ask-price listings
+        val cnyGlued = TradeListingPriceParser.parse("出 阿里云 轻量 年付99元 60出", now = fixedNow)
+        assertEquals(ValuationCurrency.CNY, cnyGlued.renewal?.currency)
+        assertEquals(BigDecimal("99.00"), cnyGlued.renewal?.amount)
+        assertEquals(BillingCyclePreset.ANNUAL, cnyGlued.renewal?.cycle)
+        assertEquals(BigDecimal("60.00"), cnyGlued.askPrice?.amountCny)
+
+        val cnySpacedWithExplicitAsk = TradeListingPriceParser.parse("出 阿里云 轻量 年付 99元 明盘 60", now = fixedNow)
+        assertEquals(ValuationCurrency.CNY, cnySpacedWithExplicitAsk.renewal?.currency)
+        assertEquals(BigDecimal("99.00"), cnySpacedWithExplicitAsk.renewal?.amount)
+        assertEquals(BigDecimal("60.00"), cnySpacedWithExplicitAsk.askPrice?.amountCny)
+
+        val triennialAskOnly = TradeListingPriceParser.parse("出绿云大阪2222 三年付 330r", now = fixedNow)
+        assertNull(triennialAskOnly.renewal)
+        assertEquals(BigDecimal("330.00"), triennialAskOnly.askPrice?.amountCny)
+    }
+
     private fun BillingCyclePreset.toGoldenCycleString(): String? = when (this) {
         BillingCyclePreset.MONTHLY -> "month"
         BillingCyclePreset.QUARTERLY -> "quarter"

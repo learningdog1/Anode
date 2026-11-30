@@ -268,4 +268,51 @@ class CarpoolCalculatorTest {
         assertEquals(BigDecimal("0.00"), microOutcome.result.perPersonCycleCostCny)
         assertTrue(microOutcome.result.isMicroShareRoundedToZero)
     }
+
+    @Test
+    fun `calculate accepts CNY with zero fxRate, markdown shows driver exempt, and updater dedupes prefix+suffix tags and syncs seat table`() {
+        // 1. CNY ignores stale/zero fxRateToCny and normalizes to 1
+        val cnyZeroFx = CarpoolCalculator.calculate(
+            CarpoolCalculationInput(
+                serviceName = "YouTube Family",
+                totalSeats = 4,
+                occupiedSeats = 2,
+                totalCycleCost = BigDecimal("180.00"),
+                currency = ValuationCurrency.CNY,
+                fxRateToCny = BigDecimal.ZERO,
+                billingCycle = CarpoolBillingCycle.QUARTERLY,
+                seatSplitMode = CarpoolSeatSplitMode.DRIVER_EXCLUDED,
+            ),
+        ) as CarpoolCalculationOutcome.Success
+        assertEquals(BigDecimal.ONE, cnyZeroFx.result.fxRateToCny)
+        assertEquals(BigDecimal("60.00"), cnyZeroFx.result.perPersonCycleCostCny)
+
+        // 2. DRIVER_EXCLUDED marks Seat #1 as 车主免摊 instead of passenger fee
+        val md = CarpoolMarkdownGenerator.generateMarkdown(cnyZeroFx.result)
+        assertTrue(md.contains("| #1 | 车主 · 🟢 已上车 | 车主免摊 · 主控/发起人 |"))
+        assertTrue(md.contains("| #2 | 车友 #2 · 🟢 已上车 | ¥60.00/季付 · 已确认上车 |"))
+        assertTrue(md.contains("| #3 | 虚位以待 · ⚪ 空车位 | ¥60.00/季付 · 欢迎私信/回帖上车 |"))
+        assertTrue(md.contains("| #4 | 虚位以待 · ⚪ 空车位 | ¥60.00/季付 · 欢迎私信/回帖上车 |"))
+
+        // 3. Title updater strips duplicate prefix AND suffix tags and handles 已发车
+        assertEquals("Netflix [3=1]", CarpoolStatusUpdater.updateTitle("Netflix 2=2 [已满车]", "3=1"))
+        assertEquals("Netflix 3=1", CarpoolStatusUpdater.updateTitle("Netflix 已发车", "3=1"))
+
+        // 4. Markdown status updater syncs seat table rows on fill and shrink idempotently
+        val filled = CarpoolStatusUpdater.updateMarkdownStatus(md, "已满车")
+        assertTrue(filled.contains("**当前状态**：`已满车`（共 4 车位，已上车 4，空余 0）"))
+        assertTrue(filled.contains("| #1 | 车主 · 🟢 已上车 | 车主免摊 · 主控/发起人 |"))
+        assertTrue(filled.contains("| #3 | 车友 #3 · 🟢 已上车 | ¥60.00/季付 · 已确认上车 |"))
+        assertTrue(filled.contains("| #4 | 车友 #4 · 🟢 已上车 | ¥60.00/季付 · 已确认上车 |"))
+        assertFalse(filled.contains("⚪ 空车位"))
+        assertEquals(filled, CarpoolStatusUpdater.updateMarkdownStatus(filled, "已满车"))
+
+        val shrunk = CarpoolStatusUpdater.updateMarkdownStatus(filled, "2=2")
+        assertTrue(shrunk.contains("**当前状态**：`2=2`（共 4 车位，已上车 2，空余 2）"))
+        assertTrue(shrunk.contains("| #1 | 车主 · 🟢 已上车 | 车主免摊 · 主控/发起人 |"))
+        assertTrue(shrunk.contains("| #2 | 车友 #2 · 🟢 已上车 | ¥60.00/季付 · 已确认上车 |"))
+        assertTrue(shrunk.contains("| #3 | 虚位以待 · ⚪ 空车位 | ¥60.00/季付 · 欢迎私信/回帖上车 |"))
+        assertTrue(shrunk.contains("| #4 | 虚位以待 · ⚪ 空车位 | ¥60.00/季付 · 欢迎私信/回帖上车 |"))
+        assertEquals(shrunk, CarpoolStatusUpdater.updateMarkdownStatus(shrunk, "2=2"))
+    }
 }

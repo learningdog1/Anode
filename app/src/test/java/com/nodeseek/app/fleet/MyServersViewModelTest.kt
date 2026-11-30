@@ -628,4 +628,80 @@ class MyServersViewModelTest {
 
             snackJob.cancel()
         }
+
+    @Test
+    fun `testPanelConnection cancels stale in-flight test and clearPanelTestState discards superseded result`() =
+        runTest(testDispatcher) {
+            val firstGate = CompletableDeferred<ProbeConnectivityResult>()
+            val baseRepo = FleetRepositoryImpl(
+                storeFile = File(tempDir, "fleet_panel_test_race.json"),
+                tokenCipher = SoftwareAesGcmTokenCipher(SoftwareAesGcmTokenCipher.randomKey()),
+                ioDispatcher = testDispatcher,
+            )
+            val racingRepo = object : FleetRepository by baseRepo {
+                override suspend fun testPanelConnection(config: ProbePanelConfig): ProbeConnectivityResult {
+                    return if (config.id == "slow-panel") {
+                        firstGate.await()
+                    } else {
+                        ProbeConnectivityResult(
+                            success = true,
+                            detectedPanelType = ProbePanelType.KOMARI,
+                            serverCount = 3,
+                            onlineCount = 3,
+                        )
+                    }
+                }
+            }
+            val fxRepo = ExchangeRateRepository(
+                cacheFile = File(tempDir, "fx_panel_test_race.json"),
+                endpointUrl = "http://127.0.0.1:1/fx",
+                ioDispatcher = testDispatcher,
+            )
+            val vm = MyServersViewModel(
+                fleetRepository = racingRepo,
+                exchangeRateRepository = fxRepo,
+                todayProvider = { LocalDate.of(2026, 11, 20) },
+            )
+            advanceUntilIdle()
+
+            // Start slow test, then supersede immediately with fast test
+            vm.testPanelConnection(
+                ProbePanelConfig(id = "slow-panel", name = "Slow", baseUrl = "https://slow.example"),
+            )
+            testScheduler.runCurrent()
+            assertTrue(vm.uiState.value.panelTestState is com.nodeseek.app.ui.fleet.PanelTestUiState.Testing)
+
+            vm.testPanelConnection(
+                ProbePanelConfig(id = "fast-panel", name = "Fast", baseUrl = "https://fast.example"),
+            )
+            advanceUntilIdle()
+
+            // Even if firstGate completes now with a failure, fast-panel's success MUST NOT be overwritten
+            firstGate.complete(ProbeConnectivityResult(success = false, errorMessage = "stale failure"))
+            advanceUntilIdle()
+            val completed = vm.uiState.value.panelTestState as com.nodeseek.app.ui.fleet.PanelTestUiState.Completed
+            assertTrue(completed.result.success)
+            assertEquals(3, completed.result.serverCount)
+
+            // Calling clearPanelTestState cancels any in-flight test and returns to Idle
+            val secondSlowGate = CompletableDeferred<ProbeConnectivityResult>()
+            val cancelRepo = object : FleetRepository by baseRepo {
+                override suspend fun testPanelConnection(config: ProbePanelConfig): ProbeConnectivityResult =
+                    secondSlowGate.await()
+            }
+            val vm2 = MyServersViewModel(
+                fleetRepository = cancelRepo,
+                exchangeRateRepository = fxRepo,
+                todayProvider = { LocalDate.of(2026, 11, 20) },
+            )
+            advanceUntilIdle()
+            vm2.testPanelConnection(
+                ProbePanelConfig(id = "slow-2", name = "Slow 2", baseUrl = "https://slow2.example"),
+            )
+            testScheduler.runCurrent()
+            vm2.clearPanelTestState()
+            secondSlowGate.complete(ProbeConnectivityResult(success = true, serverCount = 1))
+            advanceUntilIdle()
+            assertEquals(com.nodeseek.app.ui.fleet.PanelTestUiState.Idle, vm2.uiState.value.panelTestState)
+        }
 }

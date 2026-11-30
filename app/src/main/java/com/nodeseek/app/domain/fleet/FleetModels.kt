@@ -212,6 +212,9 @@ data class VpsAssetRecord(
         return ChronoUnit.DAYS.between(today, expiryDate)
     }
 
+    fun isTlsExpired(nowEpochMillis: Long = System.currentTimeMillis()): Boolean =
+        tlsExpiresAtEpochMillis?.let { it < nowEpochMillis } == true
+
     val parsedRenewalAmount: BigDecimal?
         get() = renewalAmount.trim().toBigDecimalOrNull()?.takeIf { it > BigDecimal.ZERO }
 
@@ -273,6 +276,52 @@ data class VpsAssetRecord(
             if (labels.any { !DOMAIN_LABEL_REGEX.matches(it) }) return null
             if (labels.last().all { it.isDigit() }) return null
             return ascii
+        }
+
+        /**
+         * Parses a user-entered host or URL (such as `https://example.com:8443/path` or `测试.中国:8443`)
+         * into a normalized ASCII/punycode host and explicit port (falling back to [fallbackPort]
+         * when no port is present in [raw]). Returns `null` if the host or explicit port is invalid.
+         */
+        fun parseHostAndPort(
+            raw: String?,
+            fallbackPort: Int = DEFAULT_TLS_PORT,
+        ): Pair<String, Int>? {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            var authority = trimmed
+            val schemeIdx = authority.indexOf("://")
+            if (schemeIdx >= 0) {
+                authority = authority.substring(schemeIdx + 3)
+            }
+            val atIdx = authority.indexOf('@')
+            if (atIdx >= 0 && authority.substring(0, atIdx).none { it == '/' || it == '?' || it == '#' }) {
+                authority = authority.substring(atIdx + 1)
+            }
+            val slashIdx = authority.indexOfAny(charArrayOf('/', '?', '#'))
+            if (slashIdx >= 0) {
+                authority = authority.substring(0, slashIdx)
+            }
+            authority = authority.trim()
+            val colonIdx = authority.lastIndexOf(':')
+            val hostPart: String
+            val resolvedPort: Int
+            if (colonIdx >= 0) {
+                hostPart = authority.substring(0, colonIdx)
+                val portToken = authority.substring(colonIdx + 1).trim()
+                if (portToken.isEmpty()) {
+                    resolvedPort = fallbackPort.coerceIn(1, 65535)
+                } else {
+                    val parsedPort = portToken.toIntOrNull()
+                    if (parsedPort == null || parsedPort !in 1..65535) return null
+                    resolvedPort = parsedPort
+                }
+            } else {
+                hostPart = authority
+                resolvedPort = fallbackPort.coerceIn(1, 65535)
+            }
+            val cleanHost = normalizeDomainName(hostPart) ?: return null
+            return cleanHost to resolvedPort
         }
 
         val DEFAULT_TAG_PRESETS: List<String> = listOf(

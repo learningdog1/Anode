@@ -723,21 +723,29 @@ class ProbePanelClient(
             throw IOException("Komari 认证失败 (HTTP ${nodesResp.code})，请检查 API Token / Cookie")
         }
 
+        var nodesFallbackError: String? = null
         if (nodesResp.isSuccessful) {
             val nodesRoot = parseJsonOrNull(nodesResp.body)
-                ?: throw IOException("Komari /api/nodes 返回数据非有效 JSON")
-            if (nodesRoot is JsonObject && nodesRoot["error"] != null && nodesRoot["error"] !is JsonNull) {
-                val errMsg = (nodesRoot["error"] as? JsonObject)?.getFirstString("message")
-                    ?: nodesRoot["error"]?.stringOrNull()
-                    ?: "RPC 错误"
-                throw IOException("Komari /api/nodes 返回错误：$errMsg")
+            if (nodesRoot != null) {
+                if (nodesRoot is JsonObject && nodesRoot["error"] != null && nodesRoot["error"] !is JsonNull) {
+                    val errMsg = (nodesRoot["error"] as? JsonObject)?.getFirstString("message")
+                        ?: nodesRoot["error"]?.stringOrNull()
+                        ?: "RPC 错误"
+                    throw IOException("Komari /api/nodes 返回错误：$errMsg")
+                }
+                if (looksLikeKomariNodes(nodesRoot)) {
+                    val baseNodes = parseKomariNodesList(panelId, nodesRoot)
+                    return enrichKomariWithLiveTelemetry(originUrl, effectiveHeaders, baseNodes)
+                }
+                nodesFallbackError = "Komari /api/nodes 返回数据结构无法识别"
+            } else {
+                nodesFallbackError = "Komari /api/nodes 返回数据非有效 JSON"
             }
-            val baseNodes = parseKomariNodesList(panelId, nodesRoot)
-            return enrichKomariWithLiveTelemetry(originUrl, effectiveHeaders, baseNodes)
         }
 
         // Fallback to JSON-RPC 2.0 `common:getNodes` when `/api/nodes` is disabled (404/405)
-        if (nodesResp.code == 404 || nodesResp.code == 405) {
+        // or answered with an SPA HTML / unrecognized 200 payload.
+        if (nodesResp.code == 404 || nodesResp.code == 405 || nodesFallbackError != null) {
             val (rpcResp, rpcHeaders) = executeKomariPostJson(
                 url = buildEndpointUrl(originUrl, "api", "rpc2"),
                 jsonBody = KOMARI_RPC_GET_NODES_BODY,
@@ -756,12 +764,15 @@ class ProbePanelClient(
                         ?: "RPC 错误"
                     throw IOException("Komari /api/rpc2 返回错误：$errMsg")
                 }
-                val baseNodes = parseKomariNodesList(panelId, rpcRoot)
-                return enrichKomariWithLiveTelemetry(originUrl, rpcHeaders, baseNodes)
+                if (looksLikeKomariNodes(rpcRoot)) {
+                    val baseNodes = parseKomariNodesList(panelId, rpcRoot)
+                    return enrichKomariWithLiveTelemetry(originUrl, rpcHeaders, baseNodes)
+                }
+                throw IOException("Komari /api/rpc2 返回数据结构无法识别")
             }
         }
 
-        throw IOException("Komari /api/nodes 请求失败 (HTTP ${nodesResp.code})")
+        throw IOException(nodesFallbackError ?: "Komari /api/nodes 请求失败 (HTTP ${nodesResp.code})")
     }
 
     private suspend fun executeKomariGet(
@@ -825,17 +836,21 @@ class ProbePanelClient(
             is JsonArray -> root
             is JsonObject -> {
                 val status = root["status"]?.stringOrNull()
+                val message = root["message"]?.stringOrNull()
                 val isJsonRpc = root["jsonrpc"]?.stringOrNull() == "2.0"
+                val isSuccessEnvelope = status.equals("success", ignoreCase = true) ||
+                    message.equals("success", ignoreCase = true) ||
+                    isJsonRpc
                 val inner = root["data"] ?: root["result"] ?: root["nodes"]
                 when (inner) {
                     is JsonArray -> {
-                        if (inner.isEmpty() && (status.equals("success", ignoreCase = true) || isJsonRpc)) {
+                        if (inner.isEmpty() && isSuccessEnvelope) {
                             return true
                         }
                         inner
                     }
                     is JsonObject -> {
-                        if (inner.isEmpty() && (status.equals("success", ignoreCase = true) || isJsonRpc)) {
+                        if (inner.isEmpty() && isSuccessEnvelope) {
                             return true
                         }
                         inner
@@ -1005,6 +1020,7 @@ class ProbePanelClient(
         val root = parseJsonOrNull(resp.body) as? JsonObject ?: return null
         if (root["error"] != null && root["error"] !is JsonNull) return null
         val resultElem = root["result"] ?: return null
+        if (resultElem !is JsonObject && resultElem !is JsonArray) return null
         val parsed = parseKomariTelemetryBatch(resultElem, inheritedOnlineSet = null)
         return parsed.copy(isFullPanelSnapshot = true)
     }

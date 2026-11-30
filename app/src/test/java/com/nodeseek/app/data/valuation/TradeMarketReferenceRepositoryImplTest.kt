@@ -1094,4 +1094,31 @@ class TradeMarketReferenceRepositoryImplTest {
         assertTrue(dist.observations.first { it.topicId == 887L }.isAskDerived)
         assertEquals(BigDecimal("190.50"), dist.observations.first { it.topicId == 887L }.askPriceCny)
     }
+
+    @Test
+    fun `ExchangeRateRepository clearManualOverride publishes persisted cache on cold start`() = runTest {
+        val fxCacheFile = tempFolder.newFile("valuation_fx_cold_clear.json")
+        fxCacheFile.writeText(
+            """
+            {
+              "fetchedAtEpochMillis": 1780272000000,
+              "providerDate": "2026-11-28",
+              "onlineRatesToCny": {
+                "USD": "7.1100",
+                "KRW": "0.0054",
+                "TRY": "0.2100",
+                "BRL": "1.2500"
+              },
+              "manualOverridesToCny": {}
+            }
+            """.trimIndent(),
+        )
+        // Cold-start repository: do NOT call loadPersistedState() first
+        val fxRepo = ExchangeRateRepository(cacheFile = fxCacheFile)
+        val afterClear = fxRepo.clearManualOverride(ValuationCurrency.USD)
+        assertEquals(BigDecimal("7.1100"), afterClear.rateFor(ValuationCurrency.USD))
+        assertEquals(BigDecimal("7.1100"), fxRepo.state.value.rateFor(ValuationCurrency.USD))
+        assertEquals("2026-11-28", fxRepo.state.value.providerDate)
+        assertEquals(BigDecimal("0.0054"), fxRepo.state.value.rateFor(ValuationCurrency.KRW))
+    }
 }

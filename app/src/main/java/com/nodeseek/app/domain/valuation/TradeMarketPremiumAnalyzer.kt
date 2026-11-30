@@ -618,7 +618,7 @@ object TradeMarketPremiumAnalyzer {
     private val NON_TRADE_SOLD_FALSE_POSITIVE_REGEX = Regex("""(?:公告|通知|教程|脚本|测评|新闻)\s*已出""")
 
     private val BUY_INTENT_REGEX = Regex(
-        """(?:^\s*(?:\[(?:收|求购)]|【(?:收|求购)】|诚收|急收|慢收|收一台|收个|收\s)|(?:原价收|溢价收|折价收))""",
+        """(?:^\s*(?:\[(?:收|已收|求购|求|wtb)]|【(?:收|已收|求购|求|wtb)】|\bwtb\b|诚[心意]?收|急收|慢收|求购|求收|想收|要收|蹲(?:一?[台个只枚]|个|只|台|\s|$)|收一台|收个|收\s)|(?:\bwtb\b|求购|求收|想收|要收|原价收|溢价收|折价收|诚[心意]?收))""",
         RegexOption.IGNORE_CASE,
     )
     private val SELL_INTENT_REGEX = Regex(
@@ -680,10 +680,10 @@ object TradeMarketPremiumAnalyzer {
     private val SCRUB_PERCENT_REGEX = Regex("""\d+(?:\.\d+)?\s*%""")
     private val SCRUB_ZH_DISCOUNT_RATE_REGEX = Regex("""\d+(?:\.\d+)?\s*折(?![价])""")
     private val SCRUB_FOREIGN_CURRENCY_PREFIX_REGEX = Regex(
-        """(?i)(?:us\$|hk\$|s\$|c\$|a\$|nt\$|\$|€|£)\s*\d+(?:\.\d+)?(?:\s*/\s*(?:yr|mo|year|month|y|m|q|年|季|月|半年|2年|3年|两年|三年))?""",
+        """(?i)(?:us\$|hk\$|s\$|ca\$|c\$|au\$|a\$|nt\$|r\$|\$|€|£|₩|₽|₺)\s*\d+(?:\.\d+)?(?:\s*/\s*(?:yr|mo|year|month|y|m|q|年|季|月|半年|2年|3年|两年|三年))?""",
     )
     private val SCRUB_FOREIGN_CURRENCY_SUFFIX_REGEX = Regex(
-        """(?i)(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:刀|美元|美金|欧元|欧|英镑|港币|港元|日元|新币|加元|澳元|(?:usd|eur|hkd|gbp|jpy|sgd|cad|aud|u)(?![a-z0-9]))(?:\s*/\s*(?:yr|mo|year|month|y|m|q|年|季|月|半年|2年|3年|两年|三年))?""",
+        """(?i)(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:刀|美元|美金|欧元|欧|英镑|港币|港元|日元|円|新币|加元|加币|澳元|澳币|新台币|台币|韩元|韩币|卢布|土耳其里拉|里拉|雷亚尔|瑞士法郎|瑞郎|(?:usd|eur|hkd|gbp|jpy|sgd|cad|aud|twd|krw|rub|brl|chf|u)(?![a-z0-9]))(?:\s*/\s*(?:yr|mo|year|month|y|m|q|年|季|月|半年|2年|3年|两年|三年))?""",
     )
     private val SCRUB_CNY_PRICE_FOR_QUERY_REGEX = Regex(
         """(?i)(?:(?:[¥￥]|rmb|cny|明盘|一口价|底价|现价|售价|价格|自刀|降价|续费|原价|残值|剩余价值|净残值|预算)\s*[:：]?\s*\d+(?:\.\d+)?\s*(?:元|块|rmb|cny|r|[¥￥]|刀|u)?(?:\s*(?:出|收|转))?|(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:元|块|(?:rmb|cny|r)(?![a-z0-9]))(?:\s*(?:出|收|转))?)""",
@@ -700,6 +700,9 @@ object TradeMarketPremiumAnalyzer {
     private val MAX_DIRECT_AFTER_CHU_SPREAD = BigDecimal("100")
 
     // Stage 2 spread extraction rules
+    private val EXPLICIT_NEGATIVE_PREMIUM_WORD_REGEX = Regex(
+        """(?:(?:小|微)?(?:溢价|加价)(?:出)?\s*[:：]?\s*[-－]\s*[¥￥]?\s*(\d{1,5}(?:\.\d{1,2})?)|负溢价(?:出)?\s*[-－:：]?\s*[¥￥]?\s*(\d{1,5}(?:\.\d{1,2})?))\s*(?:元|块|r|R|cny|CNY|¥|￥)?(?:\s*出)?(?![%折])""",
+    )
     private val EXPLICIT_PREMIUM_WORD_REGEX = Regex(
         """(?:小|微)?(?:溢价|加价)(?:出)?\s*[+＋:：]?\s*[¥￥]?\s*(\d{1,5}(?:\.\d{1,2})?)\s*(?:元|块|r|R|cny|CNY|¥|￥)?(?![%折])""",
     )
@@ -1479,6 +1482,21 @@ object TradeMarketPremiumAnalyzer {
         val intent = detectIntent(rawTrimmed)
         val scrubbed = scrubNonSpreadTokens(normalizeWidthAndCase(rawTrimmed))
 
+        // 0. Explicit negative premium: 溢价-20 / 溢价 - 20 元 / 溢价：-20 / 负溢价 20
+        EXPLICIT_NEGATIVE_PREMIUM_WORD_REGEX.find(scrubbed)?.let { m ->
+            val rawNum = m.groupValues[1].ifBlank { m.groupValues[2] }.toBigDecimalOrNull() ?: return@let
+            val scaled = rawNum.negate().setScale(2, RoundingMode.HALF_UP)
+            if (rawNum <= MAX_REASONABLE_SPREAD) {
+                return ParsedTradeTitleSpread(
+                    deltaCny = scaled,
+                    spreadStatus = if (rawNum.compareTo(BigDecimal.ZERO) == 0) DealSpreadStatus.PAR else DealSpreadStatus.DISCOUNT,
+                    intent = intent,
+                    isClosedSold = isClosedSold,
+                    matchedExpression = m.value.trim(),
+                )
+            }
+        }
+
         // 1. Explicit 溢价 +XX / 溢价 XX / 加价 XX
         EXPLICIT_PREMIUM_WORD_REGEX.find(scrubbed)?.let { m ->
             val rawNum = m.groupValues[1].toBigDecimalOrNull() ?: return@let
@@ -2119,6 +2137,7 @@ object TradeMarketPremiumAnalyzer {
                 val amount = match.groupValues[1].toBigDecimalOrNull()
                 if (amount != null && amount > MAX_DIRECT_AFTER_CHU_SPREAD) " , " else match.value
             }
+            .replace(EXPLICIT_NEGATIVE_PREMIUM_WORD_REGEX, " , ")
             .replace(EXPLICIT_PREMIUM_WORD_REGEX, " , ")
             .replace(EXPLICIT_DISCOUNT_WORD_REGEX, " , ")
             .replace(EXPLICIT_REMAINING_PLUS_REGEX, " , ")

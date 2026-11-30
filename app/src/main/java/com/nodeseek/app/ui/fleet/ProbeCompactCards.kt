@@ -1176,6 +1176,7 @@ private fun ProbeCardTrafficRow(
             Spacer(
                 modifier = Modifier
                     .weight(1f)
+                    .widthIn(min = 24.dp)
                     .height(11.dp)
                     .drawBehind {
                         val barHeight = 5.dp.toPx()
@@ -1259,6 +1260,8 @@ private fun ProbeCardTrafficRow(
             color = trafficTextColor,
             maxLines = 1,
             softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 152.dp),
         )
 
         ProbeTrailingActionChip(
@@ -1900,6 +1903,7 @@ private fun ProbeDenseListRow(
                         color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
                         softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = "↑${formatSpeedDense(snapshot.netOutSpeedBps)}",
@@ -1913,6 +1917,7 @@ private fun ProbeDenseListRow(
                         color = MaterialTheme.colorScheme.tertiary,
                         maxLines = 1,
                         softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             } else {
@@ -1935,7 +1940,8 @@ private fun ProbeDenseListRow(
                     textAlign = TextAlign.End,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.width(174.dp),
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 174.dp),
                 )
             }
         }
