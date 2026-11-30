@@ -722,4 +722,46 @@ class IpIntelligenceClientTest {
             elapsedMs < 1_500L,
         )
     }
+
+    @Test
+    fun `preserves partial WHOIS metadata when country is absent and strips ipv6 zone suffix`() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path!!.startsWith("/ipwhois/") -> MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "success": true,
+                      "ip": "2606:4700:4700::1111",
+                      "country": "United States",
+                      "country_code": "US",
+                      "connection": {"asn": 13335, "org": "Cloudflare", "isp": "Cloudflare"}
+                    }
+                    """.trimIndent(),
+                )
+                request.path!!.startsWith("/ripestat") -> MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "data": {
+                        "authorities": ["arin"],
+                        "records": [
+                          [
+                            {"key": "OrgName", "value": "Cloudflare Anycast Net"}
+                          ]
+                        ]
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                request.path!!.startsWith("/rdap/") -> MockResponse().setResponseCode(404)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val report = buildClient().lookupTargetIp("2606:4700:4700::1111%rmnet0")
+        assertEquals("2606:4700:4700::1111", report.ip)
+        assertEquals(IpFamily.IPV6, report.ipFamily)
+        assertEquals("ARIN", report.rirAuthority)
+        assertEquals("RIPEstat", report.whoisSource)
+        assertTrue("Anycast hint from partial WHOIS should be preserved", report.isAnycast)
+    }
 }

@@ -64,6 +64,7 @@ import com.nodeseek.app.domain.baseline.BenchmarkBaselineSnapshot
 import com.nodeseek.app.domain.baseline.MetricTrend
 import com.nodeseek.app.domain.baseline.RoutingShiftDiff
 import com.nodeseek.app.domain.baseline.StreamingChangeType
+import com.nodeseek.app.domain.netbench.IpOriginType
 import com.nodeseek.app.domain.valuation.VALUATION_ZONE_ID
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
@@ -249,7 +250,9 @@ fun BaselineComparisonCard(
             diff.bandwidthDeltas.forEach { bw ->
                 val bText = bw.beforeMbps?.let { String.format(Locale.US, "%.1f", it) } ?: "-"
                 val aText = bw.afterMbps?.let { String.format(Locale.US, "%.1f Mbps", it) } ?: "-"
-                val dText = bw.deltaPercent?.let { String.format(Locale.US, "%+.0f%%", it) } ?: "-"
+                val dText = bw.deltaPercent?.let { String.format(Locale.US, "%+.0f%%", it) }
+                    ?: bw.deltaMbps?.let { String.format(Locale.US, "%+.1f", it) }
+                    ?: "-"
                 ComparisonMetricLine(
                     label = bw.metricLabel,
                     beforeText = bText,
@@ -285,15 +288,30 @@ fun BaselineComparisonCard(
                     label = shift.directionLabel,
                     beforeText = shift.beforeRoute ?: "-",
                     afterText = shift.afterRoute ?: "-",
-                    deltaText = when {
-                        shift.detourIntroduced -> "绕美"
-                        shift.backboneDowngraded -> "降级"
-                        shift.trend == MetricTrend.IMPROVED -> "提升"
-                        else -> "变化"
-                    },
+                    deltaText = AndroidBaselineComparisonCardImageGenerator.formatRoutingShiftBadge(shift),
                     trend = shift.trend,
                 )
             }
+        }
+
+        // IP Origin Comparison
+        if (diff.baseline.ipMetrics != null || diff.current.ipMetrics != null) {
+            SectionComparisonHeader("IP 属性")
+            val bOrigin = diff.baseline.ipMetrics?.originType
+            val aOrigin = diff.current.ipMetrics?.originType
+            val originTrend = when {
+                diff.ipOriginChanged && bOrigin == IpOriginType.NATIVE && aOrigin == IpOriginType.BROADCAST ->
+                    MetricTrend.DEGRADED_SEVERE
+                diff.ipOriginChanged -> MetricTrend.DEGRADED_WARN
+                else -> MetricTrend.UNCHANGED
+            }
+            ComparisonMetricLine(
+                label = "IP 原生/广播",
+                beforeText = bOrigin?.label ?: "-",
+                afterText = aOrigin?.label ?: "-",
+                deltaText = if (diff.ipOriginChanged) "属性变更" else "保持不变",
+                trend = originTrend,
+            )
         }
 
         // Streaming Unlocks
@@ -518,57 +536,72 @@ fun BaselineComparisonBottomSheet(
 
             if (diff != null && activeMarkdown.isNotBlank()) {
                 HorizontalDivider()
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedButton(
-                        onClick = { onCopyMarkdown(activeMarkdown) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("复制 MD", maxLines = 1, softWrap = false)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val ok = AndroidBaselineComparisonCardImageGenerator.shareCardPng(
-                                context = context,
-                                diff = diff,
-                                maskTargetIp = maskTargetIp,
-                                darkTheme = isDark,
-                            )
-                            onFeedbackMessage?.invoke(if (ok) "已调起分享对比卡片长图" else "导出对比图失败")
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("分享卡片图", maxLines = 1, softWrap = false)
-                    }
-                    if (onInsertToReply != null) {
-                        FilledTonalButton(
-                            onClick = {
-                                onInsertToReply(activeMarkdown)
-                                onDismiss()
-                            },
+                        OutlinedButton(
+                            onClick = { onCopyMarkdown(activeMarkdown) },
+                            modifier = Modifier.weight(1f),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         ) {
-                            Text("插入回复", maxLines = 1, softWrap = false)
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("复制 MD", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
-                    }
-                    if (onPublishMarkdown != null) {
-                        Button(
+                        OutlinedButton(
                             onClick = {
-                                onPublishMarkdown(activeMarkdown)
-                                onDismiss()
+                                val ok = AndroidBaselineComparisonCardImageGenerator.shareCardPng(
+                                    context = context,
+                                    diff = diff,
+                                    maskTargetIp = maskTargetIp,
+                                    darkTheme = isDark,
+                                )
+                                onFeedbackMessage?.invoke(if (ok) "已调起分享对比卡片长图" else "导出对比图失败")
                             },
                             modifier = Modifier.weight(1f),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("发对比帖", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            Text("分享卡片图", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (onInsertToReply != null || onPublishMarkdown != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (onInsertToReply != null) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        onInsertToReply(activeMarkdown)
+                                        onDismiss()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                ) {
+                                    Text("插入回复", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (onPublishMarkdown != null) {
+                                Button(
+                                    onClick = {
+                                        onPublishMarkdown(activeMarkdown)
+                                        onDismiss()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("发对比帖", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
                         }
                     }
                 }

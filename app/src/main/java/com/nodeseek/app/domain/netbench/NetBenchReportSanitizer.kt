@@ -1218,6 +1218,8 @@ object NetBenchReportSanitizer {
                 ptrMap["$d.$c.$b.$a.in-addr.arpa"] = "*.$c.$b.$a.in-addr.arpa"
                 ptrMap["$a-$b-$c-$d"] = "$a-$b-$c-*"
                 ptrMap["$d-$c-$b-$a"] = "*-$c-$b-$a"
+                ptrMap["${a}_${b}_${c}_${d}"] = "${a}_${b}_${c}_*"
+                ptrMap["${d}_${c}_${b}_${a}"] = "*_${c}_${b}_${a}"
                 val zpA = a.toString().padStart(3, '0')
                 val zpB = b.toString().padStart(3, '0')
                 val zpC = c.toString().padStart(3, '0')
@@ -1288,6 +1290,7 @@ object NetBenchReportSanitizer {
         collectClientSemanticIp(report.clientNetwork?.rawIp)
         collectClientSemanticIp(report.proxyNetwork?.rawIp)
         collectClientSemanticIp(report.reverseTraceroute?.targetIp)
+        collectClientSemanticIp(report.reverseTraceroute?.targetInput)
 
         val clientPtrMap = LinkedHashMap<String, String>()
         for (rawClientIp in rawClientIps) {
@@ -1297,6 +1300,8 @@ object NetBenchReportSanitizer {
                 clientPtrMap["$d.$c.$b.$a.in-addr.arpa"] = "[已隐藏本机IP].in-addr.arpa"
                 clientPtrMap["$a-$b-$c-$d"] = "[已隐藏本机IP]"
                 clientPtrMap["$d-$c-$b-$a"] = "[已隐藏本机IP]"
+                clientPtrMap["${a}_${b}_${c}_${d}"] = "[已隐藏本机IP]"
+                clientPtrMap["${d}_${c}_${b}_${a}"] = "[已隐藏本机IP]"
                 val zpA = a.toString().padStart(3, '0')
                 val zpB = b.toString().padStart(3, '0')
                 val zpC = c.toString().padStart(3, '0')
@@ -1325,6 +1330,9 @@ object NetBenchReportSanitizer {
             report.clientNetwork?.maskedIp?.trim()?.let(::add)
             report.proxyNetwork?.maskedIp?.trim()?.let(::add)
             report.reverseTraceroute?.targetIp?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                NetBenchTargetParser.maskClientIpForDisplay(raw)?.let(::add)
+            }
+            report.reverseTraceroute?.targetInput?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
                 NetBenchTargetParser.maskClientIpForDisplay(raw)?.let(::add)
             }
         }
@@ -1706,7 +1714,9 @@ object NetBenchReportSanitizer {
             skipAnsiSgr = true,
             onMaskedIpToken = null,
             onRawIpv4 = { s, start, end, result ->
-                if (IpMarkdownStructuralScanner.isStrictIpv4Range(s, start, end)) {
+                if (IpMarkdownStructuralScanner.isStrictIpv4Range(s, start, end) &&
+                    !IpPrivacyMasker.isLikelyVersionNumber(s, start, end)
+                ) {
                     result.replacement = NetBenchTargetParser.maskTargetIpLastSegment(s.substring(start, end))
                     result.nextPrevPlainChar = '*'
                 }

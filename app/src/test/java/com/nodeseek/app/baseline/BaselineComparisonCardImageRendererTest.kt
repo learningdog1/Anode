@@ -10,6 +10,7 @@ import com.nodeseek.app.domain.baseline.StreamingPlatformResult
 import com.nodeseek.app.domain.baseline.StreamingUnlockStatus
 import com.nodeseek.app.domain.netbench.BackboneRouteTag
 import com.nodeseek.app.ui.baseline.AndroidBaselineComparisonCardImageGenerator
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -75,5 +76,39 @@ class BaselineComparisonCardImageRendererTest {
             assertTrue("Expected detour badge", joined.contains("绕美"))
             assertTrue("Expected streaming unlock row", joined.contains("Netflix"))
         }
+    }
+
+    @Test
+    fun `buildPresentation hides target port on host_port and renders stable routing badge plus IP origin row`() {
+        val before = BenchmarkBaselineSnapshot(
+            id = "p_1",
+            label = "购入基线",
+            targetKey = "host:198.51.100.88",
+            hostDisplay = "198.51.100.88:5201",
+            resolvedIp = "198.51.100.88",
+            sourceType = BaselineSourceType.MOBILE_NETBENCH,
+            capturedAtEpochMillis = 1_700_000_000_000L,
+            routing = BaselineRoutingMetrics(
+                forwardRouteSignature = "CN2 GIA",
+                forwardBackboneTags = listOf(BackboneRouteTag.CN2_GIA),
+                isDetourSuspected = false,
+            ),
+            ipMetrics = com.nodeseek.app.domain.baseline.BaselineIpMetrics(
+                originType = com.nodeseek.app.domain.netbench.IpOriginType.NATIVE,
+            ),
+        )
+        val after = before.copy(
+            id = "p_2",
+            capturedAtEpochMillis = 1_700_000_000_000L + 10L * 86_400_000L,
+        )
+        val diff = BaselineDiffEngine.compare(before, after)
+        val model = AndroidBaselineComparisonCardImageGenerator.buildPresentation(diff, maskTargetIp = true)
+
+        assertTrue(model.title.contains("198.51.100.*"))
+        assertFalse("Port 5201 must not leak in card title when maskTargetIp=true", model.title.contains("5201"))
+        val routeRow = model.rows.first { it.category == "去程路由" }
+        assertEquals("稳定", routeRow.deltaText)
+        val ipRow = model.rows.first { it.category == "IP 原生/广播" }
+        assertEquals("保持不变", ipRow.deltaText)
     }
 }

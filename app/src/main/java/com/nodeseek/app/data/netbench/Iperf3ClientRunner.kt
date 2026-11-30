@@ -98,6 +98,7 @@ class Iperf3ClientRunner(
         val direction = config.direction
         val durationSec = config.normalizedDurationSec
         val omitSec = config.normalizedOmitSec
+        val totalTargetDurationSec = durationSec + omitSec
         val chunkSize = config.normalizedChunkSize
         val connectTimeoutMs = config.connectTimeoutMs.coerceIn(1_000, 15_000)
         val streamsCount = parallelStreams.coerceIn(MIN_PARALLEL_STREAMS, MAX_PARALLEL_STREAMS)
@@ -108,7 +109,7 @@ class Iperf3ClientRunner(
                 direction = direction,
                 stage = Iperf3Stage.CONNECTING,
                 elapsedSec = 0.0,
-                targetDurationSec = durationSec,
+                targetDurationSec = totalTargetDurationSec,
                 bytesTransferred = 0L,
                 instantMbps = 0.0,
                 averageMbps = 0.0,
@@ -194,6 +195,7 @@ class Iperf3ClientRunner(
             var measuredBytes = 0L
             var measuredPerStreamBytes = LongArray(streamsCount)
             var measuredElapsedSec = 0.0
+            var totalProgressElapsedSec = 0.0
             var peakMbps = 0.0
             val throughputHistory = mutableListOf<Double>()
             var measuredIntervals: List<Iperf3IntervalSample> = emptyList()
@@ -233,7 +235,14 @@ class Iperf3ClientRunner(
                                     intervals = measuredIntervals,
                                     omitSec = appliedOmitSec,
                                 )
-                                emit(completedProgress(finalRes, durationSec, throughputHistory))
+                                emit(
+                                    completedProgress(
+                                        result = finalRes,
+                                        progressElapsedSec = totalProgressElapsedSec,
+                                        targetDurationSec = totalTargetDurationSec,
+                                        history = throughputHistory,
+                                    ),
+                                )
                             } else {
                                 emit(
                                     failedProgress(
@@ -257,7 +266,7 @@ class Iperf3ClientRunner(
                                         direction = direction,
                                         stage = Iperf3Stage.PARAM_EXCHANGE,
                                         elapsedSec = 0.0,
-                                        targetDurationSec = durationSec,
+                                        targetDurationSec = totalTargetDurationSec,
                                         bytesTransferred = 0L,
                                         instantMbps = 0.0,
                                         averageMbps = 0.0,
@@ -282,7 +291,7 @@ class Iperf3ClientRunner(
                                         direction = direction,
                                         stage = Iperf3Stage.CREATE_STREAMS,
                                         elapsedSec = 0.0,
-                                        targetDurationSec = durationSec,
+                                        targetDurationSec = totalTargetDurationSec,
                                         bytesTransferred = 0L,
                                         instantMbps = 0.0,
                                         averageMbps = 0.0,
@@ -318,7 +327,7 @@ class Iperf3ClientRunner(
                                         direction = direction,
                                         stage = Iperf3Stage.TEST_START,
                                         elapsedSec = 0.0,
-                                        targetDurationSec = durationSec,
+                                        targetDurationSec = totalTargetDurationSec,
                                         bytesTransferred = 0L,
                                         instantMbps = 0.0,
                                         averageMbps = 0.0,
@@ -347,7 +356,7 @@ class Iperf3ClientRunner(
                                     controlIn = controlIn,
                                     controlOut = controlOut,
                                     onProgress = { progress ->
-                                        if (progress.instantMbps > 0.0) {
+                                        if (!progress.inOmitPhase && progress.instantMbps > 0.0) {
                                             throughputHistory.add(progress.instantMbps)
                                             if (throughputHistory.size > MAX_HISTORY_SAMPLES) {
                                                 throughputHistory.removeAt(0)
@@ -360,6 +369,7 @@ class Iperf3ClientRunner(
                                 measuredBytes = transferSummary.bytesTransferred
                                 measuredPerStreamBytes = transferSummary.perStreamBytes
                                 measuredElapsedSec = transferSummary.elapsedSec
+                                totalProgressElapsedSec = transferSummary.totalElapsedSec
                                 measuredIntervals = transferSummary.intervals
                                 appliedOmitSec = transferSummary.appliedOmitSec
                                 peakMbps = maxOf(peakMbps, transferSummary.peakMbps)
@@ -369,8 +379,8 @@ class Iperf3ClientRunner(
                                         Iperf3Progress(
                                             direction = direction,
                                             stage = Iperf3Stage.TEST_END,
-                                            elapsedSec = measuredElapsedSec,
-                                            targetDurationSec = durationSec,
+                                            elapsedSec = totalProgressElapsedSec,
+                                            targetDurationSec = totalTargetDurationSec,
                                             bytesTransferred = measuredBytes,
                                             instantMbps = 0.0,
                                             averageMbps = computeMbps(measuredBytes, measuredElapsedSec),
@@ -388,8 +398,8 @@ class Iperf3ClientRunner(
                                     Iperf3Progress(
                                         direction = direction,
                                         stage = Iperf3Stage.TEST_END,
-                                        elapsedSec = measuredElapsedSec,
-                                        targetDurationSec = durationSec,
+                                        elapsedSec = totalProgressElapsedSec,
+                                        targetDurationSec = totalTargetDurationSec,
                                         bytesTransferred = measuredBytes,
                                         instantMbps = 0.0,
                                         averageMbps = computeMbps(measuredBytes, measuredElapsedSec),
@@ -406,8 +416,8 @@ class Iperf3ClientRunner(
                                     Iperf3Progress(
                                         direction = direction,
                                         stage = Iperf3Stage.EXCHANGE_RESULTS,
-                                        elapsedSec = measuredElapsedSec,
-                                        targetDurationSec = durationSec,
+                                        elapsedSec = totalProgressElapsedSec,
+                                        targetDurationSec = totalTargetDurationSec,
                                         bytesTransferred = measuredBytes,
                                         instantMbps = 0.0,
                                         averageMbps = computeMbps(measuredBytes, measuredElapsedSec),
@@ -447,7 +457,14 @@ class Iperf3ClientRunner(
                                     intervals = measuredIntervals,
                                     omitSec = appliedOmitSec,
                                 )
-                                emit(completedProgress(finalRes, durationSec, throughputHistory))
+                                emit(
+                                    completedProgress(
+                                        result = finalRes,
+                                        progressElapsedSec = totalProgressElapsedSec,
+                                        targetDurationSec = totalTargetDurationSec,
+                                        history = throughputHistory,
+                                    ),
+                                )
                                 break@stateLoop
                             }
 
@@ -565,9 +582,23 @@ class Iperf3ClientRunner(
                     parallelStreams = streamsCount,
                 ),
             )
+        } catch (e: SecurityException) {
+            val fallbackMsg = "系统拒绝建立测速连接（端口 $port）：${e.message?.takeIf { it.isNotBlank() } ?: "权限受限"}"
+            val friendlyMsg = binding.formatBindOrIoError(e, config.useProxy, fallbackMsg)
+            emit(
+                failedProgress(
+                    direction = direction,
+                    port = port,
+                    resolvedTarget = resolvedTarget,
+                    durationSec = durationSec,
+                    kind = Iperf3ErrorKind.IO_ERROR,
+                    message = friendlyMsg,
+                    parallelStreams = streamsCount,
+                ),
+            )
         } catch (e: IOException) {
             val rawMsg = e.message.orEmpty()
-            val (kind, friendlyMsg) = when {
+            val (kind, baseFriendlyMsg) = when {
                 rawMsg.contains("ECONNREFUSED", ignoreCase = true) ||
                     rawMsg.contains("Connection refused", ignoreCase = true) ->
                     Iperf3ErrorKind.CONNECTION_REFUSED to
@@ -586,6 +617,7 @@ class Iperf3ClientRunner(
                     Iperf3ErrorKind.IO_ERROR to
                         "网络测速中断（端口 $port）：${rawMsg.ifBlank { e.javaClass.simpleName }}"
             }
+            val friendlyMsg = binding.formatBindOrIoError(e, config.useProxy, baseFriendlyMsg)
             emit(
                 failedProgress(
                     direction = direction,
@@ -611,6 +643,7 @@ class Iperf3ClientRunner(
         val bytesTransferred: Long,
         val perStreamBytes: LongArray,
         val elapsedSec: Double,
+        val totalElapsedSec: Double,
         val peakMbps: Double,
         val intervals: List<Iperf3IntervalSample>,
         val sentTestEndByClient: Boolean,
@@ -992,12 +1025,15 @@ class Iperf3ClientRunner(
         peakMbps = maxOf(peakMbps, finalAvgMbps, tailInstantMbps, maxIntervalMbps)
         val finalizedIntervals = recordedIntervals.toList()
 
+        val finalTotalElapsedSec = ((snapshotNanos - startNanos) / 1_000_000_000.0)
+            .coerceAtLeast(finalElapsedSec)
+            .coerceAtMost(totalTargetSec.toDouble())
         onProgress(
             Iperf3Progress(
                 direction = direction,
                 stage = Iperf3Stage.TEST_RUNNING,
-                elapsedSec = finalElapsedSec,
-                targetDurationSec = durationSec,
+                elapsedSec = finalTotalElapsedSec,
+                targetDurationSec = totalTargetSec,
                 bytesTransferred = finalBytes,
                 instantMbps = tailInstantMbps,
                 averageMbps = finalAvgMbps,
@@ -1011,6 +1047,7 @@ class Iperf3ClientRunner(
             bytesTransferred = finalBytes,
             perStreamBytes = perStreamBytes,
             elapsedSec = finalElapsedSec,
+            totalElapsedSec = finalTotalElapsedSec,
             peakMbps = peakMbps,
             intervals = finalizedIntervals,
             sentTestEndByClient = sentTestEnd,
@@ -1101,10 +1138,28 @@ class Iperf3ClientRunner(
         val retransmits: Long?,
     )
 
+    internal fun parseServerResultsForTest(rawJson: String): Triple<Long?, Double?, Long?>? {
+        val parsed = parseServerResults(rawJson) ?: return null
+        return Triple(parsed.bytes, parsed.mbps, parsed.retransmits)
+    }
+
+    private fun parseNonNegativeJsonLong(obj: JsonObject, key: String): Long? {
+        val prim = obj[key]?.jsonPrimitive ?: return null
+        prim.longOrNull?.let { return it.takeIf { v -> v >= 0L } }
+        val asDouble = prim.doubleOrNull ?: return null
+        return if (asDouble.isFinite() && asDouble >= 0.0 && asDouble <= Long.MAX_VALUE.toDouble()) {
+            asDouble.toLong()
+        } else {
+            null
+        }
+    }
+
     private fun parseServerResults(rawJson: String): ParsedServerResults? {
         return runCatching {
             val root: JsonObject = json.parseToJsonElement(rawJson).jsonObject
             val streams = root["streams"]?.jsonArray.orEmpty()
+            val senderHasRetransmits = root["sender_has_retransmits"]?.jsonPrimitive?.doubleOrNull
+            val serverReportsRetransmits = senderHasRetransmits == null || senderHasRetransmits > 0.0
             var totalBytes = 0L
             var hasBytes = false
             var maxDuration = 0.0
@@ -1113,7 +1168,7 @@ class Iperf3ClientRunner(
 
             for (el in streams) {
                 val obj = el.jsonObject
-                val b = obj["bytes"]?.jsonPrimitive?.longOrNull
+                val b = parseNonNegativeJsonLong(obj, "bytes")
                 if (b != null) {
                     totalBytes += b
                     hasBytes = true
@@ -1123,10 +1178,12 @@ class Iperf3ClientRunner(
                 val dur = (end - start).coerceAtLeast(0.0)
                 if (dur > maxDuration) maxDuration = dur
 
-                val retx = obj["retransmits"]?.jsonPrimitive?.longOrNull
-                if (retx != null && retx >= 0L) {
-                    totalRetransmits += retx
-                    hasRetransmits = true
+                if (serverReportsRetransmits) {
+                    val retx = parseNonNegativeJsonLong(obj, "retransmits")
+                    if (retx != null) {
+                        totalRetransmits += retx
+                        hasRetransmits = true
+                    }
                 }
             }
 
@@ -1199,12 +1256,13 @@ class Iperf3ClientRunner(
 
     private fun completedProgress(
         result: Iperf3Result,
+        progressElapsedSec: Double,
         targetDurationSec: Int,
         history: List<Double>,
     ): Iperf3Progress = Iperf3Progress(
         direction = result.direction,
         stage = Iperf3Stage.COMPLETED,
-        elapsedSec = result.durationSec,
+        elapsedSec = progressElapsedSec.coerceAtLeast(result.durationSec),
         targetDurationSec = targetDurationSec,
         bytesTransferred = result.bytesTransferred,
         instantMbps = result.effectiveMbps,

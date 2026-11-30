@@ -349,4 +349,75 @@ class BaselineDiffEngineAndFormatterTest {
             ),
         )
     }
+
+    @Test
+    fun `compare reports no-overlap metrics clearly, surfaces improved latency or routing, and tracks detour removal`() {
+        val emptyBefore = BenchmarkBaselineSnapshot(
+            id = "e1",
+            label = "Base",
+            targetKey = "host:a.example.com",
+            hostDisplay = "a.example.com",
+            sourceType = BaselineSourceType.SSH_BENCHMARK,
+            capturedAtEpochMillis = 1_700_000_000_000L,
+            bandwidth = BaselineBandwidthMetrics(downloadMbps = -10.0), // negative guarded out
+        )
+        val emptyAfter = emptyBefore.copy(
+            id = "e2",
+            capturedAtEpochMillis = 1_700_086_400_000L,
+            bandwidth = BaselineBandwidthMetrics(downloadMbps = 200.0),
+        )
+        val noOverlapDiff = BaselineDiffEngine.compare(emptyBefore, emptyAfter)
+        assertTrue(noOverlapDiff.bandwidthDeltas.isEmpty())
+        assertTrue(noOverlapDiff.highlightBullets.any { it.contains("无重叠可比指标") })
+
+        val improvedLatBefore = BenchmarkBaselineSnapshot(
+            id = "l1",
+            label = "Before",
+            targetKey = "host:jp.example.com",
+            hostDisplay = "jp.example.com",
+            sourceType = BaselineSourceType.MOBILE_NETBENCH,
+            capturedAtEpochMillis = 1_700_000_000_000L,
+            latency = BaselineLatencyMetrics(icmpAvgMs = 120.0),
+            routing = BaselineRoutingMetrics(
+                threeNetBackrouteSummary = mapOf("电信" to "163 骨干 (绕美)"),
+            ),
+        )
+        val improvedLatAfter = improvedLatBefore.copy(
+            id = "l2",
+            capturedAtEpochMillis = 1_700_086_400_000L,
+            latency = BaselineLatencyMetrics(icmpAvgMs = 45.0),
+            routing = BaselineRoutingMetrics(
+                threeNetBackrouteSummary = mapOf("电信" to "CN2 GIA"),
+            ),
+        )
+        val improvedDiff = BaselineDiffEngine.compare(improvedLatBefore, improvedLatAfter)
+        assertEquals(BaselineOverallVerdict.IMPROVED, improvedDiff.overallVerdict)
+        val ctShift = improvedDiff.routingShifts.first { it.directionLabel == "电信 回程" }
+        assertTrue(ctShift.beforeDetour)
+        assertFalse(ctShift.afterDetour)
+        assertEquals(MetricTrend.IMPROVED, ctShift.trend)
+        assertTrue(
+            "Expected improved latency/routing highlight bullet instead of generic unchanged text: ${improvedDiff.highlightBullets}",
+            improvedDiff.highlightBullets.any { it.contains("改善") },
+        )
+    }
+
+    @Test
+    fun `maskDisplayHost hides target port when masked and scrubSensitiveIps enforces strict IP boundaries`() {
+        assertEquals("198.51.100.*", BaselineComparisonFormatter.maskDisplayHost("198.51.100.88:5201", maskTargetIp = true))
+        assertFalse(BaselineComparisonFormatter.maskDisplayHost("198.51.100.88:5201", maskTargetIp = true).contains("5201"))
+        assertEquals("2001:db8::****", BaselineComparisonFormatter.maskDisplayHost("[2001:db8::1]:5201", maskTargetIp = true))
+        assertEquals("vps.example.com", BaselineComparisonFormatter.maskDisplayHost("vps.example.com:5201", maskTargetIp = true))
+        assertEquals("198.51.100.88:5201", BaselineComparisonFormatter.maskDisplayHost("198.51.100.88:5201", maskTargetIp = false))
+
+        // Boundary-safe replacement: known IP 1.2.3.4 must NOT corrupt 11.2.3.4 or 1.2.3.45
+        val scrubbed = BaselineComparisonFormatter.scrubSensitiveIps(
+            text = "target=1.2.3.4:5201 neighborA=11.2.3.4 neighborB=1.2.3.45",
+            knownIps = listOf("1.2.3.4"),
+        )
+        assertFalse("Port 5201 on known target IP must be hidden: $scrubbed", scrubbed.contains("5201"))
+        assertTrue("Known target IP keeps /24 mask: $scrubbed", scrubbed.contains("target=1.2.3.* "))
+        assertTrue("Neighbor 11.2.3.4 must not be corrupted into 11.2.3.*: $scrubbed", scrubbed.contains("neighborA=11.2.*.*"))
+        assertTrue("Neighbor 1.2.3.45 must not be corrupted into 1.2.3.*5: $scrubbed", scrubbed.contains("neighborB=1.2.*.*"))
+    }
 }

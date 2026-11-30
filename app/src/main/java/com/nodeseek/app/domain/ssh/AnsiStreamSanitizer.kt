@@ -488,6 +488,14 @@ class AnsiStreamSanitizer @JvmOverloads constructor(
                 }
                 cursorRewindLines = (cursorRewindLines - step).coerceAtLeast(0)
             }
+            'G' -> {
+                // Cursor Horizontal Absolute (`\u001B[1G` / `\u001B[G` / `\u001B[0G`):
+                // Return to column 1 so progress bars using CHA + `\u001B[K` overwrite cleanly.
+                val col = parseNonNegativeIntParam(params, defaultValue = 1)
+                if (col <= 1) {
+                    pendingCarriageReturn = true
+                }
+            }
             'K' -> {
                 // Erase-in-line: \u001B[2K clears whole line; \r\u001B[K or \r\u001B[0K clears from col 0
                 val eraseMode = parseEraseModeParam(params)
@@ -579,6 +587,21 @@ class AnsiStreamSanitizer @JvmOverloads constructor(
             acc = if (acc > 10_000) 10_000 else acc * 10 + (ch - '0')
         }
         return if (acc > 0) acc else defaultValue
+    }
+
+    private fun parseNonNegativeIntParam(params: CharSequence, defaultValue: Int): Int {
+        var start = 0
+        var end = params.length
+        while (start < end && params[start] == ' ') start++
+        while (end > start && params[end - 1] == ' ') end--
+        if (start >= end) return defaultValue
+        var acc = 0
+        for (i in start until end) {
+            val ch = params[i]
+            if (ch !in '0'..'9') return defaultValue
+            acc = if (acc > 10_000) 10_000 else acc * 10 + (ch - '0')
+        }
+        return acc
     }
 
     private fun parseEraseModeParam(params: CharSequence): Int {

@@ -2406,7 +2406,7 @@ class NetBenchTracerouteIntegrationAndPrivacyTest {
             maskTargetIp = true,
         )
         assertFalse("2001:: must not corrupt 2001::1 into 2001::****1: $noTargetPrefixLeak", noTargetPrefixLeak.contains("2001::****1"))
-        assertEquals("target=2001::**** other=2001:1:*:*", noTargetPrefixLeak)
+        assertEquals("target=2001::**** other=2001:*:*", noTargetPrefixLeak)
 
         val targetWrappedOnce = com.nodeseek.app.domain.netbench.NetBenchReportSanitizer.scrubPublicText(
             raw = "**Target 2001:4860::1* Hop2 198.51.100.2.*",
@@ -2696,7 +2696,7 @@ class NetBenchTracerouteIntegrationAndPrivacyTest {
             report = target2001ShortReport,
             maskTargetIp = true,
         )
-        assertEquals("2001:1:*:* and 2001::**** and 2001::* and dead:2001:*:*", out2001Short)
+        assertEquals("2001:*:* and 2001::**** and 2001::* and dead:2001:*:*", out2001Short)
         assertEquals(
             out2001Short,
             com.nodeseek.app.domain.netbench.NetBenchReportSanitizer.scrubPublicText(out2001Short, target2001ShortReport, maskTargetIp = true),

@@ -33,8 +33,10 @@ import com.nodeseek.app.domain.ssh.SshVaultRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
@@ -143,25 +145,33 @@ class JSchSshTransport internal constructor(
         val forwardedLocalPort: AtomicInteger = AtomicInteger(-1),
     )
 
-    private class TunnelConnection(
+    private inner class TunnelConnection(
         val targetSession: ManagedSshSession,
         private val closeLock: Any,
         private val openedHops: MutableList<OpenedHopEntry>,
         private val closedFlag: AtomicBoolean,
     ) {
         fun close() {
-            if (!closedFlag.compareAndSet(false, true)) return
-            val snapshot = synchronized(closeLock) {
-                openedHops.toList().also { openedHops.clear() }
+            closeOpenedHops(closeLock, openedHops, closedFlag)
+        }
+    }
+
+    private fun closeOpenedHops(
+        closeLock: Any,
+        openedHops: MutableList<OpenedHopEntry>,
+        closedFlag: AtomicBoolean,
+    ) {
+        if (!closedFlag.compareAndSet(false, true)) return
+        val snapshot = synchronized(closeLock) {
+            openedHops.toList().also { openedHops.clear() }
+        }
+        for (index in snapshot.indices.reversed()) {
+            val entry = snapshot[index]
+            val forwardedPort = entry.forwardedLocalPort.getAndSet(-1)
+            if (forwardedPort > 0) {
+                runCatching { entry.session.delPortForwardingL(LOOPBACK_BIND_ADDRESS, forwardedPort) }
             }
-            for (index in snapshot.indices.reversed()) {
-                val entry = snapshot[index]
-                val forwardedPort = entry.forwardedLocalPort.getAndSet(-1)
-                if (forwardedPort > 0) {
-                    runCatching { entry.session.delPortForwardingL(LOOPBACK_BIND_ADDRESS, forwardedPort) }
-                }
-                runCatching { entry.session.disconnect() }
-            }
+            runCatching { entry.session.disconnect() }
         }
     }
 
@@ -172,8 +182,24 @@ class JSchSshTransport internal constructor(
         val closeLock = Any()
         val openedHops = ArrayList<OpenedHopEntry>(2)
         val closedFlag = AtomicBoolean(false)
-        var sftpChannel: ManagedSftpChannel? = null
+        val sftpChannelRef = AtomicReference<ManagedSftpChannel?>(null)
         var tunnel: TunnelConnection? = null
+
+        fun closeAllQuietly() {
+            runCatching { sftpChannelRef.getAndSet(null)?.disconnect() }
+            val activeTunnel = tunnel
+            if (activeTunnel != null) {
+                activeTunnel.close()
+            } else {
+                closeOpenedHops(closeLock, openedHops, closedFlag)
+            }
+        }
+
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                closeAllQuietly()
+            }
+        }
         try {
             val openedTunnel = openTunnelConnection(
                 request = request,
@@ -184,11 +210,21 @@ class JSchSshTransport internal constructor(
             )
             tunnel = openedTunnel
             val ch = openedTunnel.targetSession.openSftpChannel()
-            sftpChannel = ch
+            sftpChannelRef.set(ch)
+            if (closedFlag.get()) {
+                runCatching { sftpChannelRef.getAndSet(null)?.disconnect() }
+                throw CancellationException("SFTP 会话已取消")
+            }
             ch.connect(request.connectTimeoutMillis)
+            if (closedFlag.get()) {
+                throw CancellationException("SFTP 会话已取消")
+            }
             val home = runCatching { ch.getHome() }.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: runCatching { ch.pwd() }.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: "/"
+            if (closedFlag.get()) {
+                throw CancellationException("SFTP 会话已取消")
+            }
             JschSftpClient(
                 channel = ch,
                 homeDirectory = home,
@@ -196,23 +232,10 @@ class JSchSshTransport internal constructor(
                 ioDispatcher = ioDispatcher,
             )
         } catch (t: Throwable) {
-            runCatching { sftpChannel?.disconnect() }
-            if (tunnel != null) {
-                tunnel.close()
-            } else if (closedFlag.compareAndSet(false, true)) {
-                val snapshot = synchronized(closeLock) {
-                    openedHops.toList().also { openedHops.clear() }
-                }
-                for (index in snapshot.indices.reversed()) {
-                    val entry = snapshot[index]
-                    val forwardedPort = entry.forwardedLocalPort.getAndSet(-1)
-                    if (forwardedPort > 0) {
-                        runCatching { entry.session.delPortForwardingL(LOOPBACK_BIND_ADDRESS, forwardedPort) }
-                    }
-                    runCatching { entry.session.disconnect() }
-                }
-            }
+            closeAllQuietly()
             throw t
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -313,6 +336,14 @@ class JSchSshTransport internal constructor(
                             connectTimeoutMillis = request.connectTimeoutMillis,
                         )
                         hopEntry.forwardedLocalPort.set(forwardedPort)
+                        if (closedFlag.get()) {
+                            val portToDelete = hopEntry.forwardedLocalPort.getAndSet(-1)
+                            if (portToDelete > 0) {
+                                runCatching { hopSession.delPortForwardingL(LOOPBACK_BIND_ADDRESS, portToDelete) }
+                            }
+                            runCatching { hopSession.disconnect() }
+                            throw CancellationException("SSH 会话已取消")
+                        }
                         nextConnectHost = LOOPBACK_BIND_ADDRESS
                         nextConnectPort = forwardedPort
                     } catch (ce: CancellationException) {
@@ -481,6 +512,10 @@ class JSchSshTransport internal constructor(
                     tunnel.targetSession.openExecChannel()
                 }
                 channelRef.set(channel)
+                if (closedFlag.get()) {
+                    runCatching { channelRef.getAndSet(null)?.disconnect() }
+                    throw CancellationException("SSH 会话已取消")
+                }
                 if (!isInteractiveShell) {
                     channel.setCommand(command)
                 }
@@ -598,6 +633,7 @@ class JSchSshTransport internal constructor(
             hopEndpoint = rawJumpId,
             message = "跳板机连接失败：未提供跳板机解密凭据",
         )
+        vault.ensureLoaded()
         val servers = vault.serversFlow.value
         val matchedTarget = request.serverId?.let { id -> servers.firstOrNull { it.id == id } }
         val targetProfile = (matchedTarget ?: SshServerProfile(
@@ -610,12 +646,12 @@ class JSchSshTransport internal constructor(
             jumpHostId = rawJumpId,
         )).copy(jumpHostId = rawJumpId)
 
-        return SshJumpHostResolver.buildConnectionRequest(
+        return SshJumpHostResolver.resolveAndDecryptJumpHops(
             vaultRepository = vault,
-            server = targetProfile,
+            target = targetProfile,
             allowHostKeyMismatchOverride = false,
             mismatchOverrideServerId = request.serverId,
-        ).jumpHosts
+        )
     }
 
     private object DefaultJschSessionConnector : SshSessionConnector {

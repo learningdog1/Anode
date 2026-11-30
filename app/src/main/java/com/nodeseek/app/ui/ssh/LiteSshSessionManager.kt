@@ -2382,6 +2382,7 @@ class LiteSshSessionManager(
                                 originalText = content.text,
                                 editedText = content.text,
                                 totalBytes = content.totalBytes,
+                                readBytes = content.readBytes,
                                 isTruncatedFromHead = content.isTruncatedFromHead,
                                 isBinaryDetected = content.isBinaryDetected,
                                 canEdit = content.canEdit,
@@ -2516,6 +2517,7 @@ class LiteSshSessionManager(
                                 originalText = openFile.editedText,
                                 editedText = openFile.editedText,
                                 totalBytes = result.bytesWritten,
+                                readBytes = result.bytesWritten,
                                 isSaving = false,
                             ),
                             errorMessage = null,
@@ -2531,6 +2533,7 @@ class LiteSshSessionManager(
                     state.copy(
                         sftpDrawer = state.sftpDrawer.copy(
                             isOperating = false,
+                            isConnected = handle.client.isConnected,
                             openFile = state.sftpDrawer.openFile?.copy(isSaving = false),
                             errorMessage = formatSftpError(t, "保存配置文件失败"),
                         ),
@@ -2736,6 +2739,7 @@ class LiteSshSessionManager(
                     it.copy(
                         sftpDrawer = it.sftpDrawer.copy(
                             isOperating = false,
+                            isConnected = handle.client.isConnected,
                             errorMessage = formatSftpError(t, "创建目录失败"),
                         ),
                     )
@@ -2788,7 +2792,7 @@ class LiteSshSessionManager(
         val job = externalScope.launch {
             var completedNormally = false
             try {
-                handle.client.delete(entry.fullPath, isDirectory = entry.isDirectory)
+                handle.client.delete(entry.fullPath, isDirectory = entry.isDirectory && !entry.isSymlink)
                 val refreshed = handle.client.listDir(currentDir)
                 if (sftpGeneration != generation) return@launch
                 _uiState.update {
@@ -2811,6 +2815,7 @@ class LiteSshSessionManager(
                     it.copy(
                         sftpDrawer = it.sftpDrawer.copy(
                             isOperating = false,
+                            isConnected = handle.client.isConnected,
                             errorMessage = formatSftpError(t, "删除失败"),
                         ),
                     )

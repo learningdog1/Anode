@@ -12,6 +12,9 @@ import com.nodeseek.app.domain.ssh.SshSftpWriteResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -145,8 +148,20 @@ internal class JschManagedSftpChannel(
         return try {
             block()
         } catch (e: SftpException) {
+            findWrappedSshSftpException(e)?.let { throw it }
             throw mapJschSftpException(e, target)
         }
+    }
+
+    private fun findWrappedSshSftpException(root: Throwable): SshSftpException? {
+        var cursor: Throwable? = root.cause
+        var depth = 0
+        while (cursor != null && depth < 8) {
+            if (cursor is SshSftpException) return cursor
+            cursor = cursor.cause
+            depth++
+        }
+        return null
     }
 
     private fun SftpATTRS.toDomainAttrs(): SftpAttrs = SftpAttrs(
@@ -228,8 +243,16 @@ class JschSftpClient internal constructor(
     ): SshSftpTextContent = serializedOp {
         val cleanPath = resolveFilePath(remotePath, homeDirectory)
         val safeMax = maxBytes.coerceAtLeast(1L)
-        val attrs = channel.stat(cleanPath)
-            ?: throw SshSftpException(SshSftpErrorCode.NOT_FOUND, "文件不存在：$cleanPath")
+        val attrs = channel.stat(cleanPath) ?: run {
+            val linkAttrs = runCatching { channel.lstat(cleanPath) }.getOrNull()
+            if (linkAttrs?.isLink == true) {
+                throw SshSftpException(
+                    SshSftpErrorCode.NOT_FOUND,
+                    "符号链接指向的目标不存在（断链）：$cleanPath",
+                )
+            }
+            throw SshSftpException(SshSftpErrorCode.NOT_FOUND, "文件不存在：$cleanPath")
+        }
         if (attrs.isDir) {
             throw SshSftpException(SshSftpErrorCode.IS_DIRECTORY, "目标是目录，无法作为文本打开：$cleanPath")
         }
@@ -259,7 +282,18 @@ class JschSftpClient internal constructor(
         val text = if (isBinary) {
             ""
         } else {
-            String(payloadBytes, StandardCharsets.UTF_8)
+            var textOffset = 0
+            if (offset > 0L) {
+                var skipped = 0
+                while (textOffset < payloadBytes.size &&
+                    skipped < 3 &&
+                    (payloadBytes[textOffset].toInt() and 0xC0) == 0x80
+                ) {
+                    textOffset++
+                    skipped++
+                }
+            }
+            String(payloadBytes, textOffset, payloadBytes.size - textOffset, StandardCharsets.UTF_8)
         }
         val canEdit = !isTruncated && !isBinary && totalBytes <= SshSftpClient.MAX_EDITABLE_BYTES
 
@@ -301,7 +335,16 @@ class JschSftpClient internal constructor(
                     message = "原文件过大（${existing.sizeBytes / 1024} KB），暂不支持在线覆写备份",
                 )
             }
-            val originalBytes = channel.get(cleanPath).use { it.readBytes() }
+            val maxEditableInt = SshSftpClient.MAX_EDITABLE_BYTES.toInt()
+            val originalBytes = channel.get(cleanPath).use { stream ->
+                readAtMost(stream, maxEditableInt + 1)
+            }
+            if (originalBytes.size.toLong() > SshSftpClient.MAX_EDITABLE_BYTES) {
+                throw SshSftpException(
+                    code = SshSftpErrorCode.FILE_TOO_LARGE,
+                    message = "原文件在读取备份时已超过 ${SshSftpClient.MAX_EDITABLE_BYTES / 1024} KB 上限，已中止覆盖原文件",
+                )
+            }
             val candidateBackupPath = "$cleanPath.bak"
             try {
                 channel.put(
@@ -360,13 +403,41 @@ class JschSftpClient internal constructor(
         if (existing != null && existing.isDir) {
             throw SshSftpException(SshSftpErrorCode.IS_DIRECTORY, "目标路径是目录，无法上传覆盖：$cleanPath")
         }
-        val counted = BoundedCountingInputStream(inputStream, SshSftpClient.MAX_UPLOAD_BYTES)
-        channel.put(
-            inputStream = counted,
-            path = cleanPath,
-            overwrite = overwrite,
+        val cancelled = AtomicBoolean(false)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                cancelled.set(true)
+            }
+        }
+        val counted = BoundedCountingInputStream(
+            delegate = inputStream,
+            maxBytes = SshSftpClient.MAX_UPLOAD_BYTES,
+            cancelled = cancelled,
         )
-        counted.bytesRead.get()
+        try {
+            channel.put(
+                inputStream = counted,
+                path = cleanPath,
+                overwrite = overwrite,
+            )
+            if (cancelled.get()) {
+                if (existing == null) {
+                    runCatching { if (!channel.isClosed) channel.rm(cleanPath) }
+                }
+                throw CancellationException("SFTP 上传已取消")
+            }
+            counted.bytesRead.get()
+        } catch (t: Throwable) {
+            if (existing == null) {
+                runCatching { if (!channel.isClosed) channel.rm(cleanPath) }
+            }
+            if (cancelled.get() && t !is CancellationException) {
+                throw CancellationException("SFTP 上传已取消", t)
+            }
+            throw t
+        } finally {
+            cancelHandle?.dispose()
+        }
     }
 
     override suspend fun mkdir(remotePath: String) = serializedOp {
@@ -376,7 +447,13 @@ class JschSftpClient internal constructor(
 
     override suspend fun delete(remotePath: String, isDirectory: Boolean) = serializedOp {
         val cleanPath = resolveFilePath(remotePath, homeDirectory)
-        if (isDirectory) {
+        // Symlinks (even when pointing to directories) must be unlinked via rm(), never rmdir().
+        val isSymlink = if (isDirectory) {
+            runCatching { channel.lstat(cleanPath)?.isLink == true }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (isDirectory && !isSymlink) {
             channel.rmdir(cleanPath)
         } else {
             channel.rm(cleanPath)
@@ -389,15 +466,18 @@ class JschSftpClient internal constructor(
         runCatching { onCloseResources() }
     }
 
-    private suspend inline fun <T> serializedOp(crossinline block: () -> T): T {
+    private suspend inline fun <T> serializedOp(crossinline block: suspend () -> T): T {
+        currentCoroutineContext().ensureActive()
         if (closed.get() || channel.isClosed) {
             throw SshSftpException(SshSftpErrorCode.CONNECTION_LOST, "SFTP 会话已断开，请重新连接")
         }
         return mutex.withLock {
+            currentCoroutineContext().ensureActive()
             if (closed.get() || channel.isClosed) {
                 throw SshSftpException(SshSftpErrorCode.CONNECTION_LOST, "SFTP 会话已断开，请重新连接")
             }
             withContext(ioDispatcher) {
+                currentCoroutineContext().ensureActive()
                 try {
                     block()
                 } catch (ce: CancellationException) {
@@ -405,6 +485,13 @@ class JschSftpClient internal constructor(
                 } catch (sftpEx: SshSftpException) {
                     throw sftpEx
                 } catch (e: SftpException) {
+                    var cause: Throwable? = e.cause
+                    var depth = 0
+                    while (cause != null && depth < 8) {
+                        if (cause is SshSftpException) throw cause
+                        cause = cause.cause
+                        depth++
+                    }
                     throw JschManagedSftpChannel.mapJschSftpException(e, "")
                 } catch (t: Throwable) {
                     val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
@@ -426,10 +513,12 @@ class JschSftpClient internal constructor(
     private class BoundedCountingInputStream(
         delegate: InputStream,
         private val maxBytes: Long,
+        private val cancelled: AtomicBoolean = AtomicBoolean(false),
     ) : FilterInputStream(delegate) {
         val bytesRead = AtomicLong(0L)
 
         override fun read(): Int {
+            if (cancelled.get()) throw CancellationException("SFTP 上传已取消")
             val b = super.read()
             if (b >= 0) {
                 val next = bytesRead.incrementAndGet()
@@ -444,6 +533,7 @@ class JschSftpClient internal constructor(
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (cancelled.get()) throw CancellationException("SFTP 上传已取消")
             val count = super.read(b, off, len)
             if (count > 0) {
                 val next = bytesRead.addAndGet(count.toLong())
@@ -489,6 +579,7 @@ class JschSftpClient internal constructor(
             val trimmed = rawPath.trim()
             require(trimmed.isNotEmpty()) { "远程路径不能为空" }
             val absolute = when {
+                trimmed == "~" -> cleanHome
                 trimmed.startsWith("~/") -> joinRemotePath(cleanHome, trimmed.removePrefix("~/"))
                 trimmed.startsWith("/") -> trimmed
                 else -> joinRemotePath(cleanHome, trimmed)

@@ -203,6 +203,53 @@ object SshJumpHostResolver {
     }
 
     /**
+     * Resolves and decrypts ONLY the jump-host hops configured for [target] (outermost to
+     * innermost), without decrypting [target] itself. Useful for lazy jump resolution where the
+     * target connection request already carries its own credentials (or is a transient profile).
+     */
+    suspend fun resolveAndDecryptJumpHops(
+        vaultRepository: SshVaultRepository,
+        target: SshServerProfile,
+        allowHostKeyMismatchOverride: Boolean = false,
+        mismatchOverrideServerId: String? = null,
+    ): List<SshJumpHop> {
+        vaultRepository.ensureLoaded()
+        val jumpProfiles = resolveJumpChain(
+            target = target,
+            servers = vaultRepository.serversFlow.value,
+        )
+
+        return jumpProfiles.map { jumpProfile ->
+            val jumpCredentials = try {
+                vaultRepository.decryptCredentials(jumpProfile)
+            } catch (t: Throwable) {
+                throw SshJumpHostConnectionException(
+                    stage = SshJumpConnectionStage.JUMP_HOST,
+                    hopServerId = jumpProfile.id,
+                    hopDisplayName = jumpProfile.displayName,
+                    hopEndpoint = "${jumpProfile.host}:${jumpProfile.port}",
+                    message = "跳板机连接失败（${jumpProfile.displayName}）：无法解密跳板机凭据（${t.message ?: "密钥不可用"}）",
+                    cause = t,
+                )
+            }
+            val allowHopMismatch = allowHostKeyMismatchOverride &&
+                (mismatchOverrideServerId == null || mismatchOverrideServerId == jumpProfile.id)
+            SshJumpHop(
+                serverId = jumpProfile.id,
+                alias = jumpProfile.displayName,
+                host = jumpProfile.host,
+                port = jumpProfile.port,
+                username = jumpProfile.username,
+                authMethod = jumpProfile.authMethod,
+                secret = jumpCredentials.secret,
+                passphrase = jumpCredentials.passphrase,
+                expectedHostKeyFingerprint = jumpProfile.knownHostKeyFingerprint,
+                allowHostKeyMismatchOverride = allowHopMismatch,
+            )
+        }
+    }
+
+    /**
      * Resolves any configured jump-host chain from [vaultRepository], decrypts credentials for
      * every hop and the target [server], and returns a ready-to-execute [SshConnectionRequest].
      */
@@ -232,39 +279,12 @@ object SshJumpHostResolver {
             )
         }
 
-        val jumpProfiles = resolveJumpChain(
+        val jumpHops = resolveAndDecryptJumpHops(
+            vaultRepository = vaultRepository,
             target = server,
-            servers = vaultRepository.serversFlow.value,
+            allowHostKeyMismatchOverride = allowHostKeyMismatchOverride,
+            mismatchOverrideServerId = mismatchOverrideServerId,
         )
-
-        val jumpHops = jumpProfiles.map { jumpProfile ->
-            val jumpCredentials = try {
-                vaultRepository.decryptCredentials(jumpProfile)
-            } catch (t: Throwable) {
-                throw SshJumpHostConnectionException(
-                    stage = SshJumpConnectionStage.JUMP_HOST,
-                    hopServerId = jumpProfile.id,
-                    hopDisplayName = jumpProfile.displayName,
-                    hopEndpoint = "${jumpProfile.host}:${jumpProfile.port}",
-                    message = "跳板机连接失败（${jumpProfile.displayName}）：无法解密跳板机凭据（${t.message ?: "密钥不可用"}）",
-                    cause = t,
-                )
-            }
-            val allowHopMismatch = allowHostKeyMismatchOverride &&
-                (mismatchOverrideServerId == null || mismatchOverrideServerId == jumpProfile.id)
-            SshJumpHop(
-                serverId = jumpProfile.id,
-                alias = jumpProfile.displayName,
-                host = jumpProfile.host,
-                port = jumpProfile.port,
-                username = jumpProfile.username,
-                authMethod = jumpProfile.authMethod,
-                secret = jumpCredentials.secret,
-                passphrase = jumpCredentials.passphrase,
-                expectedHostKeyFingerprint = jumpProfile.knownHostKeyFingerprint,
-                allowHostKeyMismatchOverride = allowHopMismatch,
-            )
-        }
 
         val targetCredentials = vaultRepository.decryptCredentials(server)
         val allowTargetMismatch = allowHostKeyMismatchOverride &&

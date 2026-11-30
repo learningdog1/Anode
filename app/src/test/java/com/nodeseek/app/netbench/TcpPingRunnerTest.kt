@@ -1025,4 +1025,35 @@ class TcpPingRunnerTest {
             mockServer.shutdown()
         }
     }
+
+    @Test
+    fun `target parser handles protocol-relative urls userinfo with at-sign spaced ipv6 and fqdn dot and masks ipv6 safely`() {
+        val protoRel = NetBenchTargetParser.parse("//lg.example.com:8443/test.bin")
+        assertNotNull(protoRel)
+        assertEquals("lg.example.com", protoRel!!.host)
+        assertEquals(8443, protoRel.explicitPort)
+
+        val userinfoAt = NetBenchTargetParser.parse("https://admin:p@ss@vps.example.com:8443/speed?x=1#top")
+        assertNotNull(userinfoAt)
+        assertEquals("vps.example.com", userinfoAt!!.host)
+        assertEquals(8443, userinfoAt.explicitPort)
+        assertEquals("https", userinfoAt.suggestedHttpScheme)
+
+        val spacedV6 = NetBenchTargetParser.parse("[ 2001:db8::1 ]: 5201")
+        assertNotNull(spacedV6)
+        assertEquals("2001:db8::1", spacedV6!!.host)
+        assertEquals(5201, spacedV6.explicitPort)
+        assertEquals(IpFamily.IPV6, spacedV6.literalFamily)
+
+        val fqdnDot = NetBenchTargetParser.parse("example.com.:8443")
+        assertNotNull(fqdnDot)
+        assertEquals("example.com", fqdnDot!!.host)
+        assertEquals(8443, fqdnDot.explicitPort)
+
+        // maskClientIpForDisplay must NEVER leak IPv4-mapped suffix or compressed IPv6 host IDs
+        assertEquals("::ffff:114.240.*.*", NetBenchTargetParser.maskClientIpForDisplay("::ffff:114.240.88.123"))
+        assertEquals("240e::****", NetBenchTargetParser.maskClientIpForDisplay("240e::1234"))
+        assertFalse(NetBenchTargetParser.maskClientIpForDisplay("240e::1234")!!.contains("1234"))
+        assertEquals("240e:3b0::****", NetBenchTargetParser.maskClientIpForDisplay("[240e:3b0::1%rmnet0]"))
+    }
 }

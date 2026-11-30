@@ -21,10 +21,11 @@ object ReverseTracerouteCodec {
     private val ANSI_ESCAPE_REGEX = Regex("""\u001B\[[0-?]*[ -/]*[@-~]""")
     private val TOOL_MARKER_REGEX = Regex("""__ANODE_RTRACE_TOOL__=([a-zA-Z0-9_-]+)""")
     private val MTR_LINE_REGEX = Regex(
-        """^\s*(\d+)\.\s*\|--\s+(?:AS\d+\s+)?(.+?)\s+([0-9]+(?:\.[0-9]+)?)%?\s+(\d+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s*$""",
+        """^\s*(\d+)\.\s*\|--\s+(?:(AS\d+|AS\?\?\?)\s+)?(.+?)\s+([0-9]+(?:\.[0-9]+)?)%?\s+(\d+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s*$""",
+        RegexOption.IGNORE_CASE,
     )
     private val MTR_LOSS_ONLY_REGEX = Regex(
-        """^\s*(\d+)\.\s*\|--\s+(?:\?\?\?|\(waiting\s+for\s+reply\))(?:\s+([0-9]+(?:\.[0-9]+)?)%?\s+(\d+).*)?\s*$""",
+        """^\s*(\d+)\.\s*\|--\s+(?:(?:AS\d+|AS\?\?\?)\s+)?(?:\?\?\?|\(waiting\s+for\s+reply\))(?:\s+([0-9]+(?:\.[0-9]+)?)%?\s+(\d+).*)?\s*$""",
         RegexOption.IGNORE_CASE,
     )
     private val TRACEROUTE_HOP_PREFIX_REGEX = Regex("""^\s*(\d+)\s+(.*)$""")
@@ -406,7 +407,7 @@ object ReverseTracerouteCodec {
         zoneId: ZoneId = ZoneId.of("Asia/Shanghai"),
     ): TracerouteSummary {
         val strippedOutput = plainOutput.replace(ANSI_ESCAPE_REGEX, "")
-        val cleanIp = targetIp.trim()
+        val cleanIp = targetIp.trim().removePrefix("[").removeSuffix("]").substringBefore('%').trim()
         val ipFamily = NetBenchTargetParser.detectIpFamily(cleanIp)
         val peakWindow = BackboneRouteTagger.detectPeakWindow(testedAtEpochMillis, zoneId)
         val toolMarker = TOOL_MARKER_REGEX.find(strippedOutput)?.groupValues?.getOrNull(1)?.lowercase(Locale.US)
@@ -533,13 +534,17 @@ object ReverseTracerouteCodec {
             val match = MTR_LINE_REGEX.matchEntire(line)
             if (match != null) {
                 val hopNum = match.groupValues[1].toIntOrNull() ?: continue
-                val hostField = match.groupValues[2].trim()
-                val lossPct = match.groupValues[3].toDoubleOrNull() ?: 0.0
-                val sent = match.groupValues[4].toIntOrNull() ?: 0
-                val avg = match.groupValues[6].toDoubleOrNull()
-                val best = match.groupValues[7].toDoubleOrNull()
-                val worst = match.groupValues[8].toDoubleOrNull()
-                val stdev = match.groupValues[9].toDoubleOrNull()
+                val rawAsn = match.groupValues[2].trim()
+                val asn = rawAsn
+                    .takeIf { it.isNotEmpty() && !it.contains('?') }
+                    ?.uppercase(Locale.US)
+                val hostField = match.groupValues[3].trim()
+                val lossPct = match.groupValues[4].toDoubleOrNull() ?: 0.0
+                val sent = match.groupValues[5].toIntOrNull() ?: 0
+                val avg = match.groupValues[7].toDoubleOrNull()
+                val best = match.groupValues[8].toDoubleOrNull()
+                val worst = match.groupValues[9].toDoubleOrNull()
+                val stdev = match.groupValues[10].toDoubleOrNull()
                 val isUnknown = hostField == "???" ||
                     hostField == "*" ||
                     hostField.equals("(waiting for reply)", ignoreCase = true)
@@ -569,6 +574,7 @@ object ReverseTracerouteCodec {
                     hopNumber = hopNum,
                     ip = ip,
                     hostname = hostname,
+                    asn = asn,
                     sent = sent,
                     received = received,
                     lossPercent = lossPct.coerceIn(0.0, 100.0),
@@ -792,13 +798,28 @@ object ReverseTracerouteCodec {
 
     private fun consumeTracerouteSegment(acc: MutableHopAccumulator, segment: String, targetIp: String) {
         val tokens = segment.trim().split(Regex("""\s+"""))
-        for (tok in tokens) {
-            val clean = tok.trim('(', ')', '[', ']', ',')
+        for (idx in tokens.indices) {
+            val rawTok = tokens[idx]
+            val clean = rawTok.trim('(', ')', '[', ']', ',')
             if (clean == "*") {
                 acc.timeouts++
             } else if (acc.ip == null && NetBenchTargetParser.detectIpFamily(clean) != IpFamily.UNKNOWN) {
                 acc.ip = clean
                 if (ipsMatch(clean, targetIp)) acc.reached = true
+                // Extract optional rDNS hostname immediately preceding `(<ip>)` (e.g. `edge.iij.net (210.130.1.1)`)
+                if (acc.hostname == null && rawTok.startsWith('(') && idx > 0) {
+                    val prev = tokens[idx - 1].trim('(', ')', '[', ']', ',')
+                    if (prev.isNotEmpty() &&
+                        prev != "*" &&
+                        !prev.equals(clean, ignoreCase = true) &&
+                        !prev.equals("ms", ignoreCase = true) &&
+                        prev.toDoubleOrNull() == null &&
+                        NetBenchTargetParser.detectIpFamily(prev) == IpFamily.UNKNOWN &&
+                        '.' in prev
+                    ) {
+                        acc.hostname = prev
+                    }
+                }
             }
         }
         val rtts = RTT_MS_REGEX.findAll(segment).mapNotNull { it.groupValues[1].toDoubleOrNull() }.toList()

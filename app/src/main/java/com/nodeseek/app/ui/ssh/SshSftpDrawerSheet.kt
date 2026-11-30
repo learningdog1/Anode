@@ -553,8 +553,16 @@ internal fun SshSftpDrawerSheet(
     pendingDeleteEntry?.let { target ->
         PulseConfirmDialog(
             onDismissRequest = { pendingDeleteEntry = null },
-            title = if (target.isDirectory) "删除远程目录？" else "删除远程文件？",
-            message = "确定删除 ${target.fullPath} 吗？此操作不可撤销。",
+            title = when {
+                target.isSymlink -> "删除符号链接？"
+                target.isDirectory -> "删除远程目录？"
+                else -> "删除远程文件？"
+            },
+            message = if (target.isSymlink) {
+                "确定删除符号链接 ${target.fullPath} 吗？（仅移除软链接本身，不影响所指向的目标）"
+            } else {
+                "确定删除 ${target.fullPath} 吗？此操作不可撤销。"
+            },
             icon = Icons.Rounded.DeleteOutline,
             tone = PulseDialogTone.DESTRUCTIVE,
             confirmText = "确认删除",
@@ -715,8 +723,9 @@ private fun SftpFileViewerAndEditor(
         }
 
         if (file.isTruncatedFromHead) {
+            val previewWindowBytes = file.readBytes.takeIf { it > 0L } ?: (512L * 1024L)
             PulseAccentPill(
-                text = "日志较大，已自动截取末尾 ${formatSftpSize(512L * 1024L)}（只读预览）",
+                text = "日志较大，已自动截取末尾 ${formatSftpSize(previewWindowBytes)}（只读预览）",
                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
             )
@@ -863,16 +872,28 @@ private fun resolveDocumentDisplayName(context: Context, uri: Uri): String {
                 }
             }
     }.getOrNull()
-    val candidate = queried?.trim()?.takeIf { it.isNotEmpty() }
+    val rawCandidate = queried?.trim()?.takeIf { it.isNotEmpty() }
         ?: uri.lastPathSegment?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
         ?: "uploaded_file_${System.currentTimeMillis()}"
-    return candidate.replace('/', '_').replace('\\', '_')
+    val sanitized = rawCandidate
+        .replace('\u0000', '_')
+        .replace('\r', '_')
+        .replace('\n', '_')
+        .replace('/', '_')
+        .replace('\\', '_')
+        .trim()
+    return if (sanitized.isEmpty() || sanitized == "." || sanitized == "..") {
+        "uploaded_file_${System.currentTimeMillis()}"
+    } else {
+        sanitized
+    }
 }
 
 private fun formatSftpSize(bytes: Long): String = when {
     bytes < 1024L -> "$bytes B"
     bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
-    else -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+    bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+    else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
 }
 
 private val SFTP_TIME_FORMATTER: DateTimeFormatter =

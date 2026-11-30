@@ -91,7 +91,9 @@ object BaselineDiffEngine {
             Triple("峰值上行", before.peakUploadMbps, after.peakUploadMbps),
         )
         return pairs.mapNotNull { (label, bVal, aVal) ->
-            if (bVal == null || aVal == null || !bVal.isFinite() || !aVal.isFinite()) return@mapNotNull null
+            if (bVal == null || aVal == null || !bVal.isFinite() || !aVal.isFinite() || bVal < 0.0 || aVal < 0.0) {
+                return@mapNotNull null
+            }
             val delta = aVal - bVal
             val pct = if (bVal > 0.0) (delta / bVal) * 100.0 else null
             val trend = when {
@@ -119,7 +121,7 @@ object BaselineDiffEngine {
         val result = mutableListOf<LatencyDelta>()
 
         fun addMsDelta(label: String, bVal: Double?, aVal: Double?) {
-            if (bVal == null || aVal == null || !bVal.isFinite() || !aVal.isFinite()) return
+            if (bVal == null || aVal == null || !bVal.isFinite() || !aVal.isFinite() || bVal < 0.0 || aVal < 0.0) return
             val delta = aVal - bVal
             val pct = if (bVal > 0.0) (delta / bVal) * 100.0 else 0.0
             val trend = when {
@@ -132,7 +134,7 @@ object BaselineDiffEngine {
         }
 
         fun addLossDelta(label: String, bVal: Double?, aVal: Double?) {
-            if (bVal == null || aVal == null || !bVal.isFinite() || !aVal.isFinite()) return
+            if (bVal == null || aVal == null || !bVal.isFinite() || !aVal.isFinite() || bVal < 0.0 || aVal < 0.0) return
             val delta = aVal - bVal
             val trend = when {
                 delta >= 5.0 -> MetricTrend.DEGRADED_SEVERE
@@ -270,16 +272,18 @@ object BaselineDiffEngine {
                 COGENT_TOKEN_REGEX.containsMatchIn(aStr) ||
                 HE_TOKEN_REGEX.containsMatchIn(aStr)
             val detourWord = !bHasDetour && aHasDetour
-            if (bStr != aStr || downgraded || detourWord) {
+            val detourRemoved = bHasDetour && !aHasDetour
+            if (bStr != aStr || downgraded || detourWord || detourRemoved) {
                 val summary = when {
                     detourWord -> "$carrier 回程出现绕行 ($bStr → $aStr)"
                     downgraded -> "$carrier 优质线路降级 ($bStr → $aStr)"
                     upgraded -> "$carrier 线路升级 ($bStr → $aStr)"
+                    detourRemoved -> "$carrier 回程绕行消除 ($bStr → $aStr)"
                     else -> "$carrier 路由变化 ($bStr → $aStr)"
                 }
                 val trend = when {
                     downgraded || detourWord -> MetricTrend.DEGRADED_SEVERE
-                    upgraded -> MetricTrend.IMPROVED
+                    upgraded || detourRemoved -> MetricTrend.IMPROVED
                     else -> MetricTrend.INFO
                 }
                 shifts += RoutingShiftDiff(
@@ -288,8 +292,8 @@ object BaselineDiffEngine {
                     afterRoute = aStr,
                     beforeBackbones = bTags,
                     afterBackbones = aTags,
-                    beforeDetour = false,
-                    afterDetour = detourWord,
+                    beforeDetour = bHasDetour,
+                    afterDetour = aHasDetour,
                     detourIntroduced = detourWord,
                     backboneDowngraded = downgraded,
                     hopDelta = null,
@@ -357,6 +361,7 @@ object BaselineDiffEngine {
         detourReason: String?,
     ): RoutingShiftDiff {
         val detourIntroduced = !beforeDetour && afterDetour
+        val detourRemoved = beforeDetour && !afterDetour
         val backboneDowngraded = isBackboneDowngraded(beforeTags, afterTags)
         val backboneUpgraded = !backboneDowngraded && isBackboneDowngraded(afterTags, beforeTags)
         val hopDelta = if (beforeHops != null && afterHops != null) afterHops - beforeHops else null
@@ -375,6 +380,8 @@ object BaselineDiffEngine {
         val summaryParts = mutableListOf<String>()
         if (detourIntroduced) {
             summaryParts += detourReason ?: "新增路由绕美/绕行"
+        } else if (detourRemoved) {
+            summaryParts += "路由绕行已消除"
         }
         if (backboneDowngraded) {
             summaryParts += "骨干网由 ${formatTagList(beforeTags)} 降级为 ${formatTagList(afterTags)}"
@@ -399,7 +406,7 @@ object BaselineDiffEngine {
                 MetricTrend.DEGRADED_SEVERE
             (latencyDeltaMs != null && latencyDeltaMs >= 30.0) || (lossDeltaPercent != null && lossDeltaPercent >= 1.5) ->
                 MetricTrend.DEGRADED_WARN
-            backboneUpgraded || (latencyDeltaMs != null && latencyDeltaMs <= -20.0) ->
+            backboneUpgraded || detourRemoved || (latencyDeltaMs != null && latencyDeltaMs <= -20.0) ->
                 MetricTrend.IMPROVED
             else -> MetricTrend.UNCHANGED
         }
@@ -497,12 +504,41 @@ object BaselineDiffEngine {
         }
 
         if (bullets.isEmpty()) {
-            val improvedBw = bandwidthDeltas.firstOrNull { it.trend == MetricTrend.IMPROVED }
-            if (improvedBw != null) {
-                val pctStr = improvedBw.deltaPercent?.let { String.format(Locale.US, "+%.0f%%", it) }.orEmpty()
-                bullets += "性能提升：${improvedBw.metricLabel} ${formatMbps(improvedBw.beforeMbps)} → ${formatMbps(improvedBw.afterMbps)} ($pctStr)"
+            val hasComparableMetrics = bandwidthDeltas.isNotEmpty() ||
+                latencyDeltas.isNotEmpty() ||
+                streamingDiffs.isNotEmpty() ||
+                routingShifts.isNotEmpty() ||
+                (baseline.ipMetrics != null && current.ipMetrics != null)
+            if (!hasComparableMetrics) {
+                bullets += "两次测机无重叠可比指标，建议在同维度复测后对比"
             } else {
-                bullets += "核心带宽、延迟与线路表现与购入基线基本一致"
+                val improvedBw = bandwidthDeltas.firstOrNull { it.trend == MetricTrend.IMPROVED }
+                val improvedLat = latencyDeltas.firstOrNull { it.trend == MetricTrend.IMPROVED }
+                val improvedRoute = routingShifts.firstOrNull { it.trend == MetricTrend.IMPROVED }
+                when {
+                    improvedBw != null -> {
+                        val deltaSuffix = improvedBw.deltaPercent?.let {
+                            String.format(Locale.US, " (+%.0f%%)", it)
+                        } ?: improvedBw.deltaMbps?.let {
+                            String.format(Locale.US, " (+%.1f Mbps)", it)
+                        }.orEmpty()
+                        bullets += "性能提升：${improvedBw.metricLabel} ${formatMbps(improvedBw.beforeMbps)} → ${formatMbps(improvedBw.afterMbps)}$deltaSuffix"
+                    }
+                    improvedLat != null -> {
+                        val bText = formatMetric(improvedLat.beforeValue, improvedLat.unit)
+                        val aText = formatMetric(improvedLat.afterValue, improvedLat.unit)
+                        val dSuffix = improvedLat.deltaValue?.let {
+                            String.format(Locale.US, " (%.1f%s)", it, improvedLat.unit)
+                        }.orEmpty()
+                        bullets += "${improvedLat.metricLabel}改善：$bText → $aText$dSuffix"
+                    }
+                    improvedRoute != null -> {
+                        bullets += "线路改善（${improvedRoute.directionLabel}）：${improvedRoute.shiftSummary}"
+                    }
+                    else -> {
+                        bullets += "核心带宽、延迟与线路表现与购入基线基本一致"
+                    }
+                }
             }
         }
 

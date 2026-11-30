@@ -557,70 +557,125 @@ internal fun SshResultPublishSheet(
 
             val currentPost = formattedPost
             val actionsEnabled = currentPost != null && currentPost.markdownContent.isNotBlank() && !isFormatting
+            val hasPlainTextCopy = currentPost?.plainTextCopy != null && onCopyPlainText != null
+            val hasInsertAction = onInsertToReply != null
+            val useTwoRowActions = hasPlainTextCopy || hasInsertAction
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                OutlinedButton(
-                    enabled = actionsEnabled,
-                    onClick = {
-                        currentPost?.let { onCopyMarkdown(it.markdownContent) }
-                    },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+            if (useTwoRowActions) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("复制 MD", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                }
-
-                if (currentPost?.plainTextCopy != null && onCopyPlainText != null) {
-                    OutlinedButton(
-                        enabled = actionsEnabled,
-                        onClick = { onCopyPlainText(currentPost.plainTextCopy) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("复制纯文本", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        OutlinedButton(
+                            enabled = actionsEnabled,
+                            onClick = {
+                                currentPost?.let { onCopyMarkdown(it.markdownContent) }
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("复制 MD", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (hasPlainTextCopy && currentPost != null && onCopyPlainText != null) {
+                            OutlinedButton(
+                                enabled = actionsEnabled,
+                                onClick = { onCopyPlainText(currentPost.plainTextCopy!!) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            ) {
+                                Text("复制纯文本", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (onInsertToReply != null) {
+                            FilledTonalButton(
+                                enabled = actionsEnabled,
+                                onClick = {
+                                    currentPost?.let {
+                                        onInsertToReply(it.markdownContent)
+                                        onDismiss()
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            ) {
+                                Text("插入回复", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        Button(
+                            enabled = actionsEnabled,
+                            onClick = {
+                                currentPost?.let {
+                                    onPublishToComposer(
+                                        effectiveTitle.ifBlank { it.suggestedTitle },
+                                        it.markdownContent,
+                                    )
+                                    onDismiss()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (hasInsertAction) "发测评" else "一键发测评",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
-
-                if (onInsertToReply != null) {
-                    FilledTonalButton(
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        enabled = actionsEnabled,
+                        onClick = {
+                            currentPost?.let { onCopyMarkdown(it.markdownContent) }
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("复制 MD", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
                         enabled = actionsEnabled,
                         onClick = {
                             currentPost?.let {
-                                onInsertToReply(it.markdownContent)
+                                onPublishToComposer(
+                                    effectiveTitle.ifBlank { it.suggestedTitle },
+                                    it.markdownContent,
+                                )
                                 onDismiss()
                             }
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
-                        Text("插入回复", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "一键发测评",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                }
-
-                Button(
-                    enabled = actionsEnabled,
-                    onClick = {
-                        currentPost?.let {
-                            onPublishToComposer(
-                                effectiveTitle.ifBlank { it.suggestedTitle },
-                                it.markdownContent,
-                            )
-                            onDismiss()
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = if (onInsertToReply != null) "发测评" else "一键发测评",
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
             }
         }
