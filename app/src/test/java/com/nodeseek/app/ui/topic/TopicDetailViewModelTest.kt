@@ -1266,6 +1266,92 @@ class TopicDetailViewModelTest {
         collectJob.cancel()
     }
 
+    @Test
+    fun `openReplySheetWithMarkdown merges valuation card image into draft cleanly and enforces auth and lock guards`() = runTest {
+        val stdDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(stdDispatcher)
+
+        val lockedPage = TopicDetailPage(
+            topicId = 951L,
+            title = "[出] DMIT Pro",
+            categorySlug = "trade",
+            categoryName = "交易",
+            author = FloorAuthor(uid = 2L, username = "seller"),
+            currentPage = 1,
+            totalPages = 1,
+            isLocked = true,
+            openingFloor = FloorComment(
+                commentId = 9510L,
+                floorNumber = 0,
+                author = FloorAuthor(uid = 2L, username = "seller", isTopicAuthor = true),
+                createdAtIso = "2026-12-01T00:00:00Z",
+                markdownBody = "明盘 200",
+            ),
+            replies = emptyList(),
+        )
+        val openPage = lockedPage.copy(isLocked = false)
+        var currentPage = lockedPage
+        val forum = FakeTopicForumRepository(
+            detailHandler = { _, _ -> Result.success(currentPage) },
+        )
+        val session = FakeTopicSessionRepository()
+        val drafts = InMemoryDraftRepository()
+        val vm = TopicDetailViewModel(
+            container = buildContainer(
+                forum = forum,
+                session = session,
+                bookmarks = FakeTopicBookmarkRepository(),
+                drafts = drafts,
+                users = FakeTopicUserRepository(),
+            ),
+            topicId = 951L,
+        )
+        val collectJob = launch(stdDispatcher) { vm.uiState.collect {} }
+        advanceUntilIdle()
+
+        // 1. Unauthenticated user is blocked before uploading a card
+        assertFalse(vm.canPrepareReplyWithCard())
+        assertFalse(vm.uiState.value.replyComposer.isSheetOpen)
+
+        // 2. Signed-in user on a locked topic is blocked
+        session.sessionState.value = AccountSession(uid = 1L, username = "buyer")
+        advanceUntilIdle()
+        assertFalse(vm.canPrepareReplyWithCard())
+
+        // 3. Unlocked topic allows card reply & merges with existing draft cleanly without duplication
+        currentPage = openPage
+        vm.refreshCurrentPage()
+        advanceUntilIdle()
+        assertTrue(vm.canPrepareReplyWithCard())
+
+        drafts.saveImmediate(
+            EditorDraft(
+                accountUid = 1L,
+                draftKey = EditorDraft.replyKey(951L),
+                markdownContent = "帮顶参考一下",
+                updatedAtMillis = 100L,
+            ),
+        )
+        val cardEmbed = "![DMIT Pro 同款市场估值参考卡](https://cdn.nodeimage.com/card1.png)"
+        vm.openReplySheetWithMarkdown(cardEmbed)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.replyComposer.isSheetOpen)
+        assertEquals(
+            "帮顶参考一下\n\n$cardEmbed",
+            vm.uiState.value.replyComposer.draftMarkdown,
+        )
+
+        // Re-inserting identical card embed must not duplicate it
+        vm.openReplySheetWithMarkdown(cardEmbed)
+        advanceUntilIdle()
+        assertEquals(
+            "帮顶参考一下\n\n$cardEmbed",
+            vm.uiState.value.replyComposer.draftMarkdown,
+        )
+
+        collectJob.cancel()
+    }
+
     private class InMemoryDraftRepository : DraftRepository {
         private val map = linkedMapOf<Pair<Long, String>, EditorDraft>()
         fun saveImmediate(draft: EditorDraft) {

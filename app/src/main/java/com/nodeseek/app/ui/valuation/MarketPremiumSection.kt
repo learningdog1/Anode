@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.QueryStats
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.ButtonDefaults
@@ -459,6 +460,7 @@ fun MarketPremiumSection(
             onSearchRemote = onSearchRemote,
             onOpenTopic = null,
             onOpenValuation = null,
+            onReplyWithCard = null,
         )
     }
 }
@@ -471,6 +473,7 @@ fun MarketPremiumReferenceCard(
     onSearchRemote: () -> Unit,
     onOpenTopic: ((Long, String) -> Unit)? = null,
     onOpenValuation: (() -> Unit)? = null,
+    onReplyWithCard: (() -> Unit)? = null,
     onSearchWithQuery: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -642,6 +645,7 @@ fun MarketPremiumReferenceCard(
             },
             onOpenTopic = onOpenTopic,
             onOpenValuation = onOpenValuation,
+            onReplyWithCard = onReplyWithCard,
             canSearchOverride = if (supportsInlineEdit && showEditor) draftQuery.isNotBlank() else null,
         )
     }
@@ -674,6 +678,7 @@ private fun MarketPremiumReferenceBody(
     onSearchRemote: () -> Unit,
     onOpenTopic: ((Long, String) -> Unit)?,
     onOpenValuation: (() -> Unit)?,
+    onReplyWithCard: (() -> Unit)?,
     canSearchOverride: Boolean? = null,
 ) {
     val dist = state.distribution
@@ -854,6 +859,33 @@ private fun MarketPremiumReferenceBody(
                 Spacer(modifier = Modifier.width(5.dp))
                 Text(
                     text = "估值核算",
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        val hasCardContent = hasAnyPriced ||
+            state.currentTopicPricing?.let(::formatCurrentTopicPricingSummary) != null
+        if (onReplyWithCard != null && hasCardContent) {
+            OutlinedButton(
+                onClick = onReplyWithCard,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.primary,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Image,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "卡片回帖",
                     style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                     softWrap = false,

@@ -540,6 +540,7 @@ fun TopicComposerScreen(
         }
         VpsValuationBottomSheet(
             primaryActionLabel = "插入发帖正文",
+            cardPrimaryActionLabel = "上传图卡插入正文",
             onInsertMarkdown = { generatedMarkdown ->
                 showValuationSheet = false
                 applyEditorTransform { current ->

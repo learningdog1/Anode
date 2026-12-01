@@ -133,6 +133,7 @@ import com.nodeseek.app.ui.netbench.insertNetBenchMarkdownAtCursor
 import com.nodeseek.app.ui.ssh.SshQuickInsertSheet
 import com.nodeseek.app.ui.theme.NodePulseMotion
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
+import com.nodeseek.app.domain.valuation.TradeMarketReferenceState
 import com.nodeseek.app.domain.valuation.ValuationMode
 import com.nodeseek.app.ui.valuation.VpsValuationBottomSheet
 import com.nodeseek.app.ui.valuation.buildValuationSheetPrefill
@@ -220,6 +221,7 @@ internal fun ReplyComposerBottomSheet(
     initialValuationMachineLabel: String = "",
     initialValuationSourceTitle: String = "",
     initialValuationSourceMarkdown: String? = null,
+    initialMarketReference: TradeMarketReferenceState? = null,
     excludeTopicId: Long? = null,
 ) {
     val appContainer = LocalAppContainer.current
@@ -673,6 +675,7 @@ internal fun ReplyComposerBottomSheet(
         }
         VpsValuationBottomSheet(
             primaryActionLabel = "插入回复内容",
+            cardPrimaryActionLabel = "上传图卡插入回复",
             onInsertMarkdown = { markdown ->
                 showValuationSheet = false
                 applyTransform { insertMarkdownBlockAtCursor(it, markdown) }
@@ -687,6 +690,7 @@ internal fun ReplyComposerBottomSheet(
             initialTargetSpreadText = valuationPrefill.targetSpreadText,
             initialCyclePreset = valuationPrefill.cyclePreset,
             initialExpiryDateText = valuationPrefill.expiryDateText,
+            initialMarketReference = initialMarketReference,
             marketReferenceRepository = appContainer.tradeMarketReferenceRepository,
             excludeTopicId = excludeTopicId,
         )

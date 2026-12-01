@@ -47,8 +47,12 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CurrencyExchange
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Sync
@@ -59,6 +63,7 @@ import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDefaults
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -102,6 +107,8 @@ import com.nodeseek.app.data.valuation.CurrencyRateQuote
 import com.nodeseek.app.data.valuation.ExchangeRateRepository
 import com.nodeseek.app.data.valuation.FxRatesState
 import com.nodeseek.app.di.LocalAppContainer
+import com.nodeseek.app.domain.repository.ImageHostRepository
+import com.nodeseek.app.domain.repository.SettingsRepository
 import com.nodeseek.app.domain.valuation.BillingCyclePreset
 import com.nodeseek.app.domain.valuation.DealSpreadStatus
 import com.nodeseek.app.domain.valuation.FeePayer
@@ -141,10 +148,13 @@ import com.nodeseek.app.ui.theme.pulseBouncyClickable
 import com.nodeseek.app.ui.theme.pulseCard
 import com.nodeseek.app.ui.theme.pulseHeroCard
 import com.nodeseek.app.ui.theme.withTabularNumbers
+import com.nodeseek.app.ui.topic.NodeImageApiKeySetupDialog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.math.BigDecimal
 import java.time.Instant
@@ -172,6 +182,15 @@ private enum class TimePickerTarget(val title: String) {
 private enum class CurrencyPickerTarget(val title: String) {
     RENEWAL("选择续费币种"),
     PUSH("选择 Push 费币种"),
+}
+
+private enum class ValuationOutputFormat(
+    val label: String,
+    val subtitle: String,
+) {
+    SUMMARY_CARD("精简摘要", "适合回帖与快捷文字报价"),
+    THREE_COLUMN_TABLE("三栏表格", "适合发帖正文展示详细核算表"),
+    IMAGE_CARD("图片卡片", "生成高清 1000px 估值参考卡片图，上传 NodeImage 回帖"),
 }
 
 /**
@@ -374,6 +393,20 @@ fun VpsValuationBottomSheet(
     initialTargetSpreadText: String = "0",
     initialCyclePreset: BillingCyclePreset = BillingCyclePreset.ANNUAL,
     initialExpiryDateText: String? = null,
+    initialMarketReference: TradeMarketReferenceState? = null,
+    cardPrimaryActionLabel: String = "卡片图片回帖",
+    onInsertCardMarkdown: ((String) -> Unit)? = null,
+    onBeforeCardUploadCheck: (() -> Boolean)? = null,
+    imageHostRepository: ImageHostRepository? = if (LocalInspectionMode.current) {
+        null
+    } else {
+        LocalAppContainer.current.imageHostRepository
+    },
+    settingsRepository: SettingsRepository? = if (LocalInspectionMode.current) {
+        null
+    } else {
+        LocalAppContainer.current.settingsRepository
+    },
 ) {
     val context = LocalContext.current
     val isInspection = LocalInspectionMode.current
@@ -425,7 +458,17 @@ fun VpsValuationBottomSheet(
     val latestMarketQuery by rememberUpdatedState(effectiveMarketQuery)
     var activeMarketSearchJob by remember { mutableStateOf<Job?>(null) }
     val autoRemoteSearchedQueries = remember(marketReferenceRepository) { mutableSetOf<String>() }
-    var marketRefState by remember { mutableStateOf(TradeMarketReferenceState(query = effectiveMarketQuery)) }
+    var marketRefState by remember(initialMarketReference) {
+        mutableStateOf(
+            if (initialMarketReference != null &&
+                initialMarketReference.query.equals(effectiveMarketQuery, ignoreCase = true)
+            ) {
+                initialMarketReference
+            } else {
+                TradeMarketReferenceState(query = effectiveMarketQuery)
+            },
+        )
+    }
     var marketCooldownSec by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(effectiveMarketQuery, marketReferenceRepository, excludeTopicId, isInspection) {
@@ -435,6 +478,14 @@ fun VpsValuationBottomSheet(
         val querySnapshot = effectiveMarketQuery
         if (querySnapshot.isBlank()) {
             marketRefState = TradeMarketReferenceState(query = "")
+            return@LaunchedEffect
+        }
+        val seededMatch = initialMarketReference?.takeIf {
+            it.query.equals(querySnapshot, ignoreCase = true) &&
+                (it.hasRemoteResults || (it.distribution?.pricedTopicCount ?: 0) > 0)
+        }
+        if (seededMatch != null) {
+            marketRefState = seededMatch
             return@LaunchedEffect
         }
         delay(250L)
@@ -558,10 +609,41 @@ fun VpsValuationBottomSheet(
     val middlemanPayer = remember(middlemanPayerName) { FeePayer.valueOf(middlemanPayerName) }
 
     // Output style & preview state
-    var markdownStyleName by rememberSaveable { mutableStateOf(initialMarkdownStyle.name) }
-    val markdownStyle = remember(markdownStyleName) { ValuationMarkdownStyle.valueOf(markdownStyleName) }
+    val isAppDark = NodePulseThemeTokens.isDark
+    var outputFormatName by rememberSaveable(initialMarkdownStyle) {
+        mutableStateOf(
+            when (initialMarkdownStyle) {
+                ValuationMarkdownStyle.SUMMARY_CARD -> ValuationOutputFormat.SUMMARY_CARD.name
+                ValuationMarkdownStyle.THREE_COLUMN_TABLE -> ValuationOutputFormat.THREE_COLUMN_TABLE.name
+            },
+        )
+    }
+    val outputFormat = remember(outputFormatName) { ValuationOutputFormat.valueOf(outputFormatName) }
+    val markdownStyle = remember(outputFormat) {
+        when (outputFormat) {
+            ValuationOutputFormat.THREE_COLUMN_TABLE -> ValuationMarkdownStyle.THREE_COLUMN_TABLE
+            ValuationOutputFormat.SUMMARY_CARD,
+            ValuationOutputFormat.IMAGE_CARD,
+            -> ValuationMarkdownStyle.SUMMARY_CARD
+        }
+    }
+    var cardThemeName by rememberSaveable {
+        mutableStateOf(if (isAppDark) ValuationCardTheme.DARK.name else ValuationCardTheme.LIGHT.name)
+    }
+    val cardTheme = remember(cardThemeName) { ValuationCardTheme.valueOf(cardThemeName) }
+    var includeMarketInCard by rememberSaveable { mutableStateOf(true) }
+    var includeSamplesInCard by rememberSaveable { mutableStateOf(false) }
     var showRawMarkdown by rememberSaveable { mutableStateOf(false) }
     var copiedBadgeVisible by remember { mutableStateOf(false) }
+    var showCardPreviewSheet by remember { mutableStateOf(false) }
+    var showCardApiKeyDialog by remember { mutableStateOf(false) }
+    var isUploadingCard by remember { mutableStateOf(false) }
+    var isSavingCard by remember { mutableStateOf(false) }
+    var cardUploadError by remember { mutableStateOf<String?>(null) }
+
+    val cardUploadCoordinator = remember(imageHostRepository) {
+        imageHostRepository?.let { ValuationCardUploadCoordinator(imageHostRepository = it) }
+    }
 
     // Picker & dialog states
     var datePickerTarget by remember { mutableStateOf<DatePickerTarget?>(null) }
@@ -653,6 +735,82 @@ fun VpsValuationBottomSheet(
                 fxSourceNote = fxSourceNote,
             )
             is VpsValuationOutcome.Invalid -> ""
+        }
+    }
+
+    val successResult = (outcome as? VpsValuationOutcome.Success)?.result
+    val hasMarketDataForCard = remember(marketRefState) {
+        AndroidValuationCardImageGenerator.hasRenderableMarketData(marketRefState)
+    }
+    val hasMarketSamplesForCard = remember(marketRefState) {
+        val dist = marketRefState.distribution
+        dist != null && (dist.observations.isNotEmpty() || dist.askOnlyObservations.isNotEmpty())
+    }
+    val cardRequest = remember(
+        successResult,
+        fxSourceNote,
+        marketRefState,
+        hasMarketDataForCard,
+        hasMarketSamplesForCard,
+        includeMarketInCard,
+        includeSamplesInCard,
+        cardTheme,
+    ) {
+        successResult?.let { result ->
+            ValuationReferenceCardRequest(
+                valuationResult = result,
+                fxSourceNote = fxSourceNote,
+                marketReference = marketRefState.takeIf { hasMarketDataForCard },
+                includeMarketReference = hasMarketDataForCard && includeMarketInCard,
+                includeMarketSamples = hasMarketSamplesForCard && includeMarketInCard && includeSamplesInCard,
+                theme = cardTheme,
+            )
+        }
+    }
+
+    fun uploadInlineCardAndInsert(skipKeyCheck: Boolean = false) {
+        val req = cardRequest ?: return
+        val coordinator = cardUploadCoordinator
+        if (coordinator == null) {
+            cardUploadError = "当前环境暂不支持图床上传"
+            return
+        }
+        if (onBeforeCardUploadCheck != null && !onBeforeCardUploadCheck()) {
+            return
+        }
+        if (!skipKeyCheck) {
+            val key = settingsRepository?.settings?.value?.nodeImageApiKey?.trim().orEmpty()
+            if (settingsRepository != null && key.isEmpty()) {
+                showCardApiKeyDialog = true
+                return
+            }
+        }
+        coroutineScope.launch {
+            isUploadingCard = true
+            cardUploadError = null
+            try {
+                val res = coordinator.renderAndUpload(req)
+                res.fold(
+                    onSuccess = { uploaded ->
+                        isUploadingCard = false
+                        onCopiedFeedback?.invoke(
+                            if (uploaded.fromCache) "已复用已上传的估值参考卡片" else "估值参考卡片已上传至 NodeImage",
+                        )
+                        (onInsertCardMarkdown ?: onInsertMarkdown).invoke(uploaded.markdownEmbed)
+                    },
+                    onFailure = { err ->
+                        isUploadingCard = false
+                        cardUploadError = err.message?.takeIf { it.isNotBlank() }
+                            ?: "上传估值卡片失败，请检查网络或 NodeImage 密钥"
+                    },
+                )
+            } catch (ce: CancellationException) {
+                isUploadingCard = false
+                throw ce
+            } catch (t: Throwable) {
+                isUploadingCard = false
+                cardUploadError = t.message?.takeIf { it.isNotBlank() } ?: "生成或上传估值卡片失败"
+            }
         }
     }
 
@@ -1288,86 +1446,237 @@ fun VpsValuationBottomSheet(
                     }
                 }
 
-                // Output Style Selector & Live Markdown Preview Card
+                // Output Style Selector & Live Preview Card (Markdown + Image Card)
                 ValuationFormSectionCard(
                     title = "输出排版模板与预览",
                     icon = Icons.Rounded.Visibility,
                     trailing = {
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .border(0.8.dp, ext.cardBorder, CircleShape)
-                                .pulseBouncyClickable(
-                                    pressedScale = NodePulseMotion.chipPressScale,
-                                    role = Role.Button,
-                                    onClick = { showRawMarkdown = !showRawMarkdown },
+                        if (outputFormat == ValuationOutputFormat.IMAGE_CARD) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .border(0.8.dp, ext.cardBorder, CircleShape)
+                                    .pulseBouncyClickable(
+                                        pressedScale = NodePulseMotion.chipPressScale,
+                                        role = Role.Button,
+                                        onClick = {
+                                            cardThemeName = if (cardTheme == ValuationCardTheme.LIGHT) {
+                                                ValuationCardTheme.DARK.name
+                                            } else {
+                                                ValuationCardTheme.LIGHT.name
+                                            }
+                                            cardUploadError = null
+                                        },
+                                    )
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (cardTheme == ValuationCardTheme.LIGHT) {
+                                        Icons.Rounded.DarkMode
+                                    } else {
+                                        Icons.Rounded.LightMode
+                                    },
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(13.dp),
                                 )
-                                .padding(horizontal = 9.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (showRawMarkdown) Icons.Rounded.Visibility else Icons.Rounded.Code,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = if (showRawMarkdown) "渲染预览" else "查看源码",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
+                                Text(
+                                    text = if (cardTheme == ValuationCardTheme.LIGHT) "切深色卡" else "切浅色卡",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .border(0.8.dp, ext.cardBorder, CircleShape)
+                                    .pulseBouncyClickable(
+                                        pressedScale = NodePulseMotion.chipPressScale,
+                                        role = Role.Button,
+                                        onClick = { showRawMarkdown = !showRawMarkdown },
+                                    )
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (showRawMarkdown) Icons.Rounded.Visibility else Icons.Rounded.Code,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = if (showRawMarkdown) "渲染预览" else "查看源码",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                         }
                     },
                 ) {
                     SortSegmentedSwitcher(
                         options = remember {
-                            ValuationMarkdownStyle.entries.map { SortSegmentItem(it, it.label) }
+                            ValuationOutputFormat.entries.map { SortSegmentItem(it, it.label) }
                         },
-                        selectedValue = markdownStyle,
-                        onSelect = { markdownStyleName = it.name },
+                        selectedValue = outputFormat,
+                        onSelect = {
+                            outputFormatName = it.name
+                            cardUploadError = null
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
-                        text = markdownStyle.subtitle,
+                        text = outputFormat.subtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .pulseCard(
-                                shape = PulseArchitecturalShapes.MediumBadge,
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
-                                elevation = PulseElevation.None,
-                            )
-                            .padding(12.dp),
+                    if (outputFormat == ValuationOutputFormat.IMAGE_CARD &&
+                        (hasMarketDataForCard || hasMarketSamplesForCard)
                     ) {
-                        when {
-                            outcome is VpsValuationOutcome.Invalid -> {
-                                Text(
-                                    text = outcome.errors.joinToString("；"),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (hasMarketDataForCard) {
+                                FilterChip(
+                                    selected = includeMarketInCard,
+                                    onClick = {
+                                        includeMarketInCard = !includeMarketInCard
+                                        cardUploadError = null
+                                    },
+                                    leadingIcon = if (includeMarketInCard) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "附带同款行情",
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
                                 )
                             }
-                            showRawMarkdown -> {
-                                SelectionContainer {
+                            if (hasMarketSamplesForCard && includeMarketInCard) {
+                                FilterChip(
+                                    selected = includeSamplesInCard,
+                                    onClick = {
+                                        includeSamplesInCard = !includeSamplesInCard
+                                        cardUploadError = null
+                                    },
+                                    leadingIcon = if (includeSamplesInCard) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "附带参考样本",
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    if (outputFormat == ValuationOutputFormat.IMAGE_CARD) {
+                        when {
+                            outcome is VpsValuationOutcome.Invalid -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .pulseCard(
+                                            shape = PulseArchitecturalShapes.MediumBadge,
+                                            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                            elevation = PulseElevation.None,
+                                        )
+                                        .padding(12.dp),
+                                ) {
                                     Text(
-                                        text = generatedMarkdown,
-                                        style = NodePulseThemeTokens.extraTypography.codeBody,
-                                        color = MaterialTheme.colorScheme.onSurface,
+                                        text = outcome.errors.joinToString("；"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
                                     )
                                 }
                             }
-                            else -> {
-                                MarkdownRenderer(
-                                    markdown = generatedMarkdown,
-                                    bodyStyle = MaterialTheme.typography.bodySmall,
+                            cardRequest != null -> {
+                                ValuationCardBitmapPreviewBox(
+                                    request = cardRequest,
+                                    onExpandClick = { showCardPreviewSheet = true },
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
+                            }
+                        }
+
+                        cardUploadError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pulseCard(
+                                    shape = PulseArchitecturalShapes.MediumBadge,
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                    elevation = PulseElevation.None,
+                                )
+                                .padding(12.dp),
+                        ) {
+                            when {
+                                outcome is VpsValuationOutcome.Invalid -> {
+                                    Text(
+                                        text = outcome.errors.joinToString("；"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                                showRawMarkdown -> {
+                                    SelectionContainer {
+                                        Text(
+                                            text = generatedMarkdown,
+                                            style = NodePulseThemeTokens.extraTypography.codeBody,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    MarkdownRenderer(
+                                        markdown = generatedMarkdown,
+                                        bodyStyle = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1382,118 +1691,326 @@ fun VpsValuationBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val isValid = outcome is VpsValuationOutcome.Success && generatedMarkdown.isNotEmpty()
-                Row(
-                    modifier = Modifier
-                        .height(44.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        .border(
-                            width = 0.9.dp,
-                            color = ext.cardBorder,
-                            shape = CircleShape,
-                        )
-                        .pulseBouncyClickable(
-                            enabled = isValid,
-                            pressedScale = NodePulseMotion.chipPressScale,
-                            role = Role.Button,
-                            onClick = {
-                                if (isValid) {
-                                    copyToClipboard(context, generatedMarkdown)
-                                    copiedBadgeVisible = true
-                                    onCopiedFeedback?.invoke("已复制估值结果到剪贴板")
-                                }
-                            },
-                        )
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = if (copiedBadgeVisible) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        tint = if (isValid) {
-                            if (copiedBadgeVisible) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
+                if (outputFormat == ValuationOutputFormat.IMAGE_CARD) {
+                    Row(
+                        modifier = Modifier
+                            .height(44.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .border(
+                                width = 0.9.dp,
+                                color = ext.cardBorder,
+                                shape = CircleShape,
+                            )
+                            .pulseBouncyClickable(
+                                enabled = isValid && cardRequest != null && !isSavingCard && !isUploadingCard,
+                                pressedScale = NodePulseMotion.chipPressScale,
+                                role = Role.Button,
+                                onClick = {
+                                    val req = cardRequest ?: return@pulseBouncyClickable
+                                    coroutineScope.launch {
+                                        isSavingCard = true
+                                        val rendered = withContext(Dispatchers.Default) {
+                                            AndroidValuationCardImageGenerator.renderCard(req)
+                                        }
+                                        val saved = if (rendered != null) {
+                                            withContext(Dispatchers.IO) {
+                                                AndroidValuationCardImageGenerator.saveToGallery(context, rendered)
+                                            }
+                                        } else {
+                                            Result.failure(IllegalStateException("渲染估值卡片失败"))
+                                        }
+                                        isSavingCard = false
+                                        saved.fold(
+                                            onSuccess = {
+                                                onCopiedFeedback?.invoke("估值卡片已保存至相册 Pictures/Anode")
+                                            },
+                                            onFailure = { err ->
+                                                onCopiedFeedback?.invoke(err.message ?: "保存卡片失败")
+                                            },
+                                        )
+                                    }
+                                },
+                            )
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (isSavingCard) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
                         } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-                        },
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = if (copiedBadgeVisible) "已复制" else "复制",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        color = if (isValid) {
-                            if (copiedBadgeVisible) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-                        },
-                    )
-                }
-
-                val ctaBg = if (isValid) {
-                    Modifier.background(PulseBrushes.brandGradient())
-                } else {
-                    Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                }
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp)
-                        .then(
-                            if (isValid && !NodePulseThemeTokens.isDark) {
-                                Modifier.shadow(
-                                    elevation = PulseElevation.Card,
-                                    shape = CircleShape,
-                                    ambientColor = ext.softShadowColor,
-                                    spotColor = ext.softShadowColor,
-                                )
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = if (isValid) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                },
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Text(
+                            text = "保存",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            color = if (isValid) {
+                                MaterialTheme.colorScheme.onSurface
                             } else {
-                                Modifier
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
                             },
                         )
-                        .clip(CircleShape)
-                        .then(ctaBg)
-                        .pulseBouncyClickable(
-                            enabled = isValid,
-                            pressedScale = NodePulseMotion.chipPressScale,
-                            role = Role.Button,
-                            onClick = {
-                                if (isValid) {
-                                    onInsertMarkdown(generatedMarkdown)
-                                }
-                            },
-                        )
-                        .padding(horizontal = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    val ctaTint = if (isValid) {
-                        MaterialTheme.colorScheme.onPrimary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                     }
-                    Icon(
-                        imageVector = Icons.Rounded.Calculate,
-                        contentDescription = null,
-                        tint = ctaTint,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(7.dp))
-                    Text(
-                        text = primaryActionLabel,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = ctaTint,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+
+                    val canUpload = isValid && cardRequest != null && !isUploadingCard && cardUploadCoordinator != null
+                    val ctaBg = if (canUpload) {
+                        Modifier.background(PulseBrushes.brandGradient())
+                    } else {
+                        Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .then(
+                                if (canUpload && !NodePulseThemeTokens.isDark) {
+                                    Modifier.shadow(
+                                        elevation = PulseElevation.Card,
+                                        shape = CircleShape,
+                                        ambientColor = ext.softShadowColor,
+                                        spotColor = ext.softShadowColor,
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .clip(CircleShape)
+                            .then(ctaBg)
+                            .pulseBouncyClickable(
+                                enabled = canUpload,
+                                pressedScale = NodePulseMotion.chipPressScale,
+                                role = Role.Button,
+                                onClick = { uploadInlineCardAndInsert() },
+                            )
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        if (isUploadingCard) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "上传图卡中…",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        } else {
+                            val ctaTint = if (canUpload) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = null,
+                                tint = ctaTint,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(7.dp))
+                            Text(
+                                text = cardPrimaryActionLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = ctaTint,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .height(44.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .border(
+                                width = 0.9.dp,
+                                color = ext.cardBorder,
+                                shape = CircleShape,
+                            )
+                            .pulseBouncyClickable(
+                                enabled = isValid,
+                                pressedScale = NodePulseMotion.chipPressScale,
+                                role = Role.Button,
+                                onClick = {
+                                    if (isValid) {
+                                        copyToClipboard(context, generatedMarkdown)
+                                        copiedBadgeVisible = true
+                                        onCopiedFeedback?.invoke("已复制估值结果到剪贴板")
+                                    }
+                                },
+                            )
+                            .padding(horizontal = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (copiedBadgeVisible) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            tint = if (isValid) {
+                                if (copiedBadgeVisible) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            },
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = if (copiedBadgeVisible) "已复制" else "复制",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            color = if (isValid) {
+                                if (copiedBadgeVisible) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .height(44.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isValid) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                            )
+                            .border(
+                                width = 0.9.dp,
+                                color = if (isValid) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                                } else {
+                                    ext.cardBorder
+                                },
+                                shape = CircleShape,
+                            )
+                            .pulseBouncyClickable(
+                                enabled = isValid,
+                                pressedScale = NodePulseMotion.chipPressScale,
+                                role = Role.Button,
+                                onClickLabel = "以卡片图片形式回帖",
+                                onClick = {
+                                    if (isValid) {
+                                        showCardPreviewSheet = true
+                                    }
+                                },
+                            )
+                            .padding(horizontal = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        val chipTint = if (isValid) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Image,
+                            contentDescription = null,
+                            tint = chipTint,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "图卡",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            color = chipTint,
+                        )
+                    }
+
+                    val ctaBg = if (isValid) {
+                        Modifier.background(PulseBrushes.brandGradient())
+                    } else {
+                        Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .then(
+                                if (isValid && !NodePulseThemeTokens.isDark) {
+                                    Modifier.shadow(
+                                        elevation = PulseElevation.Card,
+                                        shape = CircleShape,
+                                        ambientColor = ext.softShadowColor,
+                                        spotColor = ext.softShadowColor,
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .clip(CircleShape)
+                            .then(ctaBg)
+                            .pulseBouncyClickable(
+                                enabled = isValid,
+                                pressedScale = NodePulseMotion.chipPressScale,
+                                role = Role.Button,
+                                onClick = {
+                                    if (isValid) {
+                                        onInsertMarkdown(generatedMarkdown)
+                                    }
+                                },
+                            )
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        val ctaTint = if (isValid) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Calculate,
+                            contentDescription = null,
+                            tint = ctaTint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = primaryActionLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = ctaTint,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -1676,6 +2193,45 @@ fun VpsValuationBottomSheet(
                 }
             },
             onDismiss = { fxEditCurrency = null },
+        )
+    }
+
+    // ── Valuation Card Image Preview & Upload Sheet ───────────────────────────
+    if (showCardPreviewSheet && successResult != null) {
+        ValuationCardPreviewSheet(
+            valuationResult = successResult,
+            fxSourceNote = fxSourceNote,
+            marketReference = marketRefState.takeIf { hasMarketDataForCard },
+            primaryActionLabel = cardPrimaryActionLabel,
+            initialTheme = cardTheme,
+            initialIncludeMarket = includeMarketInCard,
+            initialIncludeSamples = includeSamplesInCard,
+            onCardUploaded = { markdownEmbed, _ ->
+                showCardPreviewSheet = false
+                (onInsertCardMarkdown ?: onInsertMarkdown).invoke(markdownEmbed)
+            },
+            onDismiss = { showCardPreviewSheet = false },
+            onFeedbackMessage = onCopiedFeedback,
+            onBeforeUploadCheck = onBeforeCardUploadCheck,
+            imageHostRepository = imageHostRepository,
+            settingsRepository = settingsRepository,
+        )
+    }
+
+    // ── NodeImage API Key Dialog (Inline Card Upload) ─────────────────────────
+    if (showCardApiKeyDialog) {
+        NodeImageApiKeySetupDialog(
+            customMessage = "卡片图片回帖使用官方 NodeImage 图床（api.nodeimage.com）。请粘贴您的 X-API-Key，保存后将自动上传估值参考卡片。",
+            onSaveAndContinue = { rawKey ->
+                val trimmed = rawKey.trim()
+                if (trimmed.isEmpty()) return@NodeImageApiKeySetupDialog
+                showCardApiKeyDialog = false
+                coroutineScope.launch {
+                    settingsRepository?.setNodeImageApiKey(trimmed)
+                    uploadInlineCardAndInsert(skipKeyCheck = true)
+                }
+            },
+            onDismiss = { showCardApiKeyDialog = false },
         )
     }
 }

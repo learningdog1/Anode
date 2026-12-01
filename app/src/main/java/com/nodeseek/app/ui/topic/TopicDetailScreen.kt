@@ -196,6 +196,7 @@ import com.nodeseek.app.ui.composer.ImagePrivacyEditorSheet
 import com.nodeseek.app.ui.share.TopicLongImageShareSheet
 import com.nodeseek.app.ui.trade.TradeClosureSheet
 import com.nodeseek.app.ui.valuation.MarketPremiumReferenceCard
+import com.nodeseek.app.ui.valuation.ValuationCardPreviewSheet
 import com.nodeseek.app.ui.valuation.VpsValuationBottomSheet
 import com.nodeseek.app.ui.valuation.buildValuationSheetPrefill
 import com.nodeseek.app.ui.valuation.extractMarketQueryWithContext
@@ -326,6 +327,7 @@ fun TopicDetailScreen(
     var showTradeClosureSheet by rememberSaveable { mutableStateOf(false) }
     var showCarpoolStatusSheet by rememberSaveable { mutableStateOf(false) }
     var showMarketValuationSheet by rememberSaveable { mutableStateOf(false) }
+    var showMarketCardPreviewSheet by rememberSaveable { mutableStateOf(false) }
     var longImageShareTarget by remember { mutableStateOf<FloorComment?>(null) }
     var marketRefCooldownSec by remember { mutableIntStateOf(0) }
     val uploadedMarkdownChannel = remember { Channel<String>(Channel.BUFFERED) }
@@ -785,6 +787,7 @@ fun TopicDetailScreen(
                                         viewModel.searchTradeMarketReference(customQuery)
                                     },
                                     onOpenMarketValuation = { showMarketValuationSheet = true },
+                                    onReplyWithMarketCard = { showMarketCardPreviewSheet = true },
                                     onOpenMarketTopic = { targetId, targetTitle ->
                                         onOpenTopic(targetId, 0, targetTitle)
                                     },
@@ -1107,6 +1110,7 @@ fun TopicDetailScreen(
             initialValuationMachineLabel = replyValuationLabel,
             initialValuationSourceTitle = replySourceTitle,
             initialValuationSourceMarkdown = replySourceMarkdown,
+            initialMarketReference = uiState.marketReference,
             excludeTopicId = topicId,
         )
     }
@@ -1367,13 +1371,13 @@ fun TopicDetailScreen(
             )
         }
         VpsValuationBottomSheet(
-            primaryActionLabel = "复制估值报价",
+            primaryActionLabel = "插入回帖",
+            cardPrimaryActionLabel = "卡片图片回帖",
             onInsertMarkdown = { generatedMarkdown ->
                 showMarketValuationSheet = false
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                clipboard?.setPrimaryClip(ClipData.newPlainText("Anode Valuation", generatedMarkdown))
-                coroutineScope.launch { snackbarHostState.showSnackbar("已复制估值报价") }
+                viewModel.openReplySheetWithMarkdown(generatedMarkdown)
             },
+            onBeforeCardUploadCheck = viewModel::canPrepareReplyWithCard,
             onDismiss = { showMarketValuationSheet = false },
             initialMachineLabel = valuationPrefill.machineLabel,
             initialMode = valuationPrefill.mode,
@@ -1384,11 +1388,30 @@ fun TopicDetailScreen(
             initialTargetSpreadText = valuationPrefill.targetSpreadText,
             initialCyclePreset = valuationPrefill.cyclePreset,
             initialExpiryDateText = valuationPrefill.expiryDateText,
+            initialMarketReference = uiState.marketReference,
             onCopiedFeedback = { msg ->
                 coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
             },
             marketReferenceRepository = appContainer.tradeMarketReferenceRepository,
             excludeTopicId = topicId,
+        )
+    }
+
+    if (showMarketCardPreviewSheet) {
+        val topicTitleForCard = uiState.pageData?.title?.ifBlank { uiState.titleHint } ?: uiState.titleHint
+        ValuationCardPreviewSheet(
+            marketReference = uiState.marketReference,
+            topicTitleHint = topicTitleForCard,
+            primaryActionLabel = "上传图片并回帖",
+            onBeforeUploadCheck = viewModel::canPrepareReplyWithCard,
+            onCardUploaded = { markdownEmbed, _ ->
+                showMarketCardPreviewSheet = false
+                viewModel.openReplySheetWithMarkdown(markdownEmbed)
+            },
+            onFeedbackMessage = { msg ->
+                coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            onDismiss = { showMarketCardPreviewSheet = false },
         )
     }
 }
@@ -1917,6 +1940,7 @@ private fun MagazineArticleHeader(
     isMutatingTopic: Boolean = false,
     onSearchMarketRemote: ((String?) -> Unit)? = null,
     onOpenMarketValuation: (() -> Unit)? = null,
+    onReplyWithMarketCard: (() -> Unit)? = null,
     onOpenMarketTopic: ((Long, String) -> Unit)? = null,
     onQuickCarpoolStatus: ((String) -> Unit)? = null,
     onOpenCarpoolStatusSheet: (() -> Unit)? = null,
@@ -2218,6 +2242,7 @@ private fun MagazineArticleHeader(
                 onSearchWithQuery = { editedQuery -> onSearchMarketRemote?.invoke(editedQuery) },
                 onOpenTopic = onOpenMarketTopic,
                 onOpenValuation = onOpenMarketValuation,
+                onReplyWithCard = onReplyWithMarketCard,
             )
         }
 

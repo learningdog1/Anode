@@ -1790,6 +1790,43 @@ class TopicDetailViewModel(
     // ── Reply & Edit Reply Composer ───────────────────────────────────────────
 
     fun openReplySheet(quoteComment: FloorComment? = null) {
+        openReplySheetInternal(quoteComment = quoteComment, appendedMarkdownBlock = null)
+    }
+
+    /**
+     * Pre-flight guard invoked before uploading a generated valuation / market reference card
+     * image to NodeImage so unauthenticated users or locked threads fail fast before upload.
+     */
+    fun canPrepareReplyWithCard(): Boolean {
+        if (!ensureAuthenticatedForAction()) return false
+        val page = deriveTopicSnapshot().pageData
+        if (page?.isLocked == true) {
+            _events.trySend(TopicDetailUiEvent.ShowMessage("该主题已锁定，无法发布新回复"))
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Opens the reply composer pre-filled (or cleanly appended) with [markdownBlock] — used by
+     * Valuation & Market Reference card-image replies and inline valuation quote insertions.
+     */
+    fun openReplySheetWithMarkdown(
+        markdownBlock: String,
+        quoteComment: FloorComment? = null,
+    ) {
+        val cleanBlock = markdownBlock.trim()
+        if (cleanBlock.isEmpty()) {
+            openReplySheet(quoteComment = quoteComment)
+            return
+        }
+        openReplySheetInternal(quoteComment = quoteComment, appendedMarkdownBlock = cleanBlock)
+    }
+
+    private fun openReplySheetInternal(
+        quoteComment: FloorComment?,
+        appendedMarkdownBlock: String?,
+    ) {
         if (!ensureAuthenticatedForAction()) return
         val page = deriveTopicSnapshot().pageData
         if (page?.isLocked == true) {
@@ -1814,11 +1851,28 @@ class TopicDetailViewModel(
                 ""
             }
 
-            val mergedMarkdown = when {
+            val withQuote = when {
                 quotePrefix.isEmpty() -> baseText
                 baseText.isBlank() -> quotePrefix
                 baseText.contains("@${quoteComment!!.author.username} #${quoteComment.floorNumber}") -> baseText
                 else -> "$quotePrefix$baseText"
+            }
+
+            val mergedMarkdown = if (!appendedMarkdownBlock.isNullOrBlank()) {
+                if (withQuote.contains(appendedMarkdownBlock)) {
+                    withQuote
+                } else if (withQuote.isBlank()) {
+                    appendedMarkdownBlock
+                } else {
+                    val separator = when {
+                        withQuote.endsWith("\n\n") -> ""
+                        withQuote.endsWith("\n") -> "\n"
+                        else -> "\n\n"
+                    }
+                    "$withQuote$separator$appendedMarkdownBlock"
+                }
+            } else {
+                withQuote
             }
 
             internalState.update { state ->
@@ -1836,7 +1890,7 @@ class TopicDetailViewModel(
                 )
             }
 
-            if (quotePrefix.isNotEmpty()) {
+            if (quotePrefix.isNotEmpty() || !appendedMarkdownBlock.isNullOrBlank()) {
                 scheduleReplyDraftSave(mergedMarkdown, editingCommentId = null)
             }
         }
