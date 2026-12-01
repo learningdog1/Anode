@@ -6,7 +6,7 @@
 
 面向 [NodeSeek](https://www.nodeseek.com) 主机与开发者社区的原生 Android 客户端
 
-[![Release](https://img.shields.io/badge/Release-v2.13.1-2D637E?style=for-the-badge)](https://github.com/learningdog1/Anode/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v2.13.2-2D637E?style=for-the-badge)](https://github.com/learningdog1/Anode/releases/latest)
 [![Android](https://img.shields.io/badge/Android-8.0%2B-0B7A75?style=for-the-badge&logo=android&logoColor=white)](https://github.com/learningdog1/Anode/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-C86D00?style=for-the-badge)](LICENSE)
 
@@ -29,9 +29,9 @@
 ## 下载与安装
 
 > [!TIP]
-> 前往 [**GitHub Releases (`v2.13.1`)**](https://github.com/learningdog1/Anode/releases/latest) 下载已签名正式版 `Anode-v2.13.1-release.apk` 直接安装，后续支持在应用内检查与更新。
+> 前往 [**GitHub Releases (`v2.13.2`)**](https://github.com/learningdog1/Anode/releases/latest) 下载已签名正式版 `Anode-v2.13.2-release.apk` 直接安装，后续支持在应用内检查与更新。
 
-- **包名与版本**：`com.nodeseek.app` · 当前正式版 `v2.13.1`（`versionCode = 29`）
+- **包名与版本**：`com.nodeseek.app` · 当前正式版 `v2.13.2`（`versionCode = 31`）
 - **系统要求**：Android 8.0+（`minSdk = 26`，`targetSdk = 36`），适配手机、平板与折叠屏双栏浏览
 
 ---
@@ -41,7 +41,7 @@
 | 模块 | 核心能力 |
 | :--- | :--- |
 | **社区浏览与创作** | 脉冲信息流、自定义首页频道排序、离开期间速览、全站统一搜索、离线收藏与续读足迹、杂志级帖子阅读（ANSI / `:::: tabs` / WebM 动图贴纸）、投票与星尘打赏、杂志长图二维码分享、Markdown 发帖、图片隐私打码编辑与 NodeImage 云端相册 |
-| **交易、拼车与风控** | 15 币种 VPS 剩余价值双向折算（总价 / 溢价）、同款市场溢价参考、卖家交易信誉卡（曝光初筛 + 官方交易平台成交明细）、已出结帖脱敏与交割清单、拼车分摊计算器与车位状态管理 |
+| **交易、拼车与风控** | 15 币种 VPS 剩余价值双向折算（总价 / 溢价）、同款市场溢价参考与高清估值参考卡片一键图卡回帖、卖家交易信誉卡（曝光初筛 + 官方交易平台成交明细）、已出结帖脱敏与交割清单、拼车分摊计算器与车位状态管理 |
 | **主机监控与域名资产** | 哪吒 v0/v1 与 Komari（含 RPC2）2s 实时探针、流量耗尽预测与闲置识别、票根式多币种 VPS 资产账本与一键出机发帖、独立域名 RDAP 到期与 HTTPS TLS 证书巡检 |
 | **手机端测机与轻量 SSH** | 物理网卡绑定 ICMP Ping / TCPing、原生并发 `iperf3`、去程与一键 VPS 反向回程 Traceroute、原生 IP 鉴定、自动出图测评报告、购入基线 `Before vs After` 对比、加密 SSH 主机保险库、探针 WebSocket 终端、SFTP 文件抽屉与 NodeQuality 官方四栏导出 |
 | **邮箱、活动与雷达** | 会话隔离 Seek 邮箱（`seek.li`）、OTP 验证码守望与通知栏一键复制、VPS/域名账单邮件自动入库、社区活动聚合与 drand 链上验奖、LET 海外促销聚合、VPS 补货监控、关键词/正则脉搏雷达与 Telegram / Bark / Webhook 外部告警转发 |
@@ -78,8 +78,8 @@
 </td>
 <td valign="top">
 
-- **15 币种双向 VPS 估值**：高精度 `BigDecimal` 计算引擎覆盖 15 种货币（13 种 ECB 实时汇率同步 + 离线兜底与手动校准），支持固定天数与闰年自然周期；支持**按总价算溢价 / 按溢价算总价**双向无损切换，从交易帖打开自动带入续费/周期/到期与报价，并支持 Push 过户费与中介费分摊，一键插入精简摘要或三栏核算表。
-- **同款市场溢价参考**：基于正向白名单与 60+ 主流商家别名精准识别机型，在搜索接口异常时自动降级至交易版兜底，分层展示同款总价 / 溢价中位数与本帖估价。
+- **15 币种双向 VPS 估值与图卡回帖**：高精度 `BigDecimal` 计算引擎覆盖 15 种货币（13 种 ECB 实时汇率同步 + 离线兜底与手动校准），支持固定天数与闰年自然周期；支持**按总价算溢价 / 按溢价算总价**双向无损切换，从交易帖打开自动带入续费/周期/到期与报价，并支持 Push 过户费与中介费分摊；支持精简摘要、三栏核算表以及**高清 `1000px` 估值参考卡片图片**（浅/深双主题、环形周期表盘、P25~P75 市场区间箱线图）上传 NodeImage 直接图卡回帖或发帖。
+- **同款市场溢价参考**：基于正向白名单与 60+ 主流商家别名精准识别机型，在搜索接口异常时自动降级至交易版兜底，分层展示同款总价 / 溢价中位数与本帖估价，并支持在交易帖内一键生成同款参考图卡回帖。
 - **卖家交易信誉卡**：默认通过曝光版快照零搜索初筛风险，支持按需深度检索、多页历史交易帖统计与本机私人标签备注；可选配置 **NodeSeek 官方交易平台**（`agent.nodeseek.org`）API Key 查看官方成交场次、累计金额与分角色明细。
 - **已出结帖与拼车工具**：**结帖与交割助手**可一键标题标记 `[已出]`、自动检测并脱敏正文中的 IP / 邮箱 / 密码 Token；**拼车工具**支持多人月/季/年分摊与跳车按天退费计算，以及一键更新拼车帖车位与满车状态。
 
