@@ -6,7 +6,7 @@
 
 面向 [NodeSeek](https://www.nodeseek.com) 主机与开发者社区的原生 Android 客户端
 
-[![Release](https://img.shields.io/badge/Release-v2.13.2-2D637E?style=for-the-badge)](https://github.com/learningdog1/Anode/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v3.0.0-2D637E?style=for-the-badge)](https://github.com/learningdog1/Anode/releases/latest)
 [![Android](https://img.shields.io/badge/Android-8.0%2B-0B7A75?style=for-the-badge&logo=android&logoColor=white)](https://github.com/learningdog1/Anode/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-C86D00?style=for-the-badge)](LICENSE)
 
@@ -29,9 +29,9 @@
 ## 下载与安装
 
 > [!TIP]
-> 前往 [**GitHub Releases (`v2.13.2`)**](https://github.com/learningdog1/Anode/releases/latest) 下载已签名正式版 `Anode-v2.13.2-release.apk` 直接安装，后续支持在应用内检查与更新。
+> 前往 [**GitHub Releases (`v3.0.0`)**](https://github.com/learningdog1/Anode/releases/latest) 下载已签名正式版 `Anode-v3.0.0-release.apk` 直接安装，后续支持在应用内检查与更新。
 
-- **包名与版本**：`com.nodeseek.app` · 当前正式版 `v2.13.2`（`versionCode = 31`）
+- **包名与版本**：`com.nodeseek.app` · 当前正式版 `v3.0.0`（`versionCode = 32`）
 - **系统要求**：Android 8.0+（`minSdk = 26`，`targetSdk = 36`），适配手机、平板与折叠屏双栏浏览
 
 ---
@@ -40,7 +40,7 @@
 
 | 模块 | 核心能力 |
 | :--- | :--- |
-| **社区浏览与创作** | 脉冲信息流、自定义首页频道排序、离开期间速览、全站统一搜索、离线收藏与续读足迹、杂志级帖子阅读（ANSI / `:::: tabs` / WebM 动图贴纸）、投票与星尘打赏、杂志长图二维码分享、Markdown 发帖、图片隐私打码编辑与 NodeImage 云端相册 |
+| **社区浏览与创作** | 脉冲信息流、自定义首页频道排序、离开期间速览、全站统一搜索、离线收藏与续读足迹、杂志级帖子阅读（ANSI / `:::: tabs` / WebM 动图贴纸）、投票与星尘打赏、杂志长图二维码分享、Markdown 发帖与私信插图、图片隐私打码编辑与 NodeImage 云端相册 |
 | **交易、拼车与风控** | 15 币种 VPS 剩余价值双向折算（总价 / 溢价）、同款市场溢价参考与高清估值参考卡片一键图卡回帖、卖家交易信誉卡（曝光初筛 + 官方交易平台成交明细）、已出结帖脱敏与交割清单、拼车分摊计算器与车位状态管理 |
 | **主机监控与域名资产** | 哪吒 v0/v1 与 Komari（含 RPC2）2s 实时探针、流量耗尽预测与闲置识别、票根式多币种 VPS 资产账本与一键出机发帖、独立域名 RDAP 到期与 HTTPS TLS 证书巡检 |
 | **手机端测机与轻量 SSH** | 物理网卡绑定 ICMP Ping / TCPing、原生并发 `iperf3`、去程与一键 VPS 反向回程 Traceroute、原生 IP 鉴定、自动出图测评报告、购入基线 `Before vs After` 对比、加密 SSH 主机保险库、探针 WebSocket 终端、SFTP 文件抽屉与 NodeQuality 官方四栏导出 |
@@ -181,7 +181,7 @@
 </td>
 <td valign="top">
 
-- **多账号与社区工具**：支持**多账号加密分槽隔离切换**（切换不注销他端会话）；个人中心集成一行紧凑签到条（固定 +5 / 手气随机）与每日手气榜、**鸡腿账簿（含升级预测）与星尘流水**、**邀请码购买管理与小黑屋裁决公示**，以及回复 / `@我` / 实时私信三栏收件箱。
+- **多账号与社区工具**：支持**多账号加密分槽隔离切换**（切换不注销他端会话）；个人中心集成一行紧凑签到条（固定 +5 / 手气随机）与每日手气榜、**鸡腿账簿（含升级预测）与星尘流水**、**邀请码购买管理与小黑屋裁决公示**，以及回复 / `@我` / 实时私信三栏收件箱（私信支持相册与文件传图、隐私马赛克打码、NodeImage 云端相册复用、图片外链插入、草稿缩略图预览与气泡大图缩放）。
 - **桌面小组件与快捷入口**：内置两款 **Jetpack Glance 桌面小组件**（`每日签到与雷达脉冲`、`服务器状态与续费`）与 3 个 **App Shortcuts** 长按快捷方式（`一键签到`、`轻量 SSH`、`复制验证码`）。
 - **克制的外观与排版定制**：提供浅色、深色与纯黑 AMOLED 外观（可选 Android 12+ Material You 壁纸动态取色），支持首页帖子卡片字号与卡片尺寸双轴独立调节（`60%–130%`）及平板 / 折叠屏双栏布局。
 - **内容过滤与双模式加密备份**：支持版块静音与关键词 / 正则内容屏蔽；支持 **v1 明文 JSON** 核心备份，以及 **v2 口令加密 `.anodebackup`** 全量备份（`PBKDF2-HMAC-SHA256` + `AES-256-GCM` + 事务日志原子回滚，支持合并 / 覆盖导入）。

@@ -9,8 +9,8 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val appVersionName = "2.13.2"
-val appVersionCode = 31
+val appVersionName = "3.0.0"
+val appVersionCode = 32
 
 base {
     archivesName.set("Anode-v$appVersionName")
