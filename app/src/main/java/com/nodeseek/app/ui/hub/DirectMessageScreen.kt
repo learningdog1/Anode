@@ -2,12 +2,21 @@
 
 package com.nodeseek.app.ui.hub
 
+import android.content.ActivityNotFoundException
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,19 +36,25 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Mail
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -57,6 +72,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -66,9 +82,14 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -79,20 +100,35 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import com.nodeseek.app.data.network.NodeSeekUrlNormalizer
 import com.nodeseek.app.data.parser.NodeSeekHtmlParser
 import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.di.LocalAppContainer
+import com.nodeseek.app.domain.model.AppSettings
 import com.nodeseek.app.domain.model.DirectMessage
 import com.nodeseek.app.domain.model.EditorDraft
 import com.nodeseek.app.navigation.NodePulseDeepLink
 import com.nodeseek.app.navigation.openNodeSeekOrExternalUrl
+import com.nodeseek.app.ui.components.LightboxImageItem
 import com.nodeseek.app.ui.components.MarkdownRenderer
+import com.nodeseek.app.ui.components.PulseAlertDialog
 import com.nodeseek.app.ui.components.PulseAvatar
+import com.nodeseek.app.ui.components.PulseDialogTone
+import com.nodeseek.app.ui.components.PulseImageLightboxDialog
 import com.nodeseek.app.ui.components.PulseSnackbarHost
 import com.nodeseek.app.ui.components.PulseTextField
 import com.nodeseek.app.ui.components.RelativeTimeText
 import com.nodeseek.app.ui.components.formatRelativeTimeChinese
+import com.nodeseek.app.ui.composer.ImagePayloadReadResult
+import com.nodeseek.app.ui.composer.ImagePrivacyBitmapCodec
+import com.nodeseek.app.ui.composer.ImagePrivacyEditorSheet
+import com.nodeseek.app.ui.composer.MosaicSupportStatus
+import com.nodeseek.app.ui.composer.NodeImageGallerySheet
+import com.nodeseek.app.ui.composer.PendingComposerImage
+import com.nodeseek.app.ui.composer.readPickedImagePayloadBounded
 import com.nodeseek.app.ui.theme.NodePulseMotion
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseElevation
@@ -100,8 +136,10 @@ import com.nodeseek.app.ui.theme.PulseShimmerBox
 import com.nodeseek.app.ui.theme.blendColor
 import com.nodeseek.app.ui.theme.pulseBouncyClickable
 import com.nodeseek.app.ui.theme.pulseGlassSurface
+import com.nodeseek.app.ui.topic.NodeImageApiKeySetupDialog
 import com.nodeseek.app.ui.trust.SellerTrustCardSheet
 import com.nodeseek.app.ui.trust.SellerTrustQuickBadge
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -112,6 +150,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 
 enum class PendingDirectMessageState {
@@ -129,6 +168,12 @@ data class PendingDirectMessage(
     val createdAtIso: String = "",
 )
 
+internal data class DirectMessageDraftImage(
+    val altText: String,
+    val url: String,
+    val range: IntRange,
+)
+
 data class DirectMessageUiState(
     val peerUid: Long,
     val peerName: String,
@@ -136,9 +181,15 @@ data class DirectMessageUiState(
     val messages: List<DirectMessage> = emptyList(),
     val pendingMessages: List<PendingDirectMessage> = emptyList(),
     val draftText: String = "",
+    val draftRevision: Int = 0,
+    val draftCursorOverride: Int? = null,
     val isMarkdownMode: Boolean = false,
     val isLoading: Boolean = true,
     val isSending: Boolean = false,
+    val isUploadingImage: Boolean = false,
+    val showApiKeyDialog: Boolean = false,
+    val hasPendingUploadImage: Boolean = false,
+    val pendingPrivacyImage: PendingComposerImage? = null,
     val errorMessage: String? = null,
     val isSystemThread: Boolean = peerUid <= 0L,
 )
@@ -170,6 +221,8 @@ class DirectMessageViewModel(
     private var draftSaveJob: Job? = null
     private var refreshJob: Job? = null
     private var sendJob: Job? = null
+    private var uploadImageJob: Job? = null
+    private var pendingUploadImage: PendingComposerImage? = null
     private var sessionGeneration: Long = 0L
     private var lastObservedUid: Long = Long.MIN_VALUE
     private var pendingLocalIdCounter: Long = 0L
@@ -190,15 +243,24 @@ class DirectMessageViewModel(
                     refreshJob = null
                     sendJob?.cancel()
                     sendJob = null
+                    uploadImageJob?.cancel()
+                    uploadImageJob = null
+                    pendingUploadImage = null
                     _uiState.update {
                         it.copy(
                             currentUid = uid,
                             messages = emptyList(),
                             pendingMessages = emptyList(),
                             draftText = "",
+                            draftRevision = it.draftRevision + 1,
+                            draftCursorOverride = 0,
                             isMarkdownMode = false,
                             isLoading = uid > 0L,
                             isSending = false,
+                            isUploadingImage = false,
+                            showApiKeyDialog = false,
+                            hasPendingUploadImage = false,
+                            pendingPrivacyImage = null,
                             errorMessage = if (uid > 0L) null else "请先登录账号后查看私信对话",
                         )
                     }
@@ -219,6 +281,8 @@ class DirectMessageViewModel(
                         _uiState.update {
                             it.copy(
                                 draftText = existingDraft.markdownContent,
+                                draftRevision = it.draftRevision + 1,
+                                draftCursorOverride = existingDraft.markdownContent.length,
                                 isMarkdownMode = existingDraft.categorySlug == "markdown",
                             )
                         }
@@ -234,13 +298,325 @@ class DirectMessageViewModel(
     }
 
     fun onDraftChanged(text: String) {
-        _uiState.update { it.copy(draftText = text) }
+        _uiState.update { cur ->
+            val hadImages = extractDirectMessageDraftImages(cur.draftText).isNotEmpty()
+            val hasImagesNow = extractDirectMessageDraftImages(text).isNotEmpty()
+            cur.copy(
+                draftText = text,
+                draftCursorOverride = null,
+                isMarkdownMode = if (!hadImages && hasImagesNow) true else cur.isMarkdownMode,
+            )
+        }
         scheduleDraftSave()
     }
 
     fun toggleMarkdownMode() {
         _uiState.update { it.copy(isMarkdownMode = !it.isMarkdownMode) }
         scheduleDraftSave()
+    }
+
+    fun onPhotoReadError(message: String) {
+        if (message.isNotBlank()) {
+            _events.trySend(message)
+        }
+    }
+
+    fun onPhotoSelectedForDirectMessage(
+        bytes: ByteArray,
+        mimeType: String,
+        fileName: String? = null,
+    ) {
+        val state = _uiState.value
+        if (state.isSystemThread || peerUid <= 0L) {
+            _events.trySend("系统通知不支持发送图片")
+            return
+        }
+        if (state.isUploadingImage) {
+            _events.trySend("正在上传图片，请稍候")
+            return
+        }
+        val apiKey = container.settingsRepository.settings.value.nodeImageApiKey.trim()
+        if (apiKey.isEmpty()) {
+            pendingUploadImage = PendingComposerImage(
+                bytes = bytes,
+                mimeType = mimeType,
+                fileName = fileName,
+            )
+            _uiState.update {
+                it.copy(
+                    showApiKeyDialog = true,
+                    hasPendingUploadImage = true,
+                )
+            }
+            return
+        }
+        routeImageThroughPrivacyEditor(bytes = bytes, mimeType = mimeType, fileName = fileName)
+    }
+
+    fun openApiKeyDialog() {
+        val state = _uiState.value
+        if (state.isSystemThread || peerUid <= 0L) return
+        _uiState.update {
+            it.copy(
+                showApiKeyDialog = true,
+                hasPendingUploadImage = pendingUploadImage != null,
+            )
+        }
+    }
+
+    fun dismissApiKeyDialog() {
+        pendingUploadImage = null
+        _uiState.update {
+            it.copy(
+                showApiKeyDialog = false,
+                hasPendingUploadImage = false,
+            )
+        }
+    }
+
+    fun saveNodeImageApiKeyAndContinue(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            _events.trySend("请输入有效的 NodeImage API Key")
+            return
+        }
+        val expectedGen = sessionGeneration
+        viewModelScope.launch {
+            container.settingsRepository.setNodeImageApiKey(trimmed)
+            if (expectedGen != sessionGeneration) return@launch
+            val queued = pendingUploadImage
+            pendingUploadImage = null
+            _uiState.update {
+                it.copy(
+                    showApiKeyDialog = false,
+                    hasPendingUploadImage = false,
+                )
+            }
+            if (queued != null) {
+                routeImageThroughPrivacyEditor(
+                    bytes = queued.bytes,
+                    mimeType = queued.mimeType,
+                    fileName = queued.fileName,
+                )
+            } else {
+                _events.trySend("NodeImage API Key 已保存")
+            }
+        }
+    }
+
+    private fun routeImageThroughPrivacyEditor(
+        bytes: ByteArray,
+        mimeType: String,
+        fileName: String?,
+    ) {
+        when (val support = ImagePrivacyBitmapCodec.inspectMosaicSupport(bytes, mimeType, fileName)) {
+            is MosaicSupportStatus.SupportedStatic -> {
+                _uiState.update {
+                    it.copy(
+                        pendingPrivacyImage = PendingComposerImage(
+                            bytes = bytes,
+                            mimeType = mimeType,
+                            fileName = fileName,
+                        ),
+                    )
+                }
+            }
+            is MosaicSupportStatus.UnsupportedAnimatedOrVector -> {
+                _events.trySend(support.reason)
+                performImageUpload(bytes = bytes, mimeType = mimeType, fileName = fileName)
+            }
+            is MosaicSupportStatus.Unreadable -> {
+                _events.trySend(support.reason)
+                performImageUpload(bytes = bytes, mimeType = mimeType, fileName = fileName)
+            }
+        }
+    }
+
+    fun confirmPrivacyImageUpload(
+        bytes: ByteArray,
+        mimeType: String,
+        fileName: String?,
+    ) {
+        _uiState.update { it.copy(pendingPrivacyImage = null) }
+        performImageUpload(bytes = bytes, mimeType = mimeType, fileName = fileName)
+    }
+
+    fun skipPrivacyEditAndUpload() {
+        val pending = _uiState.value.pendingPrivacyImage ?: return
+        _uiState.update { it.copy(pendingPrivacyImage = null) }
+        performImageUpload(
+            bytes = pending.bytes,
+            mimeType = pending.mimeType,
+            fileName = pending.fileName,
+        )
+    }
+
+    fun dismissPrivacyEditor() {
+        _uiState.update { it.copy(pendingPrivacyImage = null) }
+    }
+
+    private fun performImageUpload(
+        bytes: ByteArray,
+        mimeType: String,
+        fileName: String? = null,
+    ) {
+        val state = _uiState.value
+        if (state.isSystemThread || peerUid <= 0L) {
+            _events.trySend("系统通知不支持发送图片")
+            return
+        }
+        uploadImageJob?.cancel()
+        val expectedGen = sessionGeneration
+        uploadImageJob = viewModelScope.launch {
+            _uiState.update { it.copy(isUploadingImage = true) }
+            val result = try {
+                container.imageHostRepository.uploadImage(
+                    bytes = bytes,
+                    mimeType = mimeType,
+                    fileName = fileName,
+                )
+            } finally {
+                if (expectedGen == sessionGeneration) {
+                    _uiState.update { it.copy(isUploadingImage = false) }
+                }
+            }
+            if (expectedGen != sessionGeneration) return@launch
+            result.fold(
+                onSuccess = { imageUrl ->
+                    insertImageMarkdownInternal(
+                        imageUrl = imageUrl,
+                        altText = "image",
+                        selectionStart = null,
+                        selectionEnd = null,
+                        feedbackWithAutoMarkdown = "图片已上传并插入（已自动开启 Markdown）",
+                        feedbackAlreadyMarkdown = "图片已上传并插入",
+                    )
+                },
+                onFailure = { err ->
+                    _events.trySend(
+                        err.message?.takeIf { it.isNotBlank() } ?: "图片上传失败，请检查 NodeImage API Key",
+                    )
+                },
+            )
+        }
+    }
+
+    fun insertGalleryImageSnippet(
+        snippet: String,
+        selectionStart: Int? = null,
+        selectionEnd: Int? = null,
+    ) {
+        val state = _uiState.value
+        if (state.isSystemThread || peerUid <= 0L) {
+            _events.trySend("系统通知不支持发送图片")
+            return
+        }
+        val parsed = extractDirectMessageDraftImages(snippet).firstOrNull()
+        if (parsed != null) {
+            insertImageMarkdownInternal(
+                imageUrl = parsed.url,
+                altText = parsed.altText,
+                selectionStart = selectionStart,
+                selectionEnd = selectionEnd,
+                feedbackWithAutoMarkdown = "已从图床相册插入图片（已自动开启 Markdown）",
+                feedbackAlreadyMarkdown = "已从图床相册插入图片",
+            )
+            return
+        }
+        val fallback = snippet.trim()
+        if (fallback.isEmpty()) return
+        val wasMarkdown = _uiState.value.isMarkdownMode
+        _uiState.update { cur ->
+            val before = cur.draftText
+            val nextText = when {
+                before.isEmpty() -> fallback
+                before.endsWith("\n") -> "$before$fallback"
+                else -> "$before\n$fallback"
+            }
+            cur.copy(
+                draftText = nextText,
+                draftRevision = cur.draftRevision + 1,
+                draftCursorOverride = nextText.length,
+                isMarkdownMode = true,
+            )
+        }
+        scheduleDraftSave()
+        _events.trySend(
+            if (wasMarkdown) "已从图床相册插入图片" else "已从图床相册插入图片（已自动开启 Markdown）",
+        )
+    }
+
+    fun insertImageUrl(
+        rawUrl: String,
+        rawAlt: String = "",
+        selectionStart: Int? = null,
+        selectionEnd: Int? = null,
+    ): Boolean {
+        val state = _uiState.value
+        if (state.isSystemThread || peerUid <= 0L) {
+            _events.trySend("系统通知不支持发送图片")
+            return false
+        }
+        val normalizedUrl = normalizeDirectMessageImageUrlInput(rawUrl)
+        if (normalizedUrl == null) {
+            _events.trySend("请输入有效的 http:// 或 https:// 图片链接")
+            return false
+        }
+        insertImageMarkdownInternal(
+            imageUrl = normalizedUrl,
+            altText = sanitizeDirectMessageImageAlt(rawAlt),
+            selectionStart = selectionStart,
+            selectionEnd = selectionEnd,
+            feedbackWithAutoMarkdown = "图片链接已插入（已自动开启 Markdown）",
+            feedbackAlreadyMarkdown = "图片链接已插入",
+        )
+        return true
+    }
+
+    internal fun removeDraftImage(target: DirectMessageDraftImage) {
+        _uiState.update { cur ->
+            val updated = removeDirectMessageDraftImage(cur.draftText, target)
+            if (updated == cur.draftText) {
+                cur
+            } else {
+                cur.copy(
+                    draftText = updated,
+                    draftRevision = cur.draftRevision + 1,
+                    draftCursorOverride = updated.length,
+                )
+            }
+        }
+        scheduleDraftSave()
+    }
+
+    private fun insertImageMarkdownInternal(
+        imageUrl: String,
+        altText: String,
+        selectionStart: Int?,
+        selectionEnd: Int?,
+        feedbackWithAutoMarkdown: String,
+        feedbackAlreadyMarkdown: String,
+    ) {
+        val wasMarkdown = _uiState.value.isMarkdownMode
+        _uiState.update { cur ->
+            val (nextText, nextCursor) = insertDirectMessageImageMarkdown(
+                currentText = cur.draftText,
+                imageUrl = imageUrl,
+                altText = altText,
+                selectionStart = selectionStart,
+                selectionEnd = selectionEnd,
+            )
+            cur.copy(
+                draftText = nextText,
+                draftRevision = cur.draftRevision + 1,
+                draftCursorOverride = nextCursor,
+                isMarkdownMode = true,
+            )
+        }
+        scheduleDraftSave()
+        _events.trySend(
+            if (wasMarkdown) feedbackAlreadyMarkdown else feedbackWithAutoMarkdown,
+        )
     }
 
     private fun scheduleDraftSave() {
@@ -288,16 +664,31 @@ class DirectMessageViewModel(
                     val detectedSystemThread = peerUid <= 0L ||
                         (sorted.isNotEmpty() && sorted.all { it.isSystem })
                     _uiState.update { state ->
-                        val outgoingTailContents = sorted
+                        val outgoingTail = sorted
                             .filter { state.currentUid != 0L && it.senderUid == state.currentUid }
                             .takeLast(12)
-                            .map { it.body.trim() }
+                        val outgoingTailContents = outgoingTail
+                            .flatMap { msg ->
+                                val rawTrimmed = msg.body.trim()
+                                val normalizedTrimmed = normalizeDirectMessageBody(rawTrimmed).trim()
+                                listOf(rawTrimmed, normalizedTrimmed)
+                            }
+                            .toSet()
+                        val outgoingTailImageUrls = outgoingTail
+                            .flatMap { msg ->
+                                extractDirectMessageDraftImages(normalizeDirectMessageBody(msg.body))
+                                    .map { it.url }
+                            }
                             .toSet()
                         val remainingPending = state.pendingMessages.filter { pending ->
                             when (pending.state) {
                                 PendingDirectMessageState.SENT_PENDING_SYNC -> {
-                                    pending.content.trim() !in outgoingTailContents &&
-                                        sorted.size <= state.messages.size
+                                    val pendingTrimmed = pending.content.trim()
+                                    val pendingImageUrls = extractDirectMessageDraftImages(pendingTrimmed)
+                                        .map { it.url }
+                                    val matchedByContent = pendingTrimmed in outgoingTailContents ||
+                                        (pendingImageUrls.isNotEmpty() && pendingImageUrls.all { it in outgoingTailImageUrls })
+                                    !matchedByContent && sorted.size <= state.messages.size
                                 }
                                 PendingDirectMessageState.SENDING,
                                 PendingDirectMessageState.FAILED -> true
@@ -376,6 +767,8 @@ class DirectMessageViewModel(
         _uiState.update {
             it.copy(
                 draftText = "",
+                draftRevision = it.draftRevision + 1,
+                draftCursorOverride = 0,
                 isSending = true,
                 pendingMessages = it.pendingMessages + optimistic,
             )
@@ -423,13 +816,13 @@ class DirectMessageViewModel(
     fun dismissPendingMessage(localId: Long, restoreToDraft: Boolean = true) {
         val target = _uiState.value.pendingMessages.firstOrNull { it.localId == localId } ?: return
         _uiState.update { cur ->
-            val nextDraft = if (restoreToDraft && cur.draftText.isBlank()) {
-                target.content
-            } else {
-                cur.draftText
-            }
+            val shouldRestore = restoreToDraft && cur.draftText.isBlank()
+            val nextDraft = if (shouldRestore) target.content else cur.draftText
             cur.copy(
                 draftText = nextDraft,
+                draftRevision = if (shouldRestore) cur.draftRevision + 1 else cur.draftRevision,
+                draftCursorOverride = if (shouldRestore) nextDraft.length else cur.draftCursorOverride,
+                isMarkdownMode = if (shouldRestore) target.isMarkdown else cur.isMarkdownMode,
                 pendingMessages = cur.pendingMessages.filterNot { it.localId == localId },
             )
         }
@@ -526,12 +919,17 @@ fun DirectMessageScreen(
     ),
 ) {
     val appContainer = LocalAppContainer.current
+    val settings by appContainer.settingsRepository.settings.collectAsStateWithLifecycle(
+        initialValue = AppSettings(),
+    )
     val observedUiState by viewModel.uiState.collectAsStateWithLifecycle()
     val uiState = previewUiState ?: observedUiState
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
     val lifecycleOwner = LocalLifecycleOwner.current
     val uriHandler = LocalUriHandler.current
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val ext = NodePulseThemeTokens.extendedColors
     val isDark = NodePulseThemeTokens.isDark
     val isSystemThread = uiState.isSystemThread || peerUid <= 0L
@@ -546,8 +944,95 @@ fun DirectMessageScreen(
         }
     }
     var showSellerTrustSheet by rememberSaveable { mutableStateOf(false) }
+    var showNodeImageGallery by rememberSaveable { mutableStateOf(false) }
+    var reopenGalleryAfterApiKeySave by rememberSaveable { mutableStateOf(false) }
+    var showImageUrlDialog by rememberSaveable { mutableStateOf(false) }
+    var previewDraftImageIndex by remember { mutableStateOf<Int?>(null) }
     var hasPerformedInitialScroll by remember(peerUid) { mutableStateOf(false) }
     var lastObservedMessageCount by remember(peerUid) { mutableIntStateOf(0) }
+
+    var draftFieldValue by remember(peerUid) {
+        mutableStateOf(
+            TextFieldValue(
+                text = uiState.draftText,
+                selection = TextRange(uiState.draftText.length),
+            ),
+        )
+    }
+    LaunchedEffect(uiState.draftRevision, previewUiState?.draftText) {
+        val targetText = uiState.draftText
+        val targetCursor = (uiState.draftCursorOverride ?: targetText.length)
+            .coerceIn(0, targetText.length)
+        if (draftFieldValue.text != targetText || uiState.draftCursorOverride != null) {
+            draftFieldValue = TextFieldValue(
+                text = targetText,
+                selection = TextRange(targetCursor),
+            )
+        }
+    }
+
+    val draftImages = remember(draftFieldValue.text) {
+        extractDirectMessageDraftImages(draftFieldValue.text)
+    }
+
+    val handlePickedImageUri: (Uri?) -> Unit = { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val readResult = withContext(Dispatchers.IO) {
+                    readPickedImagePayloadBounded(context = context, uri = uri)
+                }
+                when (readResult) {
+                    is ImagePayloadReadResult.Success -> {
+                        viewModel.onPhotoSelectedForDirectMessage(
+                            bytes = readResult.bytes,
+                            mimeType = readResult.mimeType,
+                            fileName = readResult.fileName,
+                        )
+                    }
+                    is ImagePayloadReadResult.TooLarge -> {
+                        viewModel.onPhotoReadError(readResult.message)
+                    }
+                    is ImagePayloadReadResult.ReadError -> {
+                        viewModel.onPhotoReadError(readResult.message)
+                    }
+                }
+            }
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+        onResult = handlePickedImageUri,
+    )
+    val documentImageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+        onResult = handlePickedImageUri,
+    )
+
+    val launchPhotoPicker: () -> Unit = {
+        val launched = runCatching {
+            photoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+            )
+        }.isSuccess
+        if (!launched) {
+            runCatching {
+                documentImageLauncher.launch(arrayOf("image/*"))
+            }.onFailure {
+                viewModel.onPhotoReadError("未找到可用的图片选择器，请检查系统相册或文件管理权限")
+            }
+        }
+    }
+
+    val launchDocumentImagePicker: () -> Unit = {
+        try {
+            documentImageLauncher.launch(arrayOf("image/*"))
+        } catch (_: ActivityNotFoundException) {
+            viewModel.onPhotoReadError("无法打开系统文件选择器，请重试")
+        } catch (_: Throwable) {
+            viewModel.onPhotoReadError("无法打开系统文件选择器，请重试")
+        }
+    }
 
     val handleMarkdownMentionClick: (String) -> Unit = remember(onOpenUserProfile) {
         { username ->
@@ -619,7 +1104,10 @@ fun DirectMessageScreen(
 
     LaunchedEffect(viewModel) {
         viewModel.events.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
+            launch {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showSnackbar(msg)
+            }
         }
     }
 
@@ -755,11 +1243,22 @@ fun DirectMessageScreen(
                 DirectMessageSystemReadOnlyBar()
             } else {
                 DirectMessageComposerBar(
-                    text = uiState.draftText,
+                    fieldValue = draftFieldValue,
+                    draftImages = draftImages,
                     isMarkdownMode = uiState.isMarkdownMode,
                     isSending = uiState.isSending,
-                    onTextChange = viewModel::onDraftChanged,
+                    isUploadingImage = uiState.isUploadingImage,
+                    onValueChange = { next ->
+                        draftFieldValue = next
+                        viewModel.onDraftChanged(next.text)
+                    },
                     onToggleMarkdown = viewModel::toggleMarkdownMode,
+                    onPickPhoto = launchPhotoPicker,
+                    onPickFileImage = launchDocumentImagePicker,
+                    onOpenImageGallery = { showNodeImageGallery = true },
+                    onOpenImageUrlDialog = { showImageUrlDialog = true },
+                    onPreviewDraftImage = { index -> previewDraftImageIndex = index },
+                    onRemoveDraftImage = viewModel::removeDraftImage,
                     onSend = viewModel::sendMessage,
                 )
             }
@@ -810,7 +1309,7 @@ fun DirectMessageScreen(
                         subtitle = uiState.errorMessage ?: if (isSystemThread) {
                             "收到点赞、鸡腿、星辰等站内互动通知时会显示在这里。"
                         } else {
-                            "支持纯文本与 Markdown 排版，未发送内容会自动保存为本地草稿。"
+                            "支持纯文本、Markdown 排版与图片发送，未发送内容会自动保存为本地草稿。"
                         },
                         actionLabel = if (uiState.errorMessage != null) "重新加载" else null,
                         onAction = if (uiState.errorMessage != null) {
@@ -964,6 +1463,103 @@ fun DirectMessageScreen(
             onDismiss = { showSellerTrustSheet = false },
             repository = appContainer.sellerTrustRepository,
         )
+    }
+
+    LaunchedEffect(reopenGalleryAfterApiKeySave, uiState.showApiKeyDialog, settings.nodeImageApiKey) {
+        if (reopenGalleryAfterApiKeySave && !uiState.showApiKeyDialog && settings.nodeImageApiKey.isNotBlank()) {
+            reopenGalleryAfterApiKeySave = false
+            showNodeImageGallery = true
+        }
+    }
+
+    if (uiState.showApiKeyDialog && !isSystemThread) {
+        NodeImageApiKeySetupDialog(
+            initialApiKey = settings.nodeImageApiKey,
+            customMessage = if (uiState.hasPendingUploadImage) {
+                "图片上传使用官方 NodeImage 图床（api.nodeimage.com）。请粘贴您的 X-API-Key，保存后将进入隐私打码并自动上传所选图片。"
+            } else {
+                "请粘贴您在 api.nodeimage.com 获取的 X-API-Key，保存后即可打开云端图床相册并直接插入私信。"
+            },
+            confirmText = if (uiState.hasPendingUploadImage) "保存并继续" else "保存密钥",
+            dismissText = "取消",
+            onSaveAndContinue = viewModel::saveNodeImageApiKeyAndContinue,
+            onDismiss = {
+                reopenGalleryAfterApiKeySave = false
+                viewModel.dismissApiKeyDialog()
+            },
+        )
+    }
+
+    uiState.pendingPrivacyImage?.let { pending ->
+        if (!isSystemThread) {
+            ImagePrivacyEditorSheet(
+                sourceBytes = pending.bytes,
+                mimeType = pending.mimeType,
+                fileName = pending.fileName,
+                onConfirmUpload = viewModel::confirmPrivacyImageUpload,
+                onSkipMosaicUpload = viewModel::skipPrivacyEditAndUpload,
+                onDismiss = viewModel::dismissPrivacyEditor,
+            )
+        }
+    }
+
+    if (showNodeImageGallery && !isSystemThread) {
+        NodeImageGallerySheet(
+            hasApiKey = settings.nodeImageApiKey.isNotBlank(),
+            imageHostRepository = appContainer.imageHostRepository,
+            onInsertMarkdown = { snippet ->
+                viewModel.insertGalleryImageSnippet(
+                    snippet = snippet,
+                    selectionStart = draftFieldValue.selection.min,
+                    selectionEnd = draftFieldValue.selection.max,
+                )
+            },
+            onOpenApiKeyConfig = {
+                showNodeImageGallery = false
+                reopenGalleryAfterApiKeySave = true
+                viewModel.openApiKeyDialog()
+            },
+            onFeedbackMessage = { msg ->
+                coroutineScope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar(msg)
+                }
+            },
+            onDismiss = { showNodeImageGallery = false },
+        )
+    }
+
+    if (showImageUrlDialog && !isSystemThread) {
+        DirectMessageImageUrlDialog(
+            onConfirmInsert = { rawUrl, rawAlt ->
+                val inserted = viewModel.insertImageUrl(
+                    rawUrl = rawUrl,
+                    rawAlt = rawAlt,
+                    selectionStart = draftFieldValue.selection.min,
+                    selectionEnd = draftFieldValue.selection.max,
+                )
+                if (inserted) {
+                    showImageUrlDialog = false
+                }
+            },
+            onDismiss = { showImageUrlDialog = false },
+        )
+    }
+
+    previewDraftImageIndex?.let { clickedIndex ->
+        val lightboxItems = remember(draftImages) {
+            draftImages.map { LightboxImageItem(url = it.url, altText = it.altText) }
+        }
+        if (lightboxItems.isNotEmpty()) {
+            PulseImageLightboxDialog(
+                images = lightboxItems,
+                initialIndex = clickedIndex.coerceIn(0, lightboxItems.lastIndex),
+                onDismiss = { previewDraftImageIndex = null },
+                onOpenExternal = handleMarkdownUrlClick,
+            )
+        } else {
+            previewDraftImageIndex = null
+        }
     }
 }
 
@@ -1255,6 +1851,7 @@ private fun DirectMessageBubble(
                             textColor = bubbleTextColor,
                             linkColor = bubbleLinkColor,
                             compactSignatureMode = true,
+                            compactImages = false,
                             onMentionClick = onMentionClick,
                             onUrlClick = onUrlClick,
                         )
@@ -1410,16 +2007,24 @@ private fun DirectMessageSkeletonList(
 
 @Composable
 private fun DirectMessageComposerBar(
-    text: String,
+    fieldValue: TextFieldValue,
+    draftImages: List<DirectMessageDraftImage>,
     isMarkdownMode: Boolean,
     isSending: Boolean,
-    onTextChange: (String) -> Unit,
+    isUploadingImage: Boolean,
+    onValueChange: (TextFieldValue) -> Unit,
     onToggleMarkdown: () -> Unit,
+    onPickPhoto: () -> Unit,
+    onPickFileImage: () -> Unit,
+    onOpenImageGallery: () -> Unit,
+    onOpenImageUrlDialog: () -> Unit,
+    onPreviewDraftImage: (Int) -> Unit,
+    onRemoveDraftImage: (DirectMessageDraftImage) -> Unit,
     onSend: () -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val isDark = NodePulseThemeTokens.isDark
-    val canSend = text.isNotBlank() && !isSending
+    val canSend = fieldValue.text.isNotBlank() && !isSending
 
     val modeBg by animateColorAsState(
         targetValue = if (isMarkdownMode) {
@@ -1479,8 +2084,11 @@ private fun DirectMessageComposerBar(
             verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(
                     modifier = Modifier
@@ -1512,14 +2120,61 @@ private fun DirectMessageComposerBar(
                     )
                 }
 
+                if (isUploadingImage) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer)
+                            .border(
+                                width = 0.8.dp,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                                shape = CircleShape,
+                            )
+                            .padding(horizontal = 10.dp, vertical = 4.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.8.dp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            text = "上传图片中…",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                } else {
+                    DirectMessageToolbarChip(
+                        icon = Icons.Rounded.FolderOpen,
+                        label = "文件选图",
+                        onClick = onPickFileImage,
+                    )
+                    DirectMessageToolbarChip(
+                        icon = Icons.Rounded.PhotoLibrary,
+                        label = "图床相册",
+                        onClick = onOpenImageGallery,
+                    )
+                    DirectMessageToolbarChip(
+                        icon = Icons.Rounded.Link,
+                        label = "图链",
+                        onClick = onOpenImageUrlDialog,
+                    )
+                }
+
                 AnimatedVisibility(
-                    visible = text.isNotBlank(),
+                    visible = fieldValue.text.isNotBlank(),
                     enter = fadeIn(),
                     exit = fadeOut(),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(start = 2.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.CheckCircle,
@@ -1528,7 +2183,7 @@ private fun DirectMessageComposerBar(
                             modifier = Modifier.size(12.dp),
                         )
                         Text(
-                            text = "草稿已自动保存",
+                            text = "草稿已保存",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary,
                             maxLines = 1,
@@ -1538,15 +2193,74 @@ private fun DirectMessageComposerBar(
                 }
             }
 
+            AnimatedVisibility(
+                visible = draftImages.isNotEmpty(),
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                DirectMessageDraftImagesStrip(
+                    images = draftImages,
+                    onPreviewClick = onPreviewDraftImage,
+                    onRemoveClick = onRemoveDraftImage,
+                )
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isUploadingImage) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else if (isDark) {
+                                ext.cardSurface
+                            } else {
+                                ext.cardSurfaceElevated
+                            },
+                        )
+                        .border(
+                            width = 0.8.dp,
+                            color = if (isUploadingImage) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                            } else {
+                                ext.cardBorder
+                            },
+                            shape = CircleShape,
+                        )
+                        .pulseBouncyClickable(
+                            enabled = !isUploadingImage,
+                            pressedScale = NodePulseMotion.chipPressScale,
+                            role = Role.Button,
+                            onClickLabel = "相册选图并上传",
+                            onClick = onPickPhoto,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isUploadingImage) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.AddPhotoAlternate,
+                            contentDescription = "插入图片",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                }
+
                 PulseTextField(
-                    value = text,
-                    onValueChange = onTextChange,
-                    placeholder = if (isMarkdownMode) "输入 Markdown 私信…" else "输入私信内容…",
+                    value = fieldValue,
+                    onValueChange = onValueChange,
+                    placeholder = if (isMarkdownMode) "输入 Markdown 私信或插入图片…" else "输入私信内容…",
                     singleLine = false,
                     maxLines = 5,
                     minHeight = 46.dp,
@@ -1603,6 +2317,253 @@ private fun DirectMessageComposerBar(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DirectMessageToolbarChip(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    val ext = NodePulseThemeTokens.extendedColors
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .border(0.8.dp, ext.cardBorder, CircleShape)
+            .pulseBouncyClickable(
+                pressedScale = NodePulseMotion.chipPressScale,
+                role = Role.Button,
+                onClickLabel = label,
+                onClick = onClick,
+            )
+            .padding(horizontal = 9.dp, vertical = 4.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(13.5.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun DirectMessageDraftImagesStrip(
+    images: List<DirectMessageDraftImage>,
+    onPreviewClick: (Int) -> Unit,
+    onRemoveClick: (DirectMessageDraftImage) -> Unit,
+) {
+    val ext = NodePulseThemeTokens.extendedColors
+    val context = LocalContext.current
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f))
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Image,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = "${images.size} 张图",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+
+        images.forEachIndexed { index, item ->
+            val request = remember(context, item.url) {
+                ImageRequest.Builder(context)
+                    .data(item.url)
+                    .crossfade(true)
+                    .build()
+            }
+            Box(
+                modifier = Modifier.size(54.dp),
+            ) {
+                AsyncImage(
+                    model = request,
+                    contentDescription = item.altText.ifBlank { "待发送图片" },
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .border(0.8.dp, ext.cardBorder, RoundedCornerShape(10.dp))
+                        .clickable { onPreviewClick(index) },
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(3.dp)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .clickable { onRemoveClick(item) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "移除图片",
+                        tint = Color.White,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectMessageImageUrlDialog(
+    onConfirmInsert: (rawUrl: String, rawAlt: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val ext = NodePulseThemeTokens.extendedColors
+    var urlInput by rememberSaveable { mutableStateOf("") }
+    var altInput by rememberSaveable { mutableStateOf("") }
+    val normalizedPreview = remember(urlInput) { normalizeDirectMessageImageUrlInput(urlInput) }
+
+    PulseAlertDialog(
+        onDismissRequest = onDismiss,
+        title = "插入图片外链",
+        message = "粘贴以 https:// 或 http:// 开头的图片直链，插入后将自动开启 Markdown 模式。",
+        icon = Icons.Rounded.Image,
+        tone = PulseDialogTone.PRIMARY,
+        centerHeader = true,
+        confirmText = "插入图片",
+        onConfirm = { onConfirmInsert(urlInput, altInput) },
+        confirmEnabled = normalizedPreview != null,
+        dismissText = "取消",
+        onDismiss = onDismiss,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            PulseTextField(
+                value = urlInput,
+                onValueChange = { urlInput = it },
+                singleLine = true,
+                label = "图片链接 (URL)",
+                placeholder = "https://cdn.nodeimage.com/i/...",
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Link,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                containerColor = ext.cardSurface,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            PulseTextField(
+                value = altInput,
+                onValueChange = { altInput = it },
+                singleLine = true,
+                label = "图片描述（可选）",
+                placeholder = "默认：image",
+                containerColor = ext.cardSurface,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+private val DM_MARKDOWN_IMAGE_REGEX =
+    Regex("""!\[([^\]\r\n]*)]\((https?://[^\s)]+)(?:\s+"[^"\r\n]*")?\)""")
+
+internal fun extractDirectMessageDraftImages(draftText: String): List<DirectMessageDraftImage> {
+    if (draftText.isEmpty() || !draftText.contains("![")) return emptyList()
+    return DM_MARKDOWN_IMAGE_REGEX.findAll(draftText).map { match ->
+        DirectMessageDraftImage(
+            altText = match.groupValues[1].trim().ifBlank { "image" },
+            url = match.groupValues[2].trim(),
+            range = match.range,
+        )
+    }.toList()
+}
+
+internal fun normalizeDirectMessageImageUrlInput(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+    val lower = trimmed.lowercase()
+    if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null
+    val hostPart = trimmed.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
+    if (hostPart.isBlank()) return null
+    return trimmed
+}
+
+internal fun sanitizeDirectMessageImageAlt(rawAlt: String): String =
+    rawAlt.replace("[", "")
+        .replace("]", "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .trim()
+        .ifBlank { "image" }
+
+internal fun insertDirectMessageImageMarkdown(
+    currentText: String,
+    imageUrl: String,
+    altText: String = "image",
+    selectionStart: Int? = null,
+    selectionEnd: Int? = null,
+): Pair<String, Int> {
+    val cleanAlt = sanitizeDirectMessageImageAlt(altText)
+    val cleanUrl = imageUrl.trim()
+    val tag = "![$cleanAlt]($cleanUrl)"
+    val start = (selectionStart ?: currentText.length).coerceIn(0, currentText.length)
+    val end = (selectionEnd ?: start).coerceIn(start, currentText.length)
+    val before = currentText.substring(0, start)
+    val after = currentText.substring(end)
+    val leadingNewline = if (before.isNotEmpty() && !before.endsWith("\n")) "\n" else ""
+    val trailingNewline = if (after.isNotEmpty() && !after.startsWith("\n")) "\n" else ""
+    val inserted = "$leadingNewline$tag$trailingNewline"
+    val nextText = "$before$inserted$after"
+    val cursor = before.length + leadingNewline.length + tag.length
+    return nextText to cursor
+}
+
+internal fun removeDirectMessageDraftImage(
+    currentText: String,
+    target: DirectMessageDraftImage,
+): String {
+    if (target.range.first < 0 || target.range.last >= currentText.length) return currentText
+    val matchedSlice = currentText.substring(target.range)
+    if (!matchedSlice.contains(target.url)) return currentText
+    val before = currentText.substring(0, target.range.first)
+    val after = currentText.substring(target.range.last + 1)
+    return when {
+        before.isBlank() -> after.trimStart('\r', '\n')
+        after.isBlank() -> before.trimEnd('\r', '\n')
+        before.endsWith("\n") && after.startsWith("\n") -> before + after.drop(1)
+        else -> before + after
     }
 }
 

@@ -1579,6 +1579,8 @@ internal fun NodeImageApiKeySetupDialog(
     onDismiss: () -> Unit,
     initialApiKey: String = "",
     customMessage: String? = null,
+    confirmText: String = "保存并上传",
+    dismissText: String = "暂不上传",
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     var apiKey by rememberSaveable(initialApiKey) { mutableStateOf(initialApiKey) }
@@ -1591,10 +1593,10 @@ internal fun NodeImageApiKeySetupDialog(
         icon = Icons.Rounded.Key,
         tone = PulseDialogTone.PRIMARY,
         centerHeader = true,
-        confirmText = "保存并上传",
+        confirmText = confirmText,
         onConfirm = { onSaveAndContinue(apiKey) },
         confirmEnabled = apiKey.trim().isNotEmpty(),
-        dismissText = "暂不上传",
+        dismissText = dismissText,
     ) {
         PulseTextField(
             value = apiKey,

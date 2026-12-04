@@ -288,6 +288,7 @@ fun MarkdownRenderer(
     textColor: Color = MaterialTheme.colorScheme.onSurface,
     linkColor: Color = MaterialTheme.colorScheme.primary,
     compactSignatureMode: Boolean = false,
+    compactImages: Boolean = compactSignatureMode,
     inlineSignatureFooter: Boolean = false,
     enableTextSelection: Boolean = false,
     onMentionClick: ((String) -> Unit)? = null,
@@ -381,6 +382,7 @@ fun MarkdownRenderer(
                 textColor = textColor,
                 linkColor = linkColor,
                 compactSignatureMode = compactSignatureMode,
+                compactImages = compactImages,
                 inlineSignatureFooter = inlineSignatureFooter,
                 onMentionClick = onMentionClick,
                 onFloorClick = onFloorClick,
@@ -558,6 +560,7 @@ private fun MarkdownBlockStream(
     textColor: Color,
     linkColor: Color,
     compactSignatureMode: Boolean,
+    compactImages: Boolean = compactSignatureMode,
     inlineSignatureFooter: Boolean,
     onMentionClick: ((String) -> Unit)?,
     onFloorClick: ((Int) -> Unit)?,
@@ -587,6 +590,7 @@ private fun MarkdownBlockStream(
                 color = textColor,
                 linkColor = linkColor,
                 compactSignatureMode = compactSignatureMode,
+                compactImages = compactImages,
                 inlineSignatureFooter = inlineSignatureFooter,
                 onMentionClick = onMentionClick,
                 onFloorClick = onFloorClick,
@@ -602,6 +606,7 @@ private fun MarkdownBlockStream(
                 textColor = textColor,
                 linkColor = linkColor,
                 compactSignatureMode = compactSignatureMode,
+                compactImages = compactImages,
                 inlineSignatureFooter = inlineSignatureFooter,
                 onMentionClick = onMentionClick,
                 onFloorClick = onFloorClick,
@@ -618,7 +623,7 @@ private fun MarkdownBlockStream(
             is MdBlock.ImageCard -> PulseZoomableImageCard(
                 imageUrl = block.url,
                 altText = block.alt,
-                compactMode = compactSignatureMode,
+                compactMode = compactImages,
                 signatureFooterMode = inlineSignatureFooter,
                 onClick = {
                     if (!block.linkUrl.isNullOrBlank()) {
@@ -632,7 +637,7 @@ private fun MarkdownBlockStream(
 
             is MdBlock.ImageRow -> MarkdownImageRowView(
                 items = block.items,
-                compactSignatureMode = compactSignatureMode,
+                compactSignatureMode = compactImages,
                 inlineSignatureFooter = inlineSignatureFooter,
                 linkColor = linkColor,
                 onUrlClick = onUrlClick,
@@ -647,6 +652,7 @@ private fun MarkdownBlockStream(
                 textColor = textColor,
                 linkColor = linkColor,
                 compactSignatureMode = compactSignatureMode,
+                compactImages = compactImages,
                 inlineSignatureFooter = inlineSignatureFooter,
                 onMentionClick = onMentionClick,
                 onFloorClick = onFloorClick,
@@ -676,6 +682,7 @@ private fun MarkdownBlockStream(
                 textColor = textColor,
                 linkColor = linkColor,
                 compactSignatureMode = compactSignatureMode,
+                compactImages = compactImages,
                 inlineSignatureFooter = inlineSignatureFooter,
                 onMentionClick = onMentionClick,
                 onFloorClick = onFloorClick,
@@ -692,6 +699,7 @@ private fun MarkdownBlockStream(
                 textColor = textColor,
                 linkColor = linkColor,
                 compactSignatureMode = compactSignatureMode,
+                compactImages = compactImages,
                 inlineSignatureFooter = inlineSignatureFooter,
                 onMentionClick = onMentionClick,
                 onFloorClick = onFloorClick,
@@ -888,6 +896,7 @@ private fun CobaltBlockquoteView(
     textColor: Color,
     linkColor: Color,
     compactSignatureMode: Boolean,
+    compactImages: Boolean = compactSignatureMode,
     inlineSignatureFooter: Boolean,
     onMentionClick: ((String) -> Unit)?,
     onFloorClick: ((Int) -> Unit)?,
@@ -916,6 +925,7 @@ private fun CobaltBlockquoteView(
                 textColor = textColor,
                 linkColor = linkColor,
                 compactSignatureMode = compactSignatureMode,
+                compactImages = compactImages,
                 inlineSignatureFooter = true,
                 onMentionClick = onMentionClick,
                 onFloorClick = onFloorClick,
@@ -968,6 +978,7 @@ private fun CobaltBlockquoteView(
             textColor = textColor,
             linkColor = linkColor,
             compactSignatureMode = compactSignatureMode,
+            compactImages = compactImages,
             inlineSignatureFooter = false,
             onMentionClick = onMentionClick,
             onFloorClick = onFloorClick,
@@ -1536,6 +1547,7 @@ private fun MarkdownListBlockView(
     textColor: Color,
     linkColor: Color,
     compactSignatureMode: Boolean,
+    compactImages: Boolean = compactSignatureMode,
     inlineSignatureFooter: Boolean,
     onMentionClick: ((String) -> Unit)?,
     onFloorClick: ((Int) -> Unit)?,
@@ -1603,6 +1615,7 @@ private fun MarkdownListBlockView(
                             color = textColor,
                             linkColor = linkColor,
                             compactSignatureMode = compactSignatureMode,
+                            compactImages = compactImages,
                             inlineSignatureFooter = inlineSignatureFooter,
                             onMentionClick = onMentionClick,
                             onFloorClick = onFloorClick,
@@ -1783,6 +1796,7 @@ private fun NodeSeekTabsCard(
     textColor: Color,
     linkColor: Color,
     compactSignatureMode: Boolean,
+    compactImages: Boolean = compactSignatureMode,
     inlineSignatureFooter: Boolean,
     onMentionClick: ((String) -> Unit)?,
     onFloorClick: ((Int) -> Unit)?,
@@ -1802,11 +1816,11 @@ private fun NodeSeekTabsCard(
     val tabImageMetaCache = remember(tabs) { ConcurrentHashMap<String, CachedMarkdownImageMeta>() }
     val prefetchJobs = remember(tabs) { ConcurrentHashMap<String, Deferred<ImageResult>>() }
     val activeCardUrls = remember(tabs) { Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>()) }
-    val prefetchTargets = remember(tabs, referenceLinks, compactSignatureMode) {
+    val prefetchTargets = remember(tabs, referenceLinks, compactImages) {
         extractMarkdownImagePrefetchTargets(
             tabs = tabs,
             referenceLinks = referenceLinks,
-            compactSignatureMode = compactSignatureMode,
+            compactSignatureMode = compactImages,
         )
     }
     val tabHeaderBg = blendColor(
@@ -1993,6 +2007,7 @@ private fun NodeSeekTabsCard(
                                 textColor = textColor,
                                 linkColor = linkColor,
                                 compactSignatureMode = compactSignatureMode,
+                                compactImages = compactImages,
                                 inlineSignatureFooter = inlineSignatureFooter,
                                 onMentionClick = onMentionClick,
                                 onFloorClick = onFloorClick,
@@ -2554,6 +2569,7 @@ private fun DetailsSpoilerView(
     textColor: Color,
     linkColor: Color,
     compactSignatureMode: Boolean,
+    compactImages: Boolean = compactSignatureMode,
     inlineSignatureFooter: Boolean,
     onMentionClick: ((String) -> Unit)?,
     onFloorClick: ((Int) -> Unit)?,
@@ -2637,6 +2653,7 @@ private fun DetailsSpoilerView(
                     textColor = textColor,
                     linkColor = linkColor,
                     compactSignatureMode = compactSignatureMode,
+                    compactImages = compactImages,
                     inlineSignatureFooter = inlineSignatureFooter,
                     onMentionClick = onMentionClick,
                     onFloorClick = onFloorClick,
@@ -2823,6 +2840,7 @@ private fun ParagraphBlockView(
     color: Color,
     linkColor: Color,
     compactSignatureMode: Boolean,
+    compactImages: Boolean = compactSignatureMode,
     inlineSignatureFooter: Boolean,
     onMentionClick: ((String) -> Unit)?,
     onFloorClick: ((Int) -> Unit)?,
@@ -2881,7 +2899,7 @@ private fun ParagraphBlockView(
                     PulseZoomableImageCard(
                         imageUrl = img.url,
                         altText = img.alt,
-                        compactMode = compactSignatureMode,
+                        compactMode = compactImages,
                         signatureFooterMode = inlineSignatureFooter,
                         onClick = {
                             if (!img.linkUrl.isNullOrBlank()) {
