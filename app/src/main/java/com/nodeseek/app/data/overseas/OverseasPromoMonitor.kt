@@ -12,6 +12,10 @@ import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.nodeseek.app.data.radar.AppContainerHost
+import com.nodeseek.app.domain.alerts.AlertForwarder
+import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
+import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
 import com.nodeseek.app.domain.overseas.OverseasIntelRepository
 import com.nodeseek.app.domain.overseas.OverseasOfferQualityFilter
 import com.nodeseek.app.domain.overseas.OverseasPromoMonitorController
@@ -67,6 +71,7 @@ class OverseasPromoMonitorControllerImpl(
     private val clockMillis: () -> Long = System::currentTimeMillis,
     private val isUnmeteredNetwork: () -> Boolean = { true },
     private val startupDelayMillis: Long = DEFAULT_STARTUP_DELAY_MS,
+    private val alertForwarder: AlertForwarder = NoOpAlertForwarder,
 ) : OverseasPromoMonitorController {
 
     constructor(
@@ -76,6 +81,7 @@ class OverseasPromoMonitorControllerImpl(
         notificationDispatcher: PulseNotificationDispatcher,
         scope: CoroutineScope,
         clockMillis: () -> Long = System::currentTimeMillis,
+        alertForwarder: AlertForwarder = NoOpAlertForwarder,
     ) : this(
         repository = repository,
         preferencesStore = preferencesStore,
@@ -84,6 +90,7 @@ class OverseasPromoMonitorControllerImpl(
         clockMillis = clockMillis,
         isUnmeteredNetwork = { defaultIsUnmeteredNetwork(appContext) },
         startupDelayMillis = DEFAULT_STARTUP_DELAY_MS,
+        alertForwarder = alertForwarder,
     )
 
     override val settingsFlow: StateFlow<OverseasPromoMonitorSettings>
@@ -498,6 +505,9 @@ class OverseasPromoMonitorControllerImpl(
             if (notifiedOffers.isNotEmpty()) {
                 notificationDispatcher.postOverseasPromoNotifications(notifiedOffers)
             }
+            for (offer in unseenOffers) {
+                safeForwardOffer(offer = offer, occurredAtEpochMillis = finishedAt)
+            }
 
             _runtimeStatus.update {
                 it.copy(
@@ -521,6 +531,35 @@ class OverseasPromoMonitorControllerImpl(
         }
     }
 
+    private suspend fun safeForwardOffer(
+        offer: com.nodeseek.app.domain.overseas.OverseasDealOffer,
+        occurredAtEpochMillis: Long,
+    ) {
+        val cleanTitle = offer.title.trim().ifBlank { offer.originalTitle.trim() }
+        val cleanSummary = offer.summary
+            .replace(TELEGRAM_WORD_REGEX, "")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+        val priceSummary = extractPriceSummary(cleanTitle, cleanSummary)
+        try {
+            alertForwarder.forward(
+                ForwardableAlertEvent.OverseasPromoAvailable(
+                    offerId = offer.id.trim(),
+                    title = cleanTitle,
+                    providerName = offer.merchant.trim(),
+                    priceSummary = priceSummary,
+                    specsSummary = cleanSummary,
+                    sourceUrl = offer.sourceLink.trim(),
+                    occurredAtEpochMillis = occurredAtEpochMillis,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // External forwarding failures must never abort overseas promo monitoring.
+        }
+    }
+
     companion object {
         const val DEFAULT_STARTUP_DELAY_MS = 2_500L
         private const val MIN_WAIT_SLICE_MS = 2_000L
@@ -529,6 +568,17 @@ class OverseasPromoMonitorControllerImpl(
         private const val BASE_ERROR_BACKOFF_MS = 30_000L
         private const val MAX_ERROR_BACKOFF_MS = 300_000L
         private const val MAX_BACKOFF_EXPONENT = 4
+        private val TELEGRAM_WORD_REGEX = Regex("""\btelegram\b""", RegexOption.IGNORE_CASE)
+        private val MULTI_SPACE_REGEX = Regex("""\s+""")
+        private val PRICE_SUMMARY_REGEX = Regex(
+            pattern = """(?:US\$|CA\$|AU\$|HK\$|[$€£¥])\s*\d+(?:\.\d{1,2})?(?:\s*/\s*(?:yr|year|mo|month|quarter|qtr|年|月))?""",
+            option = RegexOption.IGNORE_CASE,
+        )
+
+        internal fun extractPriceSummary(title: String, summary: String): String =
+            PRICE_SUMMARY_REGEX.find(title)?.value?.trim()
+                ?: PRICE_SUMMARY_REGEX.find(summary)?.value?.trim()
+                ?: ""
 
         internal fun defaultIsUnmeteredNetwork(context: Context): Boolean {
             return runCatching {
@@ -595,12 +645,16 @@ class OverseasPromoWorker internal constructor(
         val standaloneRepository = OverseasIntelRepositoryImpl(context = app)
         val standalonePrefs = OverseasPromoPreferencesStore(context = app)
         val standaloneDispatcher = PulseNotificationDispatcher(context = app)
+        val standaloneForwarder = runCatching {
+            (app as? AppContainerHost)?.container?.alertForwarder
+        }.getOrNull() ?: NoOpAlertForwarder
         val standaloneController = OverseasPromoMonitorControllerImpl(
             appContext = app,
             repository = standaloneRepository,
             preferencesStore = standalonePrefs,
             notificationDispatcher = standaloneDispatcher,
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            alertForwarder = standaloneForwarder,
         )
         return standaloneController::runBackgroundPollPass
     }

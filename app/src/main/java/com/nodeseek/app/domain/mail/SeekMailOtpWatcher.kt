@@ -1,6 +1,9 @@
 package com.nodeseek.app.domain.mail
 
 import com.nodeseek.app.data.mail.SeekMailHtmlSanitizer
+import com.nodeseek.app.domain.alerts.AlertForwarder
+import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
+import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
 import com.nodeseek.app.domain.repository.SettingsRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -106,6 +109,7 @@ class DefaultSeekMailOtpWatcher(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMillis: () -> Long = System::currentTimeMillis,
     private val delayFn: suspend (Long) -> Unit = { ms -> delay(ms) },
+    private val alertForwarder: AlertForwarder = NoOpAlertForwarder,
 ) : SeekMailOtpWatcher {
 
     private val _state = MutableStateFlow<OtpWatchState>(OtpWatchState.Idle)
@@ -383,6 +387,21 @@ class DefaultSeekMailOtpWatcher(
                                 } finally {
                                     _state.value = found
                                 }
+                            }
+                            try {
+                                alertForwarder.forward(
+                                    ForwardableAlertEvent.SeekMailOtpFound(
+                                        code = found.code,
+                                        sender = found.fromDisplay,
+                                        recipientAlias = found.mailboxAddress.orEmpty(),
+                                        subject = found.subject,
+                                        occurredAtEpochMillis = found.foundAtMillis,
+                                    ),
+                                )
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                // External forwarding failure must never overwrite OtpWatchState.Found.
                             }
                             return
                         }

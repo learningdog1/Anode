@@ -84,6 +84,7 @@ import com.nodeseek.app.domain.activity.ActivityMonitorController
 import com.nodeseek.app.domain.activity.ActivityRepository
 import com.nodeseek.app.domain.activity.LuckyDrawRepository
 import com.nodeseek.app.domain.alerts.AlertForwarder
+import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.backup.BackupManager
 import com.nodeseek.app.domain.filter.ContentFilterRepository
 import com.nodeseek.app.domain.fleet.FleetRepository
@@ -113,6 +114,8 @@ import com.nodeseek.app.domain.repository.SettingsRepository
 import com.nodeseek.app.domain.repository.UserRepository
 import com.nodeseek.app.domain.restock.RestockMonitorController
 import com.nodeseek.app.domain.restock.RestockRepository
+import com.nodeseek.app.domain.ssh.SshExecutionRecord
+import com.nodeseek.app.domain.ssh.SshRunStatus
 import com.nodeseek.app.domain.ssh.SshVaultRepository
 import com.nodeseek.app.domain.trust.OfficialTradeRepository
 import com.nodeseek.app.domain.trust.SellerTrustRepository
@@ -122,6 +125,7 @@ import com.nodeseek.app.domain.widget.WidgetSnapshotRepository
 import com.nodeseek.app.notifications.OtpWatchNotificationHelper
 import com.nodeseek.app.notifications.PulseNotificationDispatcher
 import com.nodeseek.app.widget.GlanceWidgetUpdater
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -428,6 +432,7 @@ class DefaultAppContainer(
             settingsRepository = settingsRepository,
             notificationSink = otpWatchNotificationHelper,
             scope = applicationScope,
+            alertForwarder = alertForwarder,
         )
     }
 
@@ -655,6 +660,7 @@ class DefaultAppContainer(
             preferencesStore = overseasPromoPreferencesStore,
             notificationDispatcher = notificationDispatcher,
             scope = applicationScope,
+            alertForwarder = alertForwarder,
         )
     }
 
@@ -680,6 +686,7 @@ class DefaultAppContainer(
             preferencesStore = activityPreferencesStore,
             notificationDispatcher = notificationDispatcher,
             scope = applicationScope,
+            alertForwarder = alertForwarder,
         )
     }
 
@@ -792,6 +799,13 @@ class DefaultAppContainer(
                     record = record,
                     errorDetail = errorDetail,
                 )
+                applicationScope.launch {
+                    forwardSshBenchmarkCompletedSafely(
+                        alertForwarder = alertForwarder,
+                        record = record,
+                        errorDetail = errorDetail,
+                    )
+                }
             },
             baseHttpClient = apiHttpClient,
             benchmarkBaselineRepository = benchmarkBaselineRepository,
@@ -918,5 +932,63 @@ class DefaultAppContainer(
                     GlanceWidgetUpdater.updateAll(appContext)
                 }
         }
+    }
+}
+
+internal fun buildSshBenchmarkCompletedEvent(
+    record: SshExecutionRecord,
+    errorDetail: String? = null,
+    occurredAtEpochMillis: Long = System.currentTimeMillis(),
+): ForwardableAlertEvent.SshBenchmarkCompleted {
+    val hostLabel = record.serverAlias.trim()
+        .ifBlank { record.serverHost.trim() }
+        .ifBlank { "VPS" }
+    val presetTitle = record.presetName.trim()
+        .ifBlank { record.tabTitle.trim() }
+        .ifBlank { "SSH 测机" }
+    val succeeded = record.status == SshRunStatus.SUCCEEDED
+    val durationSeconds = (record.durationMillis / 1000L).coerceAtLeast(0L)
+    val summaryText = when (record.status) {
+        SshRunStatus.SUCCEEDED -> {
+            val exitPart = record.exitCode?.let { "退出码 $it" } ?: "执行成功"
+            "$exitPart · 测机报告已就绪"
+        }
+        SshRunStatus.FAILED -> {
+            errorDetail?.trim()?.takeIf { it.isNotEmpty() }
+                ?: record.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+                ?: record.exitCode?.let { "异常退出（退出码 $it）" }
+                ?: "执行失败"
+        }
+        SshRunStatus.CANCELLED -> "已手动停止"
+        SshRunStatus.RUNNING -> "正在运行"
+    }
+    return ForwardableAlertEvent.SshBenchmarkCompleted(
+        hostLabel = hostLabel,
+        presetTitle = presetTitle,
+        succeeded = succeeded,
+        durationSeconds = durationSeconds,
+        summaryText = summaryText,
+        occurredAtEpochMillis = occurredAtEpochMillis,
+    )
+}
+
+internal suspend fun forwardSshBenchmarkCompletedSafely(
+    alertForwarder: AlertForwarder,
+    record: SshExecutionRecord,
+    errorDetail: String? = null,
+    occurredAtEpochMillis: Long = System.currentTimeMillis(),
+) {
+    try {
+        alertForwarder.forward(
+            buildSshBenchmarkCompletedEvent(
+                record = record,
+                errorDetail = errorDetail,
+                occurredAtEpochMillis = occurredAtEpochMillis,
+            ),
+        )
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        // External forwarding failures must never disrupt SSH benchmark completion flow.
     }
 }

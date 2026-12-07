@@ -12,6 +12,7 @@ import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.nodeseek.app.data.radar.AppContainerHost
 import com.nodeseek.app.domain.activity.ActivityLotteryClassifier
 import com.nodeseek.app.domain.activity.ActivityMonitorController
 import com.nodeseek.app.domain.activity.ActivityMonitorRuntimeStatus
@@ -19,6 +20,9 @@ import com.nodeseek.app.domain.activity.ActivityMonitorSettings
 import com.nodeseek.app.domain.activity.ActivityPollOutcome
 import com.nodeseek.app.domain.activity.ActivityRepository
 import com.nodeseek.app.domain.activity.ActivityTimeStatus
+import com.nodeseek.app.domain.alerts.AlertForwarder
+import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
+import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
 import com.nodeseek.app.notifications.PulseNotificationDispatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -71,6 +75,7 @@ class ActivityMonitorControllerImpl(
     private val clockMillis: () -> Long = System::currentTimeMillis,
     private val isUnmeteredNetwork: () -> Boolean = { true },
     private val startupDelayMillis: Long = DEFAULT_STARTUP_DELAY_MS,
+    private val alertForwarder: AlertForwarder = NoOpAlertForwarder,
 ) : ActivityMonitorController {
 
     constructor(
@@ -80,6 +85,7 @@ class ActivityMonitorControllerImpl(
         notificationDispatcher: PulseNotificationDispatcher,
         scope: CoroutineScope,
         clockMillis: () -> Long = System::currentTimeMillis,
+        alertForwarder: AlertForwarder = NoOpAlertForwarder,
     ) : this(
         repository = repository,
         preferencesStore = preferencesStore,
@@ -88,6 +94,7 @@ class ActivityMonitorControllerImpl(
         clockMillis = clockMillis,
         isUnmeteredNetwork = { defaultIsUnmeteredNetwork(appContext) },
         startupDelayMillis = DEFAULT_STARTUP_DELAY_MS,
+        alertForwarder = alertForwarder,
     )
 
     override val settingsFlow: StateFlow<ActivityMonitorSettings>
@@ -510,6 +517,9 @@ class ActivityMonitorControllerImpl(
             if (notifiedItems.isNotEmpty()) {
                 notificationDispatcher.postCommunityActivityNotifications(notifiedItems)
             }
+            for (item in unseenActiveItems) {
+                safeForwardActivity(item = item, occurredAtEpochMillis = finishedAt)
+            }
 
             _runtimeStatus.update {
                 it.copy(
@@ -530,6 +540,33 @@ class ActivityMonitorControllerImpl(
             _runtimeStatus.update { state ->
                 if (state.isPollingNow) state.copy(isPollingNow = false) else state
             }
+        }
+    }
+
+    private suspend fun safeForwardActivity(
+        item: com.nodeseek.app.domain.activity.ForumWatchActivityItem,
+        occurredAtEpochMillis: Long,
+    ) {
+        val topicUrl = item.sourceUrl.trim().ifBlank {
+            item.resolvedNodeSeekTopicId()?.let { "https://www.nodeseek.com/post-$it-1" }.orEmpty()
+        }
+        val statusLabel = item.resolveLotteryStatusOrNull(occurredAtEpochMillis)?.displayLabel.orEmpty()
+        try {
+            alertForwarder.forward(
+                ForwardableAlertEvent.CommunityActivityPublished(
+                    activityId = item.id.trim(),
+                    title = item.title.trim(),
+                    categoryLabel = item.effectiveKind.displayLabel,
+                    authorName = item.organizer.trim(),
+                    statusLabel = statusLabel,
+                    topicUrl = topicUrl,
+                    occurredAtEpochMillis = occurredAtEpochMillis,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // External forwarding failures must never abort activity monitoring.
         }
     }
 
@@ -624,12 +661,16 @@ class ActivityMonitorWorker internal constructor(
         val standaloneRepository = ForumWatchActivityRepositoryImpl(context = app)
         val standalonePrefs = ActivityPreferencesStore(context = app)
         val standaloneDispatcher = PulseNotificationDispatcher(context = app)
+        val standaloneForwarder = runCatching {
+            (app as? AppContainerHost)?.container?.alertForwarder
+        }.getOrNull() ?: NoOpAlertForwarder
         val standaloneController = ActivityMonitorControllerImpl(
             appContext = app,
             repository = standaloneRepository,
             preferencesStore = standalonePrefs,
             notificationDispatcher = standaloneDispatcher,
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            alertForwarder = standaloneForwarder,
         )
         return standaloneController::runBackgroundPollPass
     }

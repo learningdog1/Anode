@@ -1276,8 +1276,33 @@ class PulseRadarMonitor(
         var watermarks = ensureInboxWatermarkAccount(viewerUid)
 
         val notifiedTopicFloorPairs = HashSet<Pair<Long, Int>>()
-        val canAdvanceUnreadWatermark =
-            quietHoursActive || notificationDispatcher.hasPostNotificationsPermission()
+        val hasLocalNotifPermission = notificationDispatcher.hasPostNotificationsPermission()
+        val canAdvanceBaseWatermark = quietHoursActive || hasLocalNotifPermission
+        val canAdvanceReplyWatermark = canAdvanceBaseWatermark ||
+            hasExternalForwardingFor(
+                ForwardableAlertEvent.ForumReply(
+                    notificationId = 0L,
+                    senderName = "",
+                    topicId = 0L,
+                    topicTitle = "",
+                ),
+            )
+        val canAdvanceMentionWatermark = canAdvanceBaseWatermark ||
+            hasExternalForwardingFor(
+                ForwardableAlertEvent.ForumMention(
+                    notificationId = 0L,
+                    senderName = "",
+                    topicId = 0L,
+                    topicTitle = "",
+                ),
+            )
+        val canAdvanceDmWatermark = canAdvanceBaseWatermark ||
+            hasExternalForwardingFor(
+                ForwardableAlertEvent.DirectMessageReceived(
+                    peerUid = 0L,
+                    peerName = "",
+                ),
+            )
         var totalNotifiedCount = 0
 
         // 1. Reply notifications
@@ -1298,7 +1323,7 @@ class PulseRadarMonitor(
                 val freshReplies = replyItems
                     .filter { !it.isRead && it.id > watermarks.lastNotifiedReplyId && it.senderUid != viewerUid }
                     .sortedBy { it.id }
-                val nextReplyWatermark = if (canAdvanceUnreadWatermark) {
+                val nextReplyWatermark = if (canAdvanceReplyWatermark) {
                     maxOf(watermarks.lastNotifiedReplyId, maxReplyId)
                 } else {
                     val minUnreadId = freshReplies.minOfOrNull { it.id }
@@ -1315,7 +1340,7 @@ class PulseRadarMonitor(
                         it.copy(lastNotifiedReplyId = nextReplyWatermark)
                     }
                 }
-                if (canAdvanceUnreadWatermark) {
+                if (canAdvanceReplyWatermark) {
                     for (item in freshReplies.take(MAX_NOTIFICATIONS_PER_CYCLE)) {
                         val resolved = InboxTargetResolver.resolveForNotificationItem(item)
                         val targetTopicId = resolved?.topicId ?: item.topicId
@@ -1323,7 +1348,19 @@ class PulseRadarMonitor(
                         if (targetTopicId > 0L && targetFloor > 0) {
                             notifiedTopicFloorPairs.add(targetTopicId to targetFloor)
                         }
-                        if (!quietHoursActive) {
+                        safeForward(
+                            ForwardableAlertEvent.ForumReply(
+                                notificationId = item.id,
+                                senderName = item.senderName,
+                                topicId = targetTopicId,
+                                topicTitle = item.topicTitle,
+                                floorNumber = targetFloor,
+                                excerpt = item.excerpt.orEmpty(),
+                                topicUrl = buildTopicUrl(targetTopicId, targetFloor),
+                                occurredAtEpochMillis = clockMillis(),
+                            ),
+                        )
+                        if (!quietHoursActive && hasLocalNotifPermission) {
                             notificationDispatcher.postForumInteractionNotification(
                                 itemId = item.id,
                                 isMention = false,
@@ -1358,7 +1395,7 @@ class PulseRadarMonitor(
                 val freshMentions = mentionItems
                     .filter { !it.isRead && it.id > watermarks.lastNotifiedMentionId && it.senderUid != viewerUid }
                     .sortedBy { it.id }
-                val nextMentionWatermark = if (canAdvanceUnreadWatermark) {
+                val nextMentionWatermark = if (canAdvanceMentionWatermark) {
                     maxOf(watermarks.lastNotifiedMentionId, maxMentionId)
                 } else {
                     val minUnreadId = freshMentions.minOfOrNull { it.id }
@@ -1375,7 +1412,7 @@ class PulseRadarMonitor(
                         it.copy(lastNotifiedMentionId = nextMentionWatermark)
                     }
                 }
-                if (canAdvanceUnreadWatermark) {
+                if (canAdvanceMentionWatermark) {
                     var emitted = 0
                     for (item in freshMentions) {
                         val resolved = InboxTargetResolver.resolveForNotificationItem(item)
@@ -1385,18 +1422,32 @@ class PulseRadarMonitor(
                         if (targetTopicId > 0L && targetFloor > 0 && !notifiedTopicFloorPairs.add(key)) {
                             continue
                         }
-                        if (!quietHoursActive && emitted < MAX_NOTIFICATIONS_PER_CYCLE) {
-                            notificationDispatcher.postForumInteractionNotification(
-                                itemId = item.id,
-                                isMention = true,
-                                senderName = item.senderName,
-                                topicId = targetTopicId,
-                                topicTitle = item.topicTitle,
-                                floorNumber = targetFloor,
-                                excerpt = item.excerpt.orEmpty(),
+                        if (emitted < MAX_NOTIFICATIONS_PER_CYCLE) {
+                            safeForward(
+                                ForwardableAlertEvent.ForumMention(
+                                    notificationId = item.id,
+                                    senderName = item.senderName,
+                                    topicId = targetTopicId,
+                                    topicTitle = item.topicTitle,
+                                    floorNumber = targetFloor,
+                                    excerpt = item.excerpt.orEmpty(),
+                                    topicUrl = buildTopicUrl(targetTopicId, targetFloor),
+                                    occurredAtEpochMillis = clockMillis(),
+                                ),
                             )
                             emitted++
-                            totalNotifiedCount++
+                            if (!quietHoursActive && hasLocalNotifPermission) {
+                                notificationDispatcher.postForumInteractionNotification(
+                                    itemId = item.id,
+                                    isMention = true,
+                                    senderName = item.senderName,
+                                    topicId = targetTopicId,
+                                    topicTitle = item.topicTitle,
+                                    floorNumber = targetFloor,
+                                    excerpt = item.excerpt.orEmpty(),
+                                )
+                                totalNotifiedCount++
+                            }
                         }
                     }
                 }
@@ -1407,7 +1458,8 @@ class PulseRadarMonitor(
         val dmOutcome = processDirectMessageNotifications(
             viewerUid = viewerUid,
             quietHoursActive = quietHoursActive,
-            canAdvanceUnreadWatermark = canAdvanceUnreadWatermark,
+            hasLocalNotifPermission = hasLocalNotifPermission,
+            canAdvanceUnreadWatermark = canAdvanceDmWatermark,
             reloadWatermarksAfterFetch = !isBackgroundPass,
             watermarksBeforeFetch = watermarks,
         )
@@ -1447,6 +1499,7 @@ class PulseRadarMonitor(
     private suspend fun processDirectMessageNotifications(
         viewerUid: Long,
         quietHoursActive: Boolean,
+        hasLocalNotifPermission: Boolean,
         canAdvanceUnreadWatermark: Boolean,
         reloadWatermarksAfterFetch: Boolean,
         watermarksBeforeFetch: com.nodeseek.app.data.local.RadarWatermarks,
@@ -1478,7 +1531,7 @@ class PulseRadarMonitor(
                 }
             } else {
                 val updatedMap = watermarks.lastNotifiedDmMap.toMutableMap()
-                var emitted = 0
+                val pendingDms = ArrayList<Triple<DirectMessageSummary, Long, String>>()
                 for (thread in threads) {
                     if (thread.peerUid <= 0L) continue
                     val explicitLatestId = thread.latestMessageId ?: 0L
@@ -1494,20 +1547,13 @@ class PulseRadarMonitor(
                         hasNewMarker
                     if (isNewUnreadDm) {
                         if (canAdvanceUnreadWatermark) {
-                            if (!quietHoursActive && emitted < MAX_NOTIFICATIONS_PER_CYCLE) {
+                            if (pendingDms.size < MAX_NOTIFICATIONS_PER_CYCLE) {
                                 val cleanPreview = if (thread.isMarkdown) {
                                     NodeSeekHtmlParser.stripMarkdownToPlainPreview(thread.previewText)
                                 } else {
                                     thread.previewText.trim()
                                 }
-                                notificationDispatcher.postDirectMessageNotification(
-                                    peerUid = thread.peerUid,
-                                    peerName = thread.peerName,
-                                    messageId = effectiveId,
-                                    previewText = cleanPreview,
-                                )
-                                emitted++
-                                notifiedCount++
+                                pendingDms.add(Triple(thread, effectiveId, cleanPreview))
                             }
                             updatedMap[thread.peerUid] = effectiveId
                         }
@@ -1520,9 +1566,56 @@ class PulseRadarMonitor(
                         it.copy(lastNotifiedDmMap = updatedMap)
                     }
                 }
+                for ((thread, effectiveId, cleanPreview) in pendingDms) {
+                    safeForward(
+                        ForwardableAlertEvent.DirectMessageReceived(
+                            peerUid = thread.peerUid,
+                            peerName = thread.peerName,
+                            messageId = effectiveId,
+                            previewText = cleanPreview,
+                            occurredAtEpochMillis = clockMillis(),
+                        ),
+                    )
+                    if (!quietHoursActive && hasLocalNotifPermission) {
+                        notificationDispatcher.postDirectMessageNotification(
+                            peerUid = thread.peerUid,
+                            peerName = thread.peerName,
+                            messageId = effectiveId,
+                            previewText = cleanPreview,
+                        )
+                        notifiedCount++
+                    }
+                }
             }
         }
         return PhaseOutcome(triggeredCount = notifiedCount)
+    }
+
+    private fun hasExternalForwardingFor(event: ForwardableAlertEvent): Boolean {
+        val config = alertForwarder.configFlow.value
+        if (!config.enabled) return false
+        val hasConfiguredChannel = config.telegram.enabled || config.bark.enabled || config.webhook.enabled
+        if (!hasConfiguredChannel) {
+            return alertForwarder !is com.nodeseek.app.data.alerts.AlertForwarderImpl
+        }
+        return config.telegram.acceptsEvent(event, config.enabledEvents) ||
+            ((config.bark.enabled || config.webhook.enabled) && event.category in config.enabledEvents)
+    }
+
+    private fun buildTopicUrl(topicId: Long, floorNumber: Int): String = when {
+        topicId <= 0L -> ""
+        floorNumber > 0 -> "https://www.nodeseek.com/post-$topicId-${TopicDetailPage.pageForFloor(floorNumber)}#$floorNumber"
+        else -> "https://www.nodeseek.com/post-$topicId-1"
+    }
+
+    private suspend fun safeForward(event: ForwardableAlertEvent) {
+        try {
+            alertForwarder.forward(event)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // External alert forwarding failures must not block radar monitoring.
+        }
     }
 
     internal fun resolveDmWatermarkId(thread: DirectMessageSummary): Long {

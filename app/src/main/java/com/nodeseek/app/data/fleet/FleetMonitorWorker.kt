@@ -11,10 +11,12 @@ import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
 import com.nodeseek.app.domain.fleet.FleetMonitorCheckReport
 import com.nodeseek.app.domain.fleet.FleetRepository
 import com.nodeseek.app.domain.valuation.VALUATION_ZONE_ID
+import com.nodeseek.app.domain.valuation.ValuationCurrency
 import com.nodeseek.app.domain.valuation.VpsValuationEngine
 import com.nodeseek.app.widget.GlanceWidgetUpdater
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
+import java.math.BigDecimal
 import java.time.Clock
 import java.time.LocalDate
 
@@ -93,6 +95,43 @@ class FleetMonitorRunner(
                     usageRatio = traffic.usageRatio,
                     nextResetDateIso = traffic.nextResetDateIso,
                     exhaustionForecastText = traffic.exhaustionForecastText,
+                    occurredAtEpochMillis = occurredAtMillis,
+                ),
+            )
+        }
+        for (reminder in report.renewalReminders) {
+            val asset = reminder.asset
+            val assetName = asset.nickname.trim()
+                .ifBlank { asset.domainName?.trim().orEmpty() }
+                .ifBlank { asset.id }
+            val assetKindLabel = if (asset.isDomainAsset) "域名/证书" else "VPS"
+            val providerName = if (asset.isDomainAsset) {
+                asset.registrarName.trim().ifBlank { asset.providerName.trim() }
+            } else {
+                asset.providerName.trim()
+            }
+            val rawRenewalAmount = asset.renewalAmount.trim()
+            val renewalAmountText = if (rawRenewalAmount.isNotEmpty()) {
+                "${asset.currency.symbol}$rawRenewalAmount"
+            } else {
+                ""
+            }
+            val renewalCnyText = when {
+                reminder.renewalCny <= BigDecimal.ZERO -> ""
+                asset.currency == ValuationCurrency.CNY && renewalAmountText.isNotEmpty() -> ""
+                renewalAmountText.isNotEmpty() -> "≈ ¥${reminder.renewalCny.toPlainString()}"
+                else -> "¥${reminder.renewalCny.toPlainString()}"
+            }
+            safeForward(
+                ForwardableAlertEvent.AssetRenewalReminder(
+                    assetId = asset.id,
+                    assetName = assetName,
+                    assetKindLabel = assetKindLabel,
+                    providerName = providerName,
+                    expiryDateIso = asset.expiryDateIso,
+                    daysRemaining = reminder.daysRemaining,
+                    renewalAmountText = renewalAmountText,
+                    renewalCnyText = renewalCnyText,
                     occurredAtEpochMillis = occurredAtMillis,
                 ),
             )
