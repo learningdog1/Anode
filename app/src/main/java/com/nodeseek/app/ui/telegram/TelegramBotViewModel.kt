@@ -8,6 +8,7 @@ import com.nodeseek.app.domain.alerts.AlertForwarder
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.alerts.AlertUrlValidator
 import com.nodeseek.app.domain.alerts.ChannelDeliveryResult
+import com.nodeseek.app.domain.alerts.TelegramBotFormatter
 import com.nodeseek.app.domain.alerts.TelegramBotProfile
 import com.nodeseek.app.domain.alerts.TelegramDetectedChat
 import com.nodeseek.app.domain.alerts.TelegramForwardConfig
@@ -673,10 +674,14 @@ class TelegramBotViewModel(
         if (!AlertUrlValidator.isValidTelegramBotToken(token)) {
             return Triple("", TelegramForwardConfig.DEFAULT_API_BASE_URL, "Bot Token 格式不正确（应为 数字:密钥）")
         }
-        val effectiveUrl = normalizeTelegramApiBaseUrl(rawApiBaseUrl)
-        if (!AlertUrlValidator.isValidHttpUrl(effectiveUrl)) {
-            return Triple(token, effectiveUrl, "自定义 Bot API 地址格式无效，请输入合法的 http(s):// 地址")
-        }
+        val effectiveUrl = TelegramBotFormatter.normalizeApiBaseUrl(
+            rawBaseUrl = rawApiBaseUrl,
+            allowLoopback = false,
+        ) ?: return Triple(
+            token,
+            TelegramForwardConfig.DEFAULT_API_BASE_URL,
+            "自定义 Bot API 地址无效（需为合法 http(s):// 地址，不支持本地回环、查询参数、片段或内嵌认证信息）",
+        )
         return Triple(token, effectiveUrl, null)
     }
 
