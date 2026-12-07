@@ -198,8 +198,11 @@ class M4PairwiseE2eTest {
 
             val tgReqs = harness.externalDispatcher.recordedRequests().filter { it.path == "/bot$botToken/sendMessage" }
             val barkReqs = harness.externalDispatcher.recordedRequests().filter { it.path == "/push" }
-            assertEquals(2, tgReqs.size) // ProbeOffline + TrafficThreshold
-            assertEquals(2, barkReqs.size)
+            assertEquals(4, tgReqs.size) // ProbeOffline + TrafficThreshold + 2 AssetRenewalReminders
+            assertEquals(4, barkReqs.size)
+            val tgBodies = tgReqs.map { it.body.clone().readUtf8() }
+            assertTrue(tgBodies.any { it.contains("urgent-domain.com") })
+            assertTrue(tgBodies.any { it.contains("SG-主力小鸡") })
             harness.assertNoCookiesLeakedToExternalServer()
 
             val coldFleetAfter = FleetRepositoryImpl(
