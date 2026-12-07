@@ -266,6 +266,52 @@ class TelegramBotViewModelTest {
         }
 
     @Test
+    fun `custom apiBaseUrl rejects loopback, query, fragment, and userinfo upfront across verify, save, and enable`() =
+        runTest(testDispatcher) {
+            val fake = FakeAlertForwarder(AlertForwardingConfig(enabled = false))
+            val viewModel = TelegramBotViewModel(fake)
+            viewModel.onBotTokenChange("123456:Valid_Token-01")
+            viewModel.onChatIdChange("123456789")
+
+            val invalidBaseUrls = listOf(
+                "http://127.0.0.1:8080",
+                "http://localhost:8080",
+                "https://proxy.example.com?key=1",
+                "https://proxy.example.com#section",
+                "https://user:pass@proxy.example.com",
+            )
+
+            for (badUrl in invalidBaseUrls) {
+                viewModel.onApiBaseUrlChange(badUrl)
+
+                viewModel.verifyBotToken()
+                advanceUntilIdle()
+                assertNotNull("Expected verifyError for $badUrl", viewModel.uiState.value.verifyError)
+                assertTrue(
+                    "Expected API 地址 hint for $badUrl",
+                    viewModel.uiState.value.verifyError.orEmpty().contains("API 地址"),
+                )
+
+                viewModel.detectChats()
+                advanceUntilIdle()
+                assertNotNull("Expected detectChatsError for $badUrl", viewModel.uiState.value.detectChatsError)
+
+                viewModel.saveConnectionConfig()
+                advanceUntilIdle()
+                assertNotNull("Expected save validation error for $badUrl", viewModel.uiState.value.connectionValidationError)
+
+                viewModel.setTelegramEnabled(true)
+                advanceUntilIdle()
+                assertNotNull("Expected enable validation error for $badUrl", viewModel.uiState.value.connectionValidationError)
+                assertFalse("Should not enable for $badUrl", fake.configFlow.value.telegram.enabled)
+                assertEquals("Should not persist token for $badUrl", "", fake.configFlow.value.telegram.botToken)
+            }
+
+            assertEquals(0, fake.verifyCalls.size)
+            assertEquals(0, fake.detectChatsCalls.size)
+        }
+
+    @Test
     fun `notification type toggle, group select, and presets persist immediately with useCustomNotificationTypes true`() =
         runTest(testDispatcher) {
             val fake = FakeAlertForwarder(AlertForwardingConfig())
