@@ -896,6 +896,7 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
     onOpenUserProfile: ((uid: Long, usernameHint: String) -> Unit)? = null,
     onOpenRadar: (initialTab: Int) -> Unit = {},
+    onOpenTelegramBot: () -> Unit = {},
     previewUiState: SettingsUiState? = null,
     previewRadarPollingSettings: RadarPollingSettings? = null,
     previewRadarUnreadCount: Int? = null,
@@ -1562,6 +1563,7 @@ fun SettingsScreen(
                         AlertForwardingSettingsSection(
                             alertForwarder = appContainer.alertForwarder,
                             snackbarHostState = snackbarHostState,
+                            onOpenTelegramBot = onOpenTelegramBot,
                         )
                     }
                 }

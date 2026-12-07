@@ -168,3 +168,6 @@ data class InviteAndRulingsRoute(
 data class DomainAssetsRoute(
     val highlightAssetId: String = "",
 ) : AppDestination
+
+@Serializable
+data object TelegramBotRoute : AppDestination
