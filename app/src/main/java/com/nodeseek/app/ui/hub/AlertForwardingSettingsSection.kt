@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -46,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -67,13 +70,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodeseek.app.domain.alerts.AlertEventCategory
 import com.nodeseek.app.domain.alerts.AlertForwarder
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
+import com.nodeseek.app.domain.alerts.AlertUrlValidator
 import com.nodeseek.app.domain.alerts.BarkForwardConfig
 import com.nodeseek.app.domain.alerts.ChannelDeliveryResult
 import com.nodeseek.app.domain.alerts.TelegramForwardConfig
+import com.nodeseek.app.domain.alerts.TelegramNotificationType
 import com.nodeseek.app.domain.alerts.WebhookForwardConfig
+import com.nodeseek.app.ui.telegram.resolveEffectiveTelegramNotificationTypes
+import com.nodeseek.app.ui.theme.NodePulseThemeTokens
+import com.nodeseek.app.ui.theme.PulseAccentPill
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
 import com.nodeseek.app.ui.theme.PulseElevation
+import com.nodeseek.app.ui.theme.pulseBouncyClickable
 import com.nodeseek.app.ui.theme.pulseCard
+import com.nodeseek.app.ui.theme.pulseHeroCard
 import kotlinx.coroutines.launch
 import java.net.URI
 
@@ -83,7 +93,7 @@ internal object AlertForwardingConfigValidator {
         val chat = chatId.trim()
         return when {
             token.isEmpty() -> "请填写 Telegram Bot Token"
-            !token.contains(':') || token.any { it.isWhitespace() } -> "Bot Token 格式不正确（应为 数字:密钥）"
+            !AlertUrlValidator.isValidTelegramBotToken(token) -> "Bot Token 格式不正确（应为 数字:密钥）"
             chat.isEmpty() -> "请填写 Chat ID 或频道用户名"
             chat.any { it.isWhitespace() } -> "Chat ID 不能包含空格"
             else -> null
@@ -130,6 +140,7 @@ fun AlertForwardingSettingsSection(
     alertForwarder: AlertForwarder,
     snackbarHostState: SnackbarHostState,
     modifier: Modifier = Modifier,
+    onOpenTelegramBot: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val config by alertForwarder.configFlow.collectAsStateWithLifecycle(
@@ -222,7 +233,14 @@ fun AlertForwardingSettingsSection(
                                     }
                                 }
                             },
-                            label = { Text(category.displayName) },
+                            label = {
+                                Text(
+                                    text = category.displayName,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                             leadingIcon = if (selected) {
                                 {
                                     Icon(
@@ -241,11 +259,17 @@ fun AlertForwardingSettingsSection(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
+            TelegramBotCenterEntryBanner(
+                config = config,
+                onClick = onOpenTelegramBot,
+            )
+
             TelegramChannelEditor(
                 config = config.telegram,
                 expanded = telegramExpanded,
                 onToggleExpanded = { telegramExpanded = !telegramExpanded },
                 onRequestExpand = { telegramExpanded = true },
+                onOpenTelegramBot = onOpenTelegramBot,
                 onSave = { updated ->
                     scope.launch {
                         alertForwarder.updateConfig { it.copy(telegram = updated) }
@@ -434,11 +458,103 @@ private fun ChannelAccordionHeader(
 }
 
 @Composable
+private fun TelegramBotCenterEntryBanner(
+    config: AlertForwardingConfig,
+    onClick: () -> Unit,
+) {
+    val isDark = NodePulseThemeTokens.isDark
+    val primary = MaterialTheme.colorScheme.primary
+    val tg = config.telegram
+    val isEffectivelyEnabled = config.enabled && tg.enabled
+    val subscribedCount = resolveEffectiveTelegramNotificationTypes(config).size
+    val totalCount = TelegramNotificationType.entries.size
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pulseHeroCard(
+                accentColor = primary,
+                shape = PulseArchitecturalShapes.CodeBlock,
+                elevation = PulseElevation.Subtle,
+            )
+            .pulseBouncyClickable(
+                role = Role.Button,
+                onClickLabel = "打开 Telegram Bot 独立通知中心",
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(PulseArchitecturalShapes.MediumBadge)
+                .background(primary.copy(alpha = if (isDark) 0.22f else 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.Send,
+                contentDescription = null,
+                tint = primary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = "Telegram Bot 独立通知中心",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "一键获取 Chat ID 与 14 类通知分项订阅",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        PulseAccentPill(
+            text = if (isEffectivelyEnabled) {
+                "已启用 $subscribedCount/$totalCount"
+            } else if (tg.botToken.isNotBlank() && tg.chatId.isNotBlank()) {
+                "管理订阅"
+            } else {
+                "向导接入"
+            },
+            containerColor = if (isEffectivelyEnabled) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+            contentColor = if (isEffectivelyEnabled) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
 private fun TelegramChannelEditor(
     config: TelegramForwardConfig,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onRequestExpand: () -> Unit,
+    onOpenTelegramBot: () -> Unit,
     onSave: (TelegramForwardConfig) -> Unit,
 ) {
     var botToken by remember { mutableStateOf(config.botToken) }
@@ -466,7 +582,14 @@ private fun TelegramChannelEditor(
     ) {
         ChannelAccordionHeader(
             title = "Telegram Bot",
-            subtitle = if (config.chatId.isNotBlank()) "Chat ID: ${config.chatId}" else "未配置 Bot Token / Chat ID",
+            subtitle = when {
+                config.botUsername.isNotBlank() && config.chatId.isNotBlank() -> {
+                    val target = config.chatTitle.ifBlank { config.chatId }
+                    "@${config.botUsername.removePrefix("@")} → $target"
+                }
+                config.chatId.isNotBlank() -> "Chat ID: ${config.chatId}"
+                else -> "未配置 Bot Token / Chat ID"
+            },
             enabled = config.enabled,
             expanded = expanded,
             onToggleExpanded = onToggleExpanded,
@@ -549,24 +672,41 @@ private fun TelegramChannelEditor(
                     Text("静默推送 (disable_notification)", style = MaterialTheme.typography.bodySmall)
                     Switch(checked = silent, onCheckedChange = { silent = it })
                 }
-                OutlinedButton(
-                    onClick = {
-                        val error = AlertForwardingConfigValidator.validateTelegram(botToken, chatId)
-                        if (error != null) {
-                            validationError = error
-                            return@OutlinedButton
-                        }
-                        validationError = null
-                        onSave(
-                            config.copy(
-                                botToken = botToken.trim(),
-                                chatId = chatId.trim(),
-                                disableNotification = silent,
-                            ),
-                        )
-                    },
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("保存 Telegram 配置")
+                    OutlinedButton(
+                        onClick = {
+                            val error = AlertForwardingConfigValidator.validateTelegram(botToken, chatId)
+                            if (error != null) {
+                                validationError = error
+                                return@OutlinedButton
+                            }
+                            validationError = null
+                            onSave(
+                                config.copy(
+                                    botToken = botToken.trim(),
+                                    chatId = chatId.trim(),
+                                    disableNotification = silent,
+                                ),
+                            )
+                        },
+                    ) {
+                        Text(
+                            text = "保存 Telegram 配置",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    TextButton(onClick = onOpenTelegramBot) {
+                        Text(
+                            text = "打开向导中心",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
         }

@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Celebration
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Dns
@@ -54,8 +55,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodeseek.app.di.LocalAppContainer
+import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.model.AppSettings
 import com.nodeseek.app.ui.components.CompactCountBadge
+import com.nodeseek.app.ui.telegram.resolveEffectiveTelegramNotificationTypes
 import com.nodeseek.app.ui.theme.NodePulseTheme
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseAccentPill
@@ -78,6 +81,10 @@ data class FeatureHubTelemetry(
     val fleetServerCount: Int = 0,
     val domainAssetCount: Int = 0,
     val sshServerCount: Int = 0,
+    val telegramBotEnabled: Boolean = false,
+    val telegramBotConfigured: Boolean = false,
+    val telegramBotUsername: String = "",
+    val telegramSubscribedTypeCount: Int = 0,
 )
 
 private data class FeatureTileItem(
@@ -107,6 +114,7 @@ fun FeatureHubScreen(
     onOpenLiteSsh: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenDomainAssets: () -> Unit = {},
+    onOpenTelegramBot: () -> Unit = {},
     contentBottomPadding: Dp = 104.dp,
     scrollToTopTrigger: Int = 0,
     onScrollToTopConsumed: () -> Unit = {},
@@ -126,6 +134,9 @@ fun FeatureHubScreen(
         val fleetAssets by appContainer.fleetRepository.assetsFlow.collectAsStateWithLifecycle()
         val fleetSnapshots by appContainer.fleetRepository.snapshotsFlow.collectAsStateWithLifecycle()
         val sshServers by appContainer.sshVaultRepository.serversFlow.collectAsStateWithLifecycle()
+        val alertForwardingConfig by appContainer.alertForwarder.configFlow.collectAsStateWithLifecycle(
+            initialValue = AlertForwardingConfig(),
+        )
 
         remember(
             settings.seekMailApiKey,
@@ -135,10 +146,15 @@ fun FeatureHubScreen(
             fleetAssets,
             fleetSnapshots,
             sshServers,
+            alertForwardingConfig,
         ) {
             val liveCounts = activitySnapshot.liveCounts()
             val vpsAssetCount = fleetAssets.count { !it.isDomainAsset }
             val domainCount = fleetAssets.count { it.isDomainAsset }
+            val tgConfig = alertForwardingConfig.telegram
+            val tgEnabled = alertForwardingConfig.enabled && tgConfig.enabled
+            val tgConfigured = tgConfig.botToken.isNotBlank() && tgConfig.chatId.isNotBlank()
+            val tgSubscribedCount = resolveEffectiveTelegramNotificationTypes(alertForwardingConfig).size
             FeatureHubTelemetry(
                 seekMailConfigured = settings.seekMailApiKey.isNotBlank(),
                 ongoingActivityCount = liveCounts.ongoing,
@@ -148,6 +164,10 @@ fun FeatureHubScreen(
                 fleetServerCount = maxOf(vpsAssetCount, fleetSnapshots.size),
                 domainAssetCount = domainCount,
                 sshServerCount = sshServers.size,
+                telegramBotEnabled = tgEnabled,
+                telegramBotConfigured = tgConfigured,
+                telegramBotUsername = tgConfig.botUsername.removePrefix("@").trim(),
+                telegramSubscribedTypeCount = tgSubscribedCount,
             )
         }
     }
@@ -272,6 +292,28 @@ fun FeatureHubScreen(
         onClick = onOpenDomainAssets,
     )
 
+    val telegramBotHeroItem = FeatureTileItem(
+        title = "Telegram 通知机器人",
+        subtitle = when {
+            resolvedTelemetry.telegramBotEnabled ->
+                "已开启 · 订阅 ${resolvedTelemetry.telegramSubscribedTypeCount} 类通知"
+            resolvedTelemetry.telegramBotConfigured ->
+                "已配置未开启 · 订阅 ${resolvedTelemetry.telegramSubscribedTypeCount} 类通知"
+            else ->
+                "接入 Bot 接收私信、雷达、探针与补货通知"
+        },
+        icon = Icons.AutoMirrored.Rounded.Send,
+        statusText = when {
+            resolvedTelemetry.telegramBotEnabled ->
+                resolvedTelemetry.telegramBotUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "已开启"
+            resolvedTelemetry.telegramBotConfigured -> "未开启"
+            else -> "去接入"
+        },
+        isStatusHighlighted = resolvedTelemetry.telegramBotEnabled,
+        accentColor = primary,
+        onClick = onOpenTelegramBot,
+    )
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -326,10 +368,13 @@ fun FeatureHubScreen(
 
                 item(key = "feature_group_community") {
                     PulseStaggeredEntrance(index = 1) {
-                        FeatureGridSection(
-                            sectionTitle = "通信与活动",
-                            tiles = communityTiles,
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            FeatureGridSection(
+                                sectionTitle = "通信与活动",
+                                tiles = communityTiles,
+                            )
+                            FeatureWideTerminalCard(item = telegramBotHeroItem)
+                        }
                     }
                 }
 
@@ -640,6 +685,10 @@ private fun FeatureHubScreenLightPreview() {
                 fleetServerCount = 6,
                 domainAssetCount = 3,
                 sshServerCount = 5,
+                telegramBotEnabled = true,
+                telegramBotConfigured = true,
+                telegramBotUsername = "anode_bot",
+                telegramSubscribedTypeCount = 13,
             ),
         )
     }

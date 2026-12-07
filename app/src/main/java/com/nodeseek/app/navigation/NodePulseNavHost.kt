@@ -164,6 +164,7 @@ import com.nodeseek.app.ui.restock.RestockMonitorScreen
 import com.nodeseek.app.ui.ssh.LITE_SSH_REVIEW_CATEGORY_SLUG
 import com.nodeseek.app.ui.ssh.LiteSshScreen
 import com.nodeseek.app.ui.ssh.LiteSshViewModel
+import com.nodeseek.app.ui.telegram.TelegramBotSettingsScreen
 import com.nodeseek.app.ui.theme.NodePulseTheme
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
@@ -894,6 +895,15 @@ fun NodePulseNavHost(
         }
     }
 
+    val openTelegramBot: () -> Unit = remember(navController) {
+        {
+            isDetailPaneMaximized = false
+            navController.navigate(TelegramBotRoute) {
+                launchSingleTop = true
+            }
+        }
+    }
+
     val openComposerWithPrefill: (categorySlug: String, title: String, markdown: String) -> Unit =
         remember(navController) {
             { categorySlug, title, markdown ->
@@ -1330,6 +1340,7 @@ fun NodePulseNavHost(
                                             onOpenNetBench = { openMobileNetBench("") },
                                             onOpenLiteSsh = openLiteSsh,
                                             onOpenDomainAssets = { openDomainAssets("") },
+                                            onOpenTelegramBot = openTelegramBot,
                                             contentBottomPadding = featureHubBottomPadding,
                                             scrollToTopTrigger = featureHubScrollToTopTrigger,
                                             onScrollToTopConsumed = { featureHubScrollToTopTrigger = 0 },
@@ -1662,6 +1673,7 @@ fun NodePulseNavHost(
                     onBack = safePopBackStack,
                     onOpenUserProfile = navigateToUser,
                     onOpenRadar = openRadar,
+                    onOpenTelegramBot = openTelegramBot,
                 )
             }
 
@@ -1934,6 +1946,13 @@ fun NodePulseNavHost(
                     domainRdapClient = container.domainRdapClient,
                     tlsCertificateInspector = container.tlsCertificateInspector,
                     initialHighlightAssetId = route.highlightAssetId.takeIf { it.isNotBlank() },
+                )
+            }
+
+            // Dedicated Telegram Bot Notification Center (Guided Onboarding + 14-Type Subscription)
+            composable<TelegramBotRoute> {
+                TelegramBotSettingsScreen(
+                    onBack = safePopBackStack,
                 )
             }
         }
