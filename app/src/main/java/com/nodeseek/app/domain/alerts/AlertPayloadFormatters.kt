@@ -556,6 +556,260 @@ object AlertEventTextFormatter {
                     },
                 )
             }
+
+            is ForwardableAlertEvent.ForumReply -> {
+                val title = "💬 帖子新回复：${event.topicTitle}"
+                val message = buildString {
+                    append("回复人：${event.senderName.ifBlank { "未知" }}")
+                    if (event.floorNumber > 0) {
+                        append(" · #${event.floorNumber} 楼")
+                    }
+                    if (event.excerpt.isNotBlank()) {
+                        append("\n内容：${event.excerpt.trim()}")
+                    }
+                    if (event.topicUrl.isNotBlank()) {
+                        append("\n链接：${event.topicUrl}")
+                    }
+                }
+                FormattedAlertContent(
+                    eventKey = "forum_reply",
+                    title = title,
+                    message = message,
+                    targetUrl = event.topicUrl.takeIf { AlertUrlValidator.isValidHttpUrl(it) },
+                    details = buildJsonObject {
+                        put("notificationId", event.notificationId)
+                        put("senderName", event.senderName)
+                        put("topicId", event.topicId)
+                        put("topicTitle", event.topicTitle)
+                        put("floorNumber", event.floorNumber)
+                        put("excerpt", event.excerpt)
+                        put("topicUrl", event.topicUrl)
+                    },
+                )
+            }
+
+            is ForwardableAlertEvent.ForumMention -> {
+                val title = "🔔 @提及通知：${event.topicTitle}"
+                val message = buildString {
+                    append("提及人：${event.senderName.ifBlank { "未知" }}")
+                    if (event.floorNumber > 0) {
+                        append(" · #${event.floorNumber} 楼")
+                    }
+                    if (event.excerpt.isNotBlank()) {
+                        append("\n内容：${event.excerpt.trim()}")
+                    }
+                    if (event.topicUrl.isNotBlank()) {
+                        append("\n链接：${event.topicUrl}")
+                    }
+                }
+                FormattedAlertContent(
+                    eventKey = "forum_mention",
+                    title = title,
+                    message = message,
+                    targetUrl = event.topicUrl.takeIf { AlertUrlValidator.isValidHttpUrl(it) },
+                    details = buildJsonObject {
+                        put("notificationId", event.notificationId)
+                        put("senderName", event.senderName)
+                        put("topicId", event.topicId)
+                        put("topicTitle", event.topicTitle)
+                        put("floorNumber", event.floorNumber)
+                        put("excerpt", event.excerpt)
+                        put("topicUrl", event.topicUrl)
+                    },
+                )
+            }
+
+            is ForwardableAlertEvent.DirectMessageReceived -> {
+                val displayPeer = event.peerName.ifBlank { "用户 #${event.peerUid}" }
+                val title = "✉️ 新私信：$displayPeer"
+                val message = buildString {
+                    append("发件人：$displayPeer")
+                    if (event.peerUid > 0L) {
+                        append(" (UID: ${event.peerUid})")
+                    }
+                    if (event.previewText.isNotBlank()) {
+                        append("\n消息：${event.previewText.trim()}")
+                    }
+                }
+                FormattedAlertContent(
+                    eventKey = "direct_message",
+                    title = title,
+                    message = message,
+                    targetUrl = null,
+                    details = buildJsonObject {
+                        put("peerUid", event.peerUid)
+                        put("peerName", event.peerName)
+                        put("messageId", event.messageId)
+                        put("previewText", event.previewText)
+                    },
+                )
+            }
+
+            is ForwardableAlertEvent.AssetRenewalReminder -> {
+                val kind = event.assetKindLabel.trim().ifBlank { "VPS" }
+                val statusBadge = when {
+                    event.daysRemaining < 0L -> "已逾期 ${-event.daysRemaining} 天"
+                    event.daysRemaining == 0L -> "今日到期"
+                    else -> "剩余 ${event.daysRemaining} 天"
+                }
+                val title = "⏰ ${kind}到期提醒（$statusBadge）：${event.assetName}"
+                val message = buildString {
+                    append("类型：$kind")
+                    if (event.providerName.isNotBlank()) {
+                        append(" · 商家：${event.providerName.trim()}")
+                    }
+                    append("\n到期日：${event.expiryDateIso}（$statusBadge）")
+                    if (event.renewalAmountText.isNotBlank()) {
+                        append("\n续费金额：${event.renewalAmountText.trim()}")
+                        if (event.renewalCnyText.isNotBlank()) {
+                            append(" (${event.renewalCnyText.trim()})")
+                        }
+                    } else if (event.renewalCnyText.isNotBlank()) {
+                        append("\n折合人民币：${event.renewalCnyText.trim()}")
+                    }
+                }
+                FormattedAlertContent(
+                    eventKey = "asset_renewal",
+                    title = title,
+                    message = message,
+                    targetUrl = null,
+                    details = buildJsonObject {
+                        put("assetId", event.assetId)
+                        put("assetName", event.assetName)
+                        put("assetKindLabel", kind)
+                        put("providerName", event.providerName)
+                        put("expiryDateIso", event.expiryDateIso)
+                        put("daysRemaining", event.daysRemaining)
+                        put("renewalAmountText", event.renewalAmountText)
+                        put("renewalCnyText", event.renewalCnyText)
+                    },
+                )
+            }
+
+            is ForwardableAlertEvent.OverseasPromoAvailable -> {
+                val title = "🌍 海外促销情报：${event.title}"
+                val message = buildString {
+                    if (event.providerName.isNotBlank()) {
+                        append("商家：${event.providerName.trim()}\n")
+                    }
+                    if (event.priceSummary.isNotBlank()) {
+                        append("价格：${event.priceSummary.trim()}\n")
+                    }
+                    if (event.specsSummary.isNotBlank()) {
+                        append("配置：${event.specsSummary.trim()}\n")
+                    }
+                    if (event.sourceUrl.isNotBlank()) {
+                        append("链接：${event.sourceUrl.trim()}")
+                    }
+                }.trim()
+                FormattedAlertContent(
+                    eventKey = "overseas_promo",
+                    title = title,
+                    message = message,
+                    targetUrl = event.sourceUrl.takeIf { AlertUrlValidator.isValidHttpUrl(it) },
+                    details = buildJsonObject {
+                        put("offerId", event.offerId)
+                        put("title", event.title)
+                        put("providerName", event.providerName)
+                        put("priceSummary", event.priceSummary)
+                        put("specsSummary", event.specsSummary)
+                        put("sourceUrl", event.sourceUrl)
+                    },
+                )
+            }
+
+            is ForwardableAlertEvent.CommunityActivityPublished -> {
+                val title = "🎉 社区新活动：${event.title}"
+                val message = buildString {
+                    val metaParts = buildList {
+                        if (event.categoryLabel.isNotBlank()) add("分类：${event.categoryLabel.trim()}")
+                        if (event.statusLabel.isNotBlank()) add("状态：${event.statusLabel.trim()}")
+                        if (event.authorName.isNotBlank()) add("发起人：${event.authorName.trim()}")
+                    }
+                    if (metaParts.isNotEmpty()) {
+                        append(metaParts.joinToString(" · "))
+                    }
+                    if (event.topicUrl.isNotBlank()) {
+                        if (isNotEmpty()) append("\n")
+                        append("链接：${event.topicUrl.trim()}")
+                    }
+                }
+                FormattedAlertContent(
+                    eventKey = "community_activity",
+                    title = title,
+                    message = message,
+                    targetUrl = event.topicUrl.takeIf { AlertUrlValidator.isValidHttpUrl(it) },
+                    details = buildJsonObject {
+                        put("activityId", event.activityId)
+                        put("title", event.title)
+                        put("categoryLabel", event.categoryLabel)
+                        put("authorName", event.authorName)
+                        put("statusLabel", event.statusLabel)
+                        put("topicUrl", event.topicUrl)
+                    },
+                )
+            }
+
+            is ForwardableAlertEvent.SeekMailOtpFound -> {
+                val trimmedCode = event.code.trim()
+                val title = "🔐 邮箱验证码：$trimmedCode"
+                val message = buildString {
+                    append("验证码：$trimmedCode")
+                    if (event.sender.isNotBlank()) {
+                        append("\n发件人：${event.sender.trim()}")
+                    }
+                    if (event.recipientAlias.isNotBlank()) {
+                        append("\n收件邮箱：${event.recipientAlias.trim()}")
+                    }
+                    if (event.subject.isNotBlank()) {
+                        append("\n主题：${event.subject.trim()}")
+                    }
+                }
+                FormattedAlertContent(
+                    eventKey = "seek_mail_otp",
+                    title = title,
+                    message = message,
+                    targetUrl = null,
+                    details = buildJsonObject {
+                        put("code", trimmedCode)
+                        put("sender", event.sender)
+                        put("recipientAlias", event.recipientAlias)
+                        put("subject", event.subject)
+                    },
+                )
+            }
+
+            is ForwardableAlertEvent.SshBenchmarkCompleted -> {
+                val statusIcon = if (event.succeeded) "✅" else "❌"
+                val statusText = if (event.succeeded) "完成" else "失败"
+                val title = "$statusIcon SSH 测机$statusText：${event.hostLabel}"
+                val message = buildString {
+                    append("主机：${event.hostLabel}")
+                    if (event.presetTitle.isNotBlank()) {
+                        append("\n任务：${event.presetTitle.trim()}")
+                    }
+                    append("\n结果：${if (event.succeeded) "执行成功" else "执行失败"}")
+                    if (event.durationSeconds > 0L) {
+                        append(" · 耗时 ${event.durationSeconds}s")
+                    }
+                    if (event.summaryText.isNotBlank()) {
+                        append("\n摘要：${event.summaryText.trim()}")
+                    }
+                }
+                FormattedAlertContent(
+                    eventKey = "ssh_benchmark_completed",
+                    title = title,
+                    message = message,
+                    targetUrl = null,
+                    details = buildJsonObject {
+                        put("hostLabel", event.hostLabel)
+                        put("presetTitle", event.presetTitle)
+                        put("succeeded", event.succeeded)
+                        put("durationSeconds", event.durationSeconds)
+                        put("summaryText", event.summaryText)
+                    },
+                )
+            }
         }
     }
 
@@ -577,20 +831,65 @@ internal fun truncateUtf16Safe(text: String, maxChars: Int): String {
 object TelegramBotFormatter {
     private const val MAX_TEXT_LENGTH = 4096
 
-    fun buildRequest(
-        config: TelegramForwardConfig,
-        event: ForwardableAlertEvent,
-    ): AlertHttpRequestSpec? {
-        if (!config.enabled) return null
-        val token = config.botToken.trim()
-        val chatId = config.chatId.trim()
+    fun normalizeApiBaseUrl(
+        rawBaseUrl: String,
+        allowLoopback: Boolean = true,
+        allowPrivateNetwork: Boolean = true,
+    ): String? {
+        val candidate = rawBaseUrl.trim()
+            .ifEmpty { TelegramForwardConfig.DEFAULT_API_BASE_URL }
+            .trimEnd('/')
         if (
-            !AlertUrlValidator.isValidTelegramBotToken(token) ||
-            chatId.isEmpty() ||
-            chatId.any { it.isWhitespace() || it.isISOControl() }
+            !AlertUrlValidator.isValidHttpUrl(
+                rawUrl = candidate,
+                allowLoopback = allowLoopback,
+                allowPrivateNetwork = allowPrivateNetwork,
+            )
         ) {
             return null
         }
+        val uri = runCatching { URI(candidate) }.getOrNull() ?: return null
+        if (uri.rawQuery != null || uri.rawFragment != null || uri.rawUserInfo != null) {
+            return null
+        }
+        return candidate
+    }
+
+    fun buildMethodUrl(
+        botToken: String,
+        method: String,
+        apiBaseUrl: String = TelegramForwardConfig.DEFAULT_API_BASE_URL,
+        allowLoopback: Boolean = true,
+        allowPrivateNetwork: Boolean = true,
+    ): String? {
+        val token = botToken.trim()
+        if (!AlertUrlValidator.isValidTelegramBotToken(token)) return null
+        val baseUrl = normalizeApiBaseUrl(
+            rawBaseUrl = apiBaseUrl,
+            allowLoopback = allowLoopback,
+            allowPrivateNetwork = allowPrivateNetwork,
+        ) ?: return null
+        return "$baseUrl/bot$token/$method"
+    }
+
+    fun buildRequest(
+        config: TelegramForwardConfig,
+        event: ForwardableAlertEvent,
+        allowLoopback: Boolean = true,
+        allowPrivateNetwork: Boolean = true,
+    ): AlertHttpRequestSpec? {
+        if (!config.enabled) return null
+        val chatId = config.chatId.trim()
+        if (chatId.isEmpty() || chatId.any { it.isWhitespace() || it.isISOControl() }) {
+            return null
+        }
+        val url = buildMethodUrl(
+            botToken = config.botToken,
+            method = "sendMessage",
+            apiBaseUrl = config.apiBaseUrl,
+            allowLoopback = allowLoopback,
+            allowPrivateNetwork = allowPrivateNetwork,
+        ) ?: return null
         val formatted = AlertEventTextFormatter.format(event)
         val combinedText = truncateUtf16Safe(
             buildString {
@@ -608,9 +907,12 @@ object TelegramBotFormatter {
             put("text", combinedText)
             put("disable_web_page_preview", true)
             put("disable_notification", config.disableNotification)
+            config.messageThreadId?.takeIf { it > 0L }?.let { threadId ->
+                put("message_thread_id", threadId)
+            }
         }
         return AlertHttpRequestSpec(
-            url = "https://api.telegram.org/bot$token/sendMessage",
+            url = url,
             jsonBody = formatterJson.encodeToString(JsonObject.serializer(), body),
         )
     }

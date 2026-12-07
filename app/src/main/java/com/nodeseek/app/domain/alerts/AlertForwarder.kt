@@ -12,6 +12,27 @@ interface AlertForwarder {
     suspend fun forward(event: ForwardableAlertEvent): List<ChannelDeliveryResult>
 
     suspend fun sendTestAlert(): List<ChannelDeliveryResult>
+
+    suspend fun verifyTelegramBot(
+        botToken: String,
+        apiBaseUrl: String = TelegramForwardConfig.DEFAULT_API_BASE_URL,
+    ): Result<TelegramBotProfile> =
+        Result.failure(UnsupportedOperationException("Telegram Bot 验证未实现"))
+
+    suspend fun detectTelegramChats(
+        botToken: String,
+        apiBaseUrl: String = TelegramForwardConfig.DEFAULT_API_BASE_URL,
+    ): Result<List<TelegramDetectedChat>> =
+        Result.failure(UnsupportedOperationException("Telegram 会话检测未实现"))
+
+    suspend fun sendTelegramTestNotification(
+        telegramConfig: TelegramForwardConfig? = null,
+        sampleType: TelegramNotificationType? = null,
+    ): ChannelDeliveryResult = ChannelDeliveryResult(
+        channelName = "Telegram Bot",
+        success = false,
+        errorMessage = "Telegram 测试通知未实现",
+    )
 }
 
 object NoOpAlertForwarder : AlertForwarder {

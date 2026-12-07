@@ -6,6 +6,7 @@ import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.alerts.BarkForwardConfig
 import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.alerts.TelegramForwardConfig
+import com.nodeseek.app.domain.alerts.TelegramNotificationType
 import com.nodeseek.app.domain.alerts.WebhookForwardConfig
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -461,5 +462,69 @@ class AlertForwarderImplTest {
         assertFalse("Bark code=400 on HTTP 200 must report failure", result.success)
         assertEquals(200, result.httpStatus)
         assertEquals("failed to get device token", result.errorMessage)
+    }
+
+    @Test
+    fun `AlertForwarderImpl dispatches Telegram custom types independently from Bark and Webhook global categories`() = runTest {
+        val store = AlertForwardingStore(
+            storeFile = File(tempDir, "per_channel_filter.json"),
+            secretCipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey()),
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler),
+        )
+        val paths = mutableListOf<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                paths += request.path.orEmpty()
+                return MockResponse().setResponseCode(200).setBody("""{"ok":true,"code":200}""")
+            }
+        }
+        val forwarder = AlertForwarderImpl(
+            store = store,
+            baseHttpClient = OkHttpClient(),
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler),
+        )
+        val baseUrl = server.url("").toString().trimEnd('/')
+        forwarder.updateConfig {
+            AlertForwardingConfig(
+                enabled = true,
+                enabledEvents = setOf(AlertEventCategory.PROBE_OFFLINE),
+                telegram = TelegramForwardConfig(
+                    enabled = true,
+                    botToken = "123456:CustomFilterToken",
+                    chatId = "777",
+                    apiBaseUrl = baseUrl,
+                    useCustomNotificationTypes = true,
+                    selectedNotificationTypes = setOf(TelegramNotificationType.FORUM_REPLY),
+                ),
+                bark = BarkForwardConfig(
+                    enabled = true,
+                    serverUrl = baseUrl,
+                    deviceKey = "dk_filter",
+                ),
+            )
+        }
+
+        // ForumReply: Telegram accepts via custom type; Bark skips because FORUM_INTERACTION !in enabledEvents
+        val replyResults = forwarder.forward(
+            ForwardableAlertEvent.ForumReply(
+                notificationId = 1L,
+                senderName = "alice",
+                topicId = 100L,
+                topicTitle = "Hello",
+            ),
+        )
+        assertEquals(1, replyResults.size)
+        assertEquals(AlertForwarderImpl.CHANNEL_TELEGRAM, replyResults.single().channelName)
+        assertTrue(replyResults.single().success)
+
+        // ProbeOffline: Bark accepts via enabledEvents; Telegram skips because PROBE_OFFLINE !in selectedNotificationTypes
+        val offlineResults = forwarder.forward(
+            ForwardableAlertEvent.ProbeOffline("Panel", "HK-1", "p1:1"),
+        )
+        assertEquals(1, offlineResults.size)
+        assertEquals(AlertForwarderImpl.CHANNEL_BARK, offlineResults.single().channelName)
+        assertTrue(offlineResults.single().success)
+
+        assertEquals(listOf("/bot123456:CustomFilterToken/sendMessage", "/push"), paths)
     }
 }

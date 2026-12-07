@@ -7,6 +7,7 @@ import com.nodeseek.app.domain.alerts.AlertEventCategory
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.alerts.BarkForwardConfig
 import com.nodeseek.app.domain.alerts.TelegramForwardConfig
+import com.nodeseek.app.domain.alerts.TelegramNotificationType
 import com.nodeseek.app.domain.alerts.WebhookForwardConfig
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -105,13 +106,19 @@ class AlertForwardingStore(
 
     @Serializable
     private data class PersistedAlertForwardingDto(
-        val schemaVersion: Int = 1,
+        val schemaVersion: Int = 2,
         val enabled: Boolean = false,
-        val enabledEvents: Set<AlertEventCategory> = AlertEventCategory.entries.toSet(),
+        val enabledEvents: Set<String>? = null,
         val telegramEnabled: Boolean = false,
         val telegramBotTokenEncrypted: String = "",
         val telegramChatId: String = "",
         val telegramDisableNotification: Boolean = false,
+        val telegramApiBaseUrlEncrypted: String = "",
+        val telegramMessageThreadId: Long? = null,
+        val telegramBotUsername: String = "",
+        val telegramChatTitle: String = "",
+        val telegramUseCustomNotificationTypes: Boolean = false,
+        val telegramSelectedNotificationTypes: Set<String>? = null,
         val barkEnabled: Boolean = false,
         val barkServerUrl: String = BarkForwardConfig.DEFAULT_BARK_SERVER_URL,
         val barkDeviceKeyEncrypted: String = "",
@@ -142,14 +149,37 @@ class AlertForwardingStore(
                     }
                 }
             }
+            val parsedEnabledEvents = enabledEvents
+                ?.mapNotNull { raw ->
+                    runCatching { AlertEventCategory.valueOf(raw.trim().uppercase()) }.getOrNull()
+                }
+                ?.toSet()
+                ?: AlertEventCategory.DEFAULT_ENABLED
+            val parsedTelegramTypes = telegramSelectedNotificationTypes
+                ?.mapNotNull { raw ->
+                    runCatching { TelegramNotificationType.valueOf(raw.trim().uppercase()) }.getOrNull()
+                }
+                ?.toSet()
+                ?: TelegramNotificationType.DEFAULT_ENABLED
+            val decryptedTelegramApiBaseUrl = cipher.decrypt(telegramApiBaseUrlEncrypted)
+                .trim()
+                .trimEnd('/')
+                .ifBlank { TelegramForwardConfig.DEFAULT_API_BASE_URL }
+
             return AlertForwardingConfig(
                 enabled = enabled,
-                enabledEvents = enabledEvents,
+                enabledEvents = parsedEnabledEvents,
                 telegram = TelegramForwardConfig(
                     enabled = telegramEnabled,
                     botToken = cipher.decrypt(telegramBotTokenEncrypted),
                     chatId = telegramChatId,
                     disableNotification = telegramDisableNotification,
+                    apiBaseUrl = decryptedTelegramApiBaseUrl,
+                    messageThreadId = telegramMessageThreadId?.takeIf { it > 0L },
+                    botUsername = telegramBotUsername.trim().removePrefix("@"),
+                    chatTitle = telegramChatTitle.trim(),
+                    useCustomNotificationTypes = telegramUseCustomNotificationTypes,
+                    selectedNotificationTypes = parsedTelegramTypes,
                 ),
                 bark = BarkForwardConfig(
                     enabled = barkEnabled,
@@ -173,32 +203,52 @@ class AlertForwardingStore(
             fun fromDomain(
                 config: AlertForwardingConfig,
                 cipher: SettingsSecretCipher,
-            ): PersistedAlertForwardingDto = PersistedAlertForwardingDto(
-                enabled = config.enabled,
-                enabledEvents = config.enabledEvents,
-                telegramEnabled = config.telegram.enabled,
-                telegramBotTokenEncrypted = cipher.encrypt(config.telegram.botToken),
-                telegramChatId = config.telegram.chatId.trim(),
-                telegramDisableNotification = config.telegram.disableNotification,
-                barkEnabled = config.bark.enabled,
-                barkServerUrl = config.bark.serverUrl.trim().ifBlank { BarkForwardConfig.DEFAULT_BARK_SERVER_URL },
-                barkDeviceKeyEncrypted = cipher.encrypt(config.bark.deviceKey),
-                barkSound = config.bark.sound.trim(),
-                barkGroup = config.bark.group.trim().ifBlank { "Anode" },
-                barkIsArchive = config.bark.isArchive,
-                webhookEnabled = config.webhook.enabled,
-                webhookUrlEncrypted = cipher.encrypt(config.webhook.url),
-                webhookSecretHeaderName = config.webhook.secretHeaderName.trim()
-                    .ifBlank { WebhookForwardConfig.DEFAULT_SECRET_HEADER },
-                webhookSecretValueEncrypted = cipher.encrypt(config.webhook.secretValue),
-                webhookCustomHeaders = emptyMap(),
-                webhookCustomHeadersEncrypted = config.webhook.customHeaders.entries
-                    .mapNotNull { (k, v) ->
-                        val cleanKey = k.trim()
-                        if (cleanKey.isEmpty() || v.isEmpty()) null else cleanKey to cipher.encrypt(v)
+            ): PersistedAlertForwardingDto {
+                val normalizedTelegramApiBaseUrl = config.telegram.apiBaseUrl
+                    .trim()
+                    .trimEnd('/')
+                    .ifBlank { TelegramForwardConfig.DEFAULT_API_BASE_URL }
+                val encryptedTelegramApiBaseUrl =
+                    if (normalizedTelegramApiBaseUrl == TelegramForwardConfig.DEFAULT_API_BASE_URL) {
+                        ""
+                    } else {
+                        cipher.encrypt(normalizedTelegramApiBaseUrl)
                     }
-                    .toMap(),
-            )
+                return PersistedAlertForwardingDto(
+                    enabled = config.enabled,
+                    enabledEvents = config.enabledEvents.map { it.name }.toSet(),
+                    telegramEnabled = config.telegram.enabled,
+                    telegramBotTokenEncrypted = cipher.encrypt(config.telegram.botToken),
+                    telegramChatId = config.telegram.chatId.trim(),
+                    telegramDisableNotification = config.telegram.disableNotification,
+                    telegramApiBaseUrlEncrypted = encryptedTelegramApiBaseUrl,
+                    telegramMessageThreadId = config.telegram.messageThreadId?.takeIf { it > 0L },
+                    telegramBotUsername = config.telegram.botUsername.trim().removePrefix("@"),
+                    telegramChatTitle = config.telegram.chatTitle.trim(),
+                    telegramUseCustomNotificationTypes = config.telegram.useCustomNotificationTypes,
+                    telegramSelectedNotificationTypes = config.telegram.selectedNotificationTypes
+                        .map { it.name }
+                        .toSet(),
+                    barkEnabled = config.bark.enabled,
+                    barkServerUrl = config.bark.serverUrl.trim().ifBlank { BarkForwardConfig.DEFAULT_BARK_SERVER_URL },
+                    barkDeviceKeyEncrypted = cipher.encrypt(config.bark.deviceKey),
+                    barkSound = config.bark.sound.trim(),
+                    barkGroup = config.bark.group.trim().ifBlank { "Anode" },
+                    barkIsArchive = config.bark.isArchive,
+                    webhookEnabled = config.webhook.enabled,
+                    webhookUrlEncrypted = cipher.encrypt(config.webhook.url),
+                    webhookSecretHeaderName = config.webhook.secretHeaderName.trim()
+                        .ifBlank { WebhookForwardConfig.DEFAULT_SECRET_HEADER },
+                    webhookSecretValueEncrypted = cipher.encrypt(config.webhook.secretValue),
+                    webhookCustomHeaders = emptyMap(),
+                    webhookCustomHeadersEncrypted = config.webhook.customHeaders.entries
+                        .mapNotNull { (k, v) ->
+                            val cleanKey = k.trim()
+                            if (cleanKey.isEmpty() || v.isEmpty()) null else cleanKey to cipher.encrypt(v)
+                        }
+                        .toMap(),
+                )
+            }
         }
     }
 

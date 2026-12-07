@@ -4,7 +4,9 @@ import com.nodeseek.app.domain.activity.ActivityMonitorSettings
 import com.nodeseek.app.domain.alerts.AlertEventCategory
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.alerts.BarkForwardConfig
+import com.nodeseek.app.domain.alerts.TelegramBotFormatter
 import com.nodeseek.app.domain.alerts.TelegramForwardConfig
+import com.nodeseek.app.domain.alerts.TelegramNotificationType
 import com.nodeseek.app.domain.alerts.WebhookForwardConfig
 import com.nodeseek.app.domain.baseline.BenchmarkBaselineSnapshot
 import com.nodeseek.app.domain.fleet.FleetAssetType
@@ -474,6 +476,12 @@ data class TelegramForwardBackupDto(
     val botToken: String = "",
     val chatId: String = "",
     val disableNotification: Boolean = false,
+    val apiBaseUrl: String = TelegramForwardConfig.DEFAULT_API_BASE_URL,
+    val messageThreadId: Long? = null,
+    val botUsername: String = "",
+    val chatTitle: String = "",
+    val useCustomNotificationTypes: Boolean = false,
+    val selectedNotificationTypes: Set<String>? = null,
 )
 
 @Serializable
@@ -498,7 +506,7 @@ data class WebhookForwardBackupDto(
 @Serializable
 data class AlertForwardingBackupDto(
     val enabled: Boolean = false,
-    val enabledEvents: Set<String> = AlertEventCategory.entries.map { it.name }.toSet(),
+    val enabledEvents: Set<String> = AlertEventCategory.DEFAULT_ENABLED.map { it.name }.toSet(),
     val telegram: TelegramForwardBackupDto = TelegramForwardBackupDto(),
     val bark: BarkForwardBackupDto = BarkForwardBackupDto(),
     val webhook: WebhookForwardBackupDto = WebhookForwardBackupDto(),
@@ -517,6 +525,14 @@ data class AlertForwardingBackupDto(
                 runCatching { AlertEventCategory.valueOf(raw.trim().uppercase()) }.getOrNull()
             }
             .toSet()
+        val parsedTelegramTypes = telegram.selectedNotificationTypes
+            ?.mapNotNull { raw ->
+                runCatching { TelegramNotificationType.valueOf(raw.trim().uppercase()) }.getOrNull()
+            }
+            ?.toSet()
+            ?: TelegramNotificationType.DEFAULT_ENABLED
+        val resolvedTelegramApiBaseUrl = TelegramBotFormatter.normalizeApiBaseUrl(telegram.apiBaseUrl)
+            ?: TelegramForwardConfig.DEFAULT_API_BASE_URL
         return AlertForwardingConfig(
             enabled = enabled,
             enabledEvents = parsedEvents,
@@ -525,6 +541,12 @@ data class AlertForwardingBackupDto(
                 botToken = telegram.botToken.trim(),
                 chatId = telegram.chatId.trim(),
                 disableNotification = telegram.disableNotification,
+                apiBaseUrl = resolvedTelegramApiBaseUrl,
+                messageThreadId = telegram.messageThreadId?.takeIf { it > 0L },
+                botUsername = telegram.botUsername.trim().removePrefix("@"),
+                chatTitle = telegram.chatTitle.trim(),
+                useCustomNotificationTypes = telegram.useCustomNotificationTypes,
+                selectedNotificationTypes = parsedTelegramTypes,
             ),
             bark = BarkForwardConfig(
                 enabled = bark.enabled,
@@ -559,6 +581,12 @@ fun AlertForwardingConfig.toBackupDto(): AlertForwardingBackupDto = AlertForward
         botToken = telegram.botToken,
         chatId = telegram.chatId,
         disableNotification = telegram.disableNotification,
+        apiBaseUrl = telegram.apiBaseUrl.trim().trimEnd('/').ifBlank { TelegramForwardConfig.DEFAULT_API_BASE_URL },
+        messageThreadId = telegram.messageThreadId?.takeIf { it > 0L },
+        botUsername = telegram.botUsername.trim().removePrefix("@"),
+        chatTitle = telegram.chatTitle.trim(),
+        useCustomNotificationTypes = telegram.useCustomNotificationTypes,
+        selectedNotificationTypes = telegram.selectedNotificationTypes.map { it.name }.toSet(),
     ),
     bark = BarkForwardBackupDto(
         enabled = bark.enabled,

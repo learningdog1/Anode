@@ -8,7 +8,12 @@ import com.nodeseek.app.domain.alerts.BarkFormatter
 import com.nodeseek.app.domain.alerts.ChannelDeliveryResult
 import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.alerts.TelegramBotFormatter
+import com.nodeseek.app.domain.alerts.TelegramBotProfile
+import com.nodeseek.app.domain.alerts.TelegramDetectedChat
+import com.nodeseek.app.domain.alerts.TelegramForwardConfig
+import com.nodeseek.app.domain.alerts.TelegramNotificationType
 import com.nodeseek.app.domain.alerts.WebhookFormatter
+import com.nodeseek.app.domain.alerts.truncateUtf16Safe
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -19,11 +24,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.CookieJar
@@ -70,10 +83,22 @@ class AlertForwarderImpl(
 
     override suspend fun forward(event: ForwardableAlertEvent): List<ChannelDeliveryResult> {
         val config = runCatching { store.ensureLoaded() }.getOrElse { store.configFlow.value }
-        if (!config.enabled || event.category !in config.enabledEvents) {
+        if (!config.enabled) {
             return emptyList()
         }
-        return dispatchToEnabledChannels(config = config, event = event)
+        val includeTelegram = config.telegram.acceptsEvent(event, config.enabledEvents)
+        val includeBark = config.bark.enabled && event.category in config.enabledEvents
+        val includeWebhook = config.webhook.enabled && event.category in config.enabledEvents
+        if (!includeTelegram && !includeBark && !includeWebhook) {
+            return emptyList()
+        }
+        return dispatchToChannels(
+            config = config,
+            event = event,
+            includeTelegram = includeTelegram,
+            includeBark = includeBark,
+            includeWebhook = includeWebhook,
+        )
     }
 
     override suspend fun sendTestAlert(): List<ChannelDeliveryResult> {
@@ -85,31 +110,311 @@ class AlertForwarderImpl(
             flagEmoji = "🚀",
             occurredAtEpochMillis = clockMillis(),
         )
-        return dispatchToEnabledChannels(config = config, event = testEvent)
+        return dispatchToChannels(
+            config = config,
+            event = testEvent,
+            includeTelegram = config.telegram.enabled,
+            includeBark = config.bark.enabled,
+            includeWebhook = config.webhook.enabled,
+        )
     }
 
-    private suspend fun dispatchToEnabledChannels(
+    override suspend fun verifyTelegramBot(
+        botToken: String,
+        apiBaseUrl: String,
+    ): Result<TelegramBotProfile> = withContext(ioDispatcher) {
+        try {
+            val token = botToken.trim()
+            if (!AlertUrlValidator.isValidTelegramBotToken(token)) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("Telegram Bot Token 格式无效"),
+                )
+            }
+            val url = TelegramBotFormatter.buildMethodUrl(
+                botToken = token,
+                method = "getMe",
+                apiBaseUrl = apiBaseUrl,
+                allowLoopback = allowLoopbackTargets,
+                allowPrivateNetwork = allowPrivateNetworkTargets,
+            ) ?: return@withContext Result.failure(
+                IllegalArgumentException("Telegram Bot API 地址无效或被安全策略拦截"),
+            )
+
+            val request = Request.Builder()
+                .url(url)
+                .get()
+                .build()
+            val (status, isSuccessful, bodyStr) = executeRawRequest(request)
+            if (!isSuccessful) {
+                return@withContext Result.failure(
+                    IOException(extractErrorDetail(bodyStr) ?: "HTTP $status"),
+                )
+            }
+            val root = runCatching { Json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
+                ?: return@withContext Result.failure(IOException("Telegram getMe 响应格式无效"))
+            val ok = root["ok"]?.jsonPrimitive?.booleanOrNull == true
+            if (!ok) {
+                val desc = root["description"]?.jsonPrimitive?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "Telegram API 返回失败"
+                return@withContext Result.failure(IOException(desc))
+            }
+            val resultObj = (root["result"] as? JsonObject)
+                ?: return@withContext Result.failure(IOException("Telegram getMe 缺少 Bot 信息"))
+            val botId = resultObj["id"]?.jsonPrimitive?.longOrNull
+                ?: return@withContext Result.failure(IOException("Telegram getMe 缺少 Bot ID"))
+            val username = resultObj["username"]?.jsonPrimitive?.contentOrNull
+                ?.trim()
+                .orEmpty()
+                .removePrefix("@")
+            val firstName = resultObj["first_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val lastName = resultObj["last_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val displayName = listOf(firstName, lastName)
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+                .ifBlank { username.ifBlank { "Telegram Bot" } }
+
+            Result.success(
+                TelegramBotProfile(
+                    botId = botId,
+                    username = username,
+                    displayName = displayName,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    override suspend fun detectTelegramChats(
+        botToken: String,
+        apiBaseUrl: String,
+    ): Result<List<TelegramDetectedChat>> = withContext(ioDispatcher) {
+        try {
+            val token = botToken.trim()
+            if (!AlertUrlValidator.isValidTelegramBotToken(token)) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("Telegram Bot Token 格式无效"),
+                )
+            }
+            val url = TelegramBotFormatter.buildMethodUrl(
+                botToken = token,
+                method = "getUpdates",
+                apiBaseUrl = apiBaseUrl,
+                allowLoopback = allowLoopbackTargets,
+                allowPrivateNetwork = allowPrivateNetworkTargets,
+            ) ?: return@withContext Result.failure(
+                IllegalArgumentException("Telegram Bot API 地址无效或被安全策略拦截"),
+            )
+
+            val payloadJson = buildJsonObject {
+                put("limit", 30)
+                put("timeout", 0)
+                put(
+                    "allowed_updates",
+                    buildJsonArray {
+                        add(JsonPrimitive("message"))
+                        add(JsonPrimitive("edited_message"))
+                        add(JsonPrimitive("channel_post"))
+                        add(JsonPrimitive("my_chat_member"))
+                    },
+                )
+            }.toString()
+
+            val request = Request.Builder()
+                .url(url)
+                .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val (status, isSuccessful, bodyStr) = executeRawRequest(request)
+            if (!isSuccessful) {
+                return@withContext Result.failure(
+                    IOException(extractErrorDetail(bodyStr) ?: "HTTP $status"),
+                )
+            }
+            val root = runCatching { Json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
+                ?: return@withContext Result.failure(IOException("Telegram getUpdates 响应格式无效"))
+            val ok = root["ok"]?.jsonPrimitive?.booleanOrNull == true
+            if (!ok) {
+                val desc = root["description"]?.jsonPrimitive?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "Telegram getUpdates 返回失败"
+                return@withContext Result.failure(IOException(desc))
+            }
+            val updates = (root["result"] as? JsonArray) ?: JsonArray(emptyList())
+            val sortedUpdates = updates.withIndex().sortedWith(
+                compareByDescending<IndexedValue<JsonElement>> { indexed ->
+                    (indexed.value as? JsonObject)
+                        ?.get("update_id")
+                        ?.jsonPrimitive
+                        ?.longOrNull
+                        ?: Long.MIN_VALUE
+                }.thenByDescending { it.index },
+            )
+
+            val deduplicated = LinkedHashMap<Pair<String, Long?>, TelegramDetectedChat>()
+            for (entry in sortedUpdates) {
+                val updateObj = entry.value as? JsonObject ?: continue
+                for (containerKey in TELEGRAM_UPDATE_CONTAINER_KEYS) {
+                    val container = updateObj[containerKey] as? JsonObject ?: continue
+                    val detected = parseDetectedChat(containerKey, container) ?: continue
+                    val key = detected.chatId to detected.messageThreadId
+                    if (!deduplicated.containsKey(key)) {
+                        deduplicated[key] = detected
+                    }
+                }
+            }
+            Result.success(deduplicated.values.toList())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    override suspend fun sendTelegramTestNotification(
+        telegramConfig: TelegramForwardConfig?,
+        sampleType: TelegramNotificationType?,
+    ): ChannelDeliveryResult {
+        val resolvedConfig = (
+            telegramConfig
+                ?: runCatching { store.ensureLoaded() }.getOrElse { store.configFlow.value }.telegram
+            ).copy(enabled = true)
+        val event = sampleType?.sampleEvent(clockMillis())
+            ?: ForwardableAlertEvent.ProbeRecovered(
+                panelName = "Anode 测试通知",
+                serverName = "Demo-VPS",
+                probeKey = "anode-test-probe",
+                flagEmoji = "🚀",
+                occurredAtEpochMillis = clockMillis(),
+            )
+        return dispatchTelegram(resolvedConfig, event)
+    }
+
+    private fun parseDetectedChat(
+        containerKey: String,
+        container: JsonObject,
+    ): TelegramDetectedChat? {
+        val chatObj = container["chat"] as? JsonObject ?: return null
+        val chatIdPrimitive = chatObj["id"]?.jsonPrimitive ?: return null
+        val chatId = (chatIdPrimitive.longOrNull?.toString() ?: chatIdPrimitive.contentOrNull?.trim().orEmpty())
+            .takeIf { it.isNotEmpty() }
+            ?: return null
+
+        val rawTitle = chatObj["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val firstName = chatObj["first_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val lastName = chatObj["last_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val fullName = listOf(firstName, lastName).filter { it.isNotEmpty() }.joinToString(" ")
+        val username = chatObj["username"]?.jsonPrimitive?.contentOrNull
+            ?.trim()
+            .orEmpty()
+            .removePrefix("@")
+        val title = when {
+            rawTitle.isNotEmpty() -> rawTitle
+            fullName.isNotEmpty() -> fullName
+            username.isNotEmpty() -> "@$username"
+            else -> "Chat $chatId"
+        }
+        val chatType = chatObj["type"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "unknown" }
+
+        val isTopicMessage = container["is_topic_message"]?.jsonPrimitive?.booleanOrNull
+        val threadId = if (isTopicMessage == false) {
+            null
+        } else {
+            container["message_thread_id"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0L }
+        }
+
+        val previewRaw = when (containerKey) {
+            "my_chat_member" -> {
+                val status = (container["new_chat_member"] as? JsonObject)
+                    ?.get("status")
+                    ?.jsonPrimitive
+                    ?.contentOrNull
+                    ?.trim()
+                    .orEmpty()
+                if (status.isNotEmpty()) "机器人成员状态：$status" else ""
+            }
+
+            else -> {
+                container["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    .ifBlank { container["caption"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty() }
+                    .ifBlank {
+                        (container["forum_topic_created"] as? JsonObject)
+                            ?.get("name")
+                            ?.jsonPrimitive
+                            ?.contentOrNull
+                            ?.trim()
+                            ?.let { "话题：$it" }
+                            .orEmpty()
+                    }
+            }
+        }
+        val preview = truncateUtf16Safe(
+            previewRaw.replace(Regex("""\s+"""), " ").trim(),
+            MAX_PREVIEW_LENGTH,
+        )
+
+        return TelegramDetectedChat(
+            chatId = chatId,
+            title = title,
+            chatType = chatType,
+            username = username,
+            messageThreadId = threadId,
+            lastMessagePreview = preview,
+        )
+    }
+
+    private suspend fun dispatchTelegram(
+        telegramConfig: TelegramForwardConfig,
+        event: ForwardableAlertEvent,
+    ): ChannelDeliveryResult {
+        val spec = TelegramBotFormatter.buildRequest(
+            config = telegramConfig,
+            event = event,
+            allowLoopback = allowLoopbackTargets,
+            allowPrivateNetwork = allowPrivateNetworkTargets,
+        )
+        if (spec == null) {
+            val error = when {
+                !AlertUrlValidator.isValidTelegramBotToken(telegramConfig.botToken) ->
+                    "Telegram Bot Token 无效"
+                telegramConfig.chatId.trim().let { it.isEmpty() || it.any { ch -> ch.isWhitespace() || ch.isISOControl() } } ->
+                    "Telegram Chat ID 无效"
+                TelegramBotFormatter.normalizeApiBaseUrl(
+                    rawBaseUrl = telegramConfig.apiBaseUrl,
+                    allowLoopback = allowLoopbackTargets,
+                    allowPrivateNetwork = allowPrivateNetworkTargets,
+                ) == null ->
+                    "Telegram Bot API 地址无效或被安全策略拦截"
+                else ->
+                    "Telegram Bot Token 或 Chat ID 无效"
+            }
+            return ChannelDeliveryResult(
+                channelName = CHANNEL_TELEGRAM,
+                success = false,
+                errorMessage = error,
+            )
+        }
+        return executeJsonPost(CHANNEL_TELEGRAM, spec, validateTelegramOk = true)
+    }
+
+    private suspend fun dispatchToChannels(
         config: AlertForwardingConfig,
         event: ForwardableAlertEvent,
+        includeTelegram: Boolean,
+        includeBark: Boolean,
+        includeWebhook: Boolean,
     ): List<ChannelDeliveryResult> = coroutineScope {
         val jobs = buildList {
-            if (config.telegram.enabled) {
+            if (includeTelegram) {
                 add(
                     async {
-                        val spec = TelegramBotFormatter.buildRequest(config.telegram, event)
-                        if (spec == null) {
-                            ChannelDeliveryResult(
-                                channelName = CHANNEL_TELEGRAM,
-                                success = false,
-                                errorMessage = "Telegram Bot Token 或 Chat ID 无效",
-                            )
-                        } else {
-                            executeJsonPost(CHANNEL_TELEGRAM, spec, validateTelegramOk = true)
-                        }
+                        dispatchTelegram(config.telegram, event)
                     },
                 )
             }
-            if (config.bark.enabled) {
+            if (includeBark) {
                 add(
                     async {
                         val spec = BarkFormatter.buildRequest(
@@ -135,7 +440,7 @@ class AlertForwarderImpl(
                     },
                 )
             }
-            if (config.webhook.enabled) {
+            if (includeWebhook) {
                 add(
                     async {
                         val spec = WebhookFormatter.buildRequest(
@@ -160,6 +465,35 @@ class AlertForwarderImpl(
         jobs.awaitAll()
     }
 
+    private suspend fun executeRawRequest(request: Request): Triple<Int, Boolean, String> {
+        val call = httpClient.newCall(request)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (!cont.isCompleted) {
+                            cont.resumeWithException(e)
+                        }
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        response.use { resp ->
+                            val code = resp.code
+                            val ok = resp.isSuccessful
+                            val body = runCatching { resp.body.string() }.getOrDefault("")
+                            if (!cont.isCompleted) {
+                                cont.resume(Triple(code, ok, body))
+                            }
+                        }
+                    }
+                },
+            )
+        }
+    }
+
     private suspend fun executeJsonPost(
         channelName: String,
         spec: AlertHttpRequestSpec,
@@ -173,32 +507,7 @@ class AlertForwarderImpl(
             spec.headers.forEach { (k, v) ->
                 builder.header(k, v)
             }
-            val call = httpClient.newCall(builder.build())
-            val (status, isSuccessful, bodyStr) = suspendCancellableCoroutine<Triple<Int, Boolean, String>> { cont ->
-                cont.invokeOnCancellation {
-                    runCatching { call.cancel() }
-                }
-                call.enqueue(
-                    object : Callback {
-                        override fun onFailure(call: Call, e: IOException) {
-                            if (!cont.isCompleted) {
-                                cont.resumeWithException(e)
-                            }
-                        }
-
-                        override fun onResponse(call: Call, response: Response) {
-                            response.use { resp ->
-                                val code = resp.code
-                                val ok = resp.isSuccessful
-                                val body = runCatching { resp.body.string() }.getOrDefault("")
-                                if (!cont.isCompleted) {
-                                    cont.resume(Triple(code, ok, body))
-                                }
-                            }
-                        }
-                    },
-                )
-            }
+            val (status, isSuccessful, bodyStr) = executeRawRequest(builder.build())
             if (!isSuccessful) {
                 return@withContext ChannelDeliveryResult(
                     channelName = channelName,
@@ -269,6 +578,13 @@ class AlertForwarderImpl(
         const val CHANNEL_TELEGRAM = "Telegram Bot"
         const val CHANNEL_BARK = "Bark"
         const val CHANNEL_WEBHOOK = "Webhook"
+        private const val MAX_PREVIEW_LENGTH = 120
+        private val TELEGRAM_UPDATE_CONTAINER_KEYS = listOf(
+            "message",
+            "edited_message",
+            "channel_post",
+            "my_chat_member",
+        )
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun createIsolatedHttpClient(

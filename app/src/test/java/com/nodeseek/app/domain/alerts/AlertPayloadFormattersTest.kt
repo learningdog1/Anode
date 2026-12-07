@@ -430,4 +430,196 @@ class AlertPayloadFormattersTest {
         assertEquals("sha256=" + WebhookFormatter.hmacSha256Hex("top-secret", whReq.jsonBody), whReq.headers[WebhookFormatter.HEADER_SIGNATURE])
         assertEquals("ok", whReq.headers["X-Custom"])
     }
+
+    @Test
+    fun `TelegramBotFormatter supports custom apiBaseUrl, message_thread_id, and SSRF URL enforcement`() {
+        val cfg = TelegramForwardConfig(
+            enabled = true,
+            botToken = "123456:ABC_DEF",
+            chatId = "-100998877",
+            apiBaseUrl = "https://tg-proxy.example.com/custom/",
+            messageThreadId = 42L,
+        )
+        val req = TelegramBotFormatter.buildRequest(
+            config = cfg,
+            event = offlineEvent,
+            allowLoopback = false,
+            allowPrivateNetwork = false,
+        )
+        assertNotNull(req)
+        assertEquals("https://tg-proxy.example.com/custom/bot123456:ABC_DEF/sendMessage", req!!.url)
+        val obj = Json.parseToJsonElement(req.jsonBody).jsonObject
+        assertEquals(42L, obj["message_thread_id"]?.jsonPrimitive?.longOrNull)
+
+        // Blank apiBaseUrl falls back to official Telegram Bot API host; non-positive threadId omitted
+        val fallbackReq = TelegramBotFormatter.buildRequest(
+            config = cfg.copy(apiBaseUrl = "   ", messageThreadId = 0L),
+            event = offlineEvent,
+            allowLoopback = false,
+            allowPrivateNetwork = false,
+        )!!
+        assertEquals("https://api.telegram.org/bot123456:ABC_DEF/sendMessage", fallbackReq.url)
+        assertNull(Json.parseToJsonElement(fallbackReq.jsonBody).jsonObject["message_thread_id"])
+
+        // SSRF & malformed base URLs blocked
+        assertNull(
+            TelegramBotFormatter.buildRequest(
+                config = cfg.copy(apiBaseUrl = "http://127.0.0.1:8081"),
+                event = offlineEvent,
+                allowLoopback = false,
+            ),
+        )
+        assertNull(
+            TelegramBotFormatter.buildRequest(
+                config = cfg.copy(apiBaseUrl = "http://169.254.169.254"),
+                event = offlineEvent,
+            ),
+        )
+        assertNull(
+            TelegramBotFormatter.buildRequest(
+                config = cfg.copy(apiBaseUrl = "https://tg-proxy.example.com?evil=1"),
+                event = offlineEvent,
+            ),
+        )
+    }
+
+    @Test
+    fun `AlertEventTextFormatter formats all 8 new event types cleanly with structured details and URLs`() {
+        val forumReply = ForwardableAlertEvent.ForumReply(
+            notificationId = 11L,
+            senderName = "alice",
+            topicId = 777L,
+            topicTitle = "求推荐东京优化机",
+            floorNumber = 15,
+            excerpt = "看看 DMIT Pro",
+            occurredAtEpochMillis = 1_760_001_000_000L,
+        )
+        assertEquals("https://www.nodeseek.com/post-777-2#15", forumReply.topicUrl)
+        val replyFormatted = AlertEventTextFormatter.format(forumReply)
+        assertEquals("forum_reply", replyFormatted.eventKey)
+        assertTrue(replyFormatted.title.contains("求推荐东京优化机"))
+        assertTrue(replyFormatted.message.contains("alice"))
+        assertTrue(replyFormatted.message.contains("#15"))
+        assertEquals(forumReply.topicUrl, replyFormatted.targetUrl)
+
+        val forumMention = ForwardableAlertEvent.ForumMention(
+            notificationId = 12L,
+            senderName = "bob",
+            topicId = 778L,
+            topicTitle = "测评汇总",
+            floorNumber = 0,
+            excerpt = "@you 来看看",
+            occurredAtEpochMillis = 1_760_001_010_000L,
+        )
+        assertEquals("https://www.nodeseek.com/post-778-1", forumMention.topicUrl)
+        val mentionFormatted = AlertEventTextFormatter.format(forumMention)
+        assertEquals("forum_mention", mentionFormatted.eventKey)
+        assertTrue(mentionFormatted.title.contains("@提及"))
+        assertTrue(mentionFormatted.message.contains("bob"))
+
+        val dm = ForwardableAlertEvent.DirectMessageReceived(
+            peerUid = 505L,
+            peerName = "charlie",
+            messageId = 909L,
+            previewText = "明盘 120 出吗",
+            occurredAtEpochMillis = 1_760_001_020_000L,
+        )
+        val dmFormatted = AlertEventTextFormatter.format(dm)
+        assertEquals("direct_message", dmFormatted.eventKey)
+        assertTrue(dmFormatted.title.contains("charlie"))
+        assertTrue(dmFormatted.message.contains("明盘 120 出吗"))
+        assertNull(dmFormatted.targetUrl)
+
+        val renewal = ForwardableAlertEvent.AssetRenewalReminder(
+            assetId = "a-1",
+            assetName = "DMIT LAX",
+            assetKindLabel = "域名",
+            providerName = "Cloudflare",
+            expiryDateIso = "2026-12-20",
+            daysRemaining = 3L,
+            renewalAmountText = "$10.44",
+            renewalCnyText = "≈ ¥76",
+            occurredAtEpochMillis = 1_760_001_030_000L,
+        )
+        val renewalFormatted = AlertEventTextFormatter.format(renewal)
+        assertEquals("asset_renewal", renewalFormatted.eventKey)
+        assertTrue(renewalFormatted.title.contains("域名"))
+        assertTrue(renewalFormatted.title.contains("剩余 3 天"))
+        assertTrue(renewalFormatted.message.contains("$10.44"))
+        assertTrue(renewalFormatted.message.contains("≈ ¥76"))
+
+        val overdueFormatted = AlertEventTextFormatter.format(renewal.copy(daysRemaining = -2L))
+        assertTrue(overdueFormatted.title.contains("已逾期 2 天"))
+
+        val promo = ForwardableAlertEvent.OverseasPromoAvailable(
+            offerId = "let-1",
+            title = "GreenCloud JP 2C4G",
+            providerName = "GreenCloud",
+            priceSummary = "$25/yr",
+            specsSummary = "2C / 4G / 40G NVMe",
+            sourceUrl = "https://lowendtalk.com/discussion/12345",
+            occurredAtEpochMillis = 1_760_001_040_000L,
+        )
+        val promoFormatted = AlertEventTextFormatter.format(promo)
+        assertEquals("overseas_promo", promoFormatted.eventKey)
+        assertEquals("https://lowendtalk.com/discussion/12345", promoFormatted.targetUrl)
+        assertTrue(promoFormatted.message.contains("$25/yr"))
+
+        val activity = ForwardableAlertEvent.CommunityActivityPublished(
+            activityId = "act-1",
+            title = "周年庆抽鸡腿",
+            categoryLabel = "抽奖",
+            authorName = "admin",
+            statusLabel = "进行中",
+            topicUrl = "https://www.nodeseek.com/post-1000-1",
+            occurredAtEpochMillis = 1_760_001_050_000L,
+        )
+        val actFormatted = AlertEventTextFormatter.format(activity)
+        assertEquals("community_activity", actFormatted.eventKey)
+        assertEquals("https://www.nodeseek.com/post-1000-1", actFormatted.targetUrl)
+        assertTrue(actFormatted.message.contains("抽奖"))
+
+        val otp = ForwardableAlertEvent.SeekMailOtpFound(
+            code = "654321",
+            sender = "security@github.com",
+            recipientAlias = "dev@seek.li",
+            subject = "Your verification code",
+            occurredAtEpochMillis = 1_760_001_060_000L,
+        )
+        val otpFormatted = AlertEventTextFormatter.format(otp)
+        assertEquals("seek_mail_otp", otpFormatted.eventKey)
+        assertTrue(otpFormatted.title.contains("654321"))
+        assertTrue(otpFormatted.message.contains("dev@seek.li"))
+
+        val benchFail = ForwardableAlertEvent.SshBenchmarkCompleted(
+            hostLabel = "JP-Node",
+            presetTitle = "YABS 测速",
+            succeeded = false,
+            durationSeconds = 95L,
+            summaryText = "连接超时",
+            occurredAtEpochMillis = 1_760_001_070_000L,
+        )
+        val benchFormatted = AlertEventTextFormatter.format(benchFail)
+        assertEquals("ssh_benchmark_completed", benchFormatted.eventKey)
+        assertTrue(benchFormatted.title.contains("失败"))
+        assertTrue(benchFormatted.message.contains("95s"))
+        assertTrue(benchFormatted.message.contains("连接超时"))
+
+        // All 14 TelegramNotificationType sample events produce valid Telegram + Webhook requests
+        val tgCfg = TelegramForwardConfig(
+            enabled = true,
+            botToken = "123456:ABC_DEF",
+            chatId = "10001",
+        )
+        val whCfg = WebhookForwardConfig(
+            enabled = true,
+            url = "https://hooks.example.com/alerts",
+        )
+        TelegramNotificationType.entries.forEach { type ->
+            val sample = type.sampleEvent(1_760_002_000_000L)
+            assertEquals(type, sample.telegramType)
+            assertNotNull("Expected Telegram request for $type", TelegramBotFormatter.buildRequest(tgCfg, sample))
+            assertNotNull("Expected Webhook request for $type", WebhookFormatter.buildRequest(whCfg, sample))
+        }
+    }
 }
