@@ -262,37 +262,47 @@ class JSchSshTransport internal constructor(
     override suspend fun openMultiplexedSession(
         request: SshConnectionRequest,
         onHostKeyObserved: (HostKeyVerificationResult, String?) -> Unit,
-    ): SshMultiplexedSession = withContext(ioDispatcher) {
-        val closeLock = Any()
-        val openedHops = ArrayList<OpenedHopEntry>(2)
-        val closedFlag = AtomicBoolean(false)
+    ): SshMultiplexedSession {
+        val createdSessionRef = AtomicReference<JschMultiplexedSession?>(null)
+        return try {
+            withContext(ioDispatcher) {
+                val closeLock = Any()
+                val openedHops = ArrayList<OpenedHopEntry>(2)
+                val closedFlag = AtomicBoolean(false)
 
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                closeOpenedHops(closeLock, openedHops, closedFlag)
+                val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        closeOpenedHops(closeLock, openedHops, closedFlag)
+                    }
+                }
+                try {
+                    val openedTunnel = openTunnelConnection(
+                        request = request,
+                        closeLock = closeLock,
+                        openedHops = openedHops,
+                        closedFlag = closedFlag,
+                        onHostKeyObserved = onHostKeyObserved,
+                    )
+                    if (closedFlag.get()) {
+                        openedTunnel.close()
+                        throw CancellationException("SSH 复用会话已取消")
+                    }
+                    val session = JschMultiplexedSession(
+                        request = request,
+                        tunnel = openedTunnel,
+                    )
+                    createdSessionRef.set(session)
+                    session
+                } catch (t: Throwable) {
+                    closeOpenedHops(closeLock, openedHops, closedFlag)
+                    throw t
+                } finally {
+                    cancelHandle?.dispose()
+                }
             }
-        }
-        try {
-            val openedTunnel = openTunnelConnection(
-                request = request,
-                closeLock = closeLock,
-                openedHops = openedHops,
-                closedFlag = closedFlag,
-                onHostKeyObserved = onHostKeyObserved,
-            )
-            if (closedFlag.get()) {
-                openedTunnel.close()
-                throw CancellationException("SSH 复用会话已取消")
-            }
-            JschMultiplexedSession(
-                request = request,
-                tunnel = openedTunnel,
-            )
         } catch (t: Throwable) {
-            closeOpenedHops(closeLock, openedHops, closedFlag)
+            runCatching { createdSessionRef.getAndSet(null)?.close() }
             throw t
-        } finally {
-            cancelHandle?.dispose()
         }
     }
 
@@ -311,12 +321,13 @@ class JSchSshTransport internal constructor(
             val channelClosed = AtomicBoolean(false)
 
             fun disconnectChannelQuietly() {
-                if (!channelClosed.compareAndSet(false, true)) return
-                val ch = channelRef.getAndSet(null) ?: return
-                synchronized(channelLock) {
-                    activeExecChannels.remove(ch)
+                val ch = synchronized(channelLock) {
+                    channelClosed.set(true)
+                    channelRef.getAndSet(null)?.also { activeExecChannels.remove(it) }
                 }
-                runCatching { ch.disconnect() }
+                if (ch != null) {
+                    runCatching { ch.disconnect() }
+                }
             }
 
             val workerJob = launch(ioDispatcher) {
@@ -358,7 +369,10 @@ class JSchSshTransport internal constructor(
 
                     val reader = InputStreamReader(channel.inputStream, StandardCharsets.UTF_8)
                     channel.connect(request.connectTimeoutMillis)
-                    if (channelClosed.get() || sessionClosed.get()) {
+                    if (sessionClosed.get() && !channelClosed.get()) {
+                        throw IllegalStateException("SSH 复用会话已关闭")
+                    }
+                    if (channelClosed.get()) {
                         throw CancellationException("SSH 复用通道已取消")
                     }
                     trySend(SshStreamEvent.Connected)
@@ -382,10 +396,14 @@ class JSchSshTransport internal constructor(
                         waitAttempts++
                     }
 
-                    if (!channelClosed.get() && !sessionClosed.get()) {
+                    if (sessionClosed.get() && !channelClosed.get()) {
+                        close(IllegalStateException("SSH 复用会话已关闭"))
+                    } else if (!channelClosed.get()) {
                         send(SshStreamEvent.Completed(exitCode = channel.exitStatus))
+                        close()
+                    } else {
+                        close()
                     }
-                    close()
                 } catch (ce: CancellationException) {
                     disconnectChannelQuietly()
                     throw ce

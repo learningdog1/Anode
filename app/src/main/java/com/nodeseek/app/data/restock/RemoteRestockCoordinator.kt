@@ -25,6 +25,7 @@ import com.nodeseek.app.domain.ssh.SshVaultRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,7 +36,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.withContext
 
 /**
  * Live observable runtime state for [RemoteRestockCoordinator] (loading flags, latest environment
@@ -88,8 +89,9 @@ class RemoteRestockCoordinator(
      * already held by its caller and MUST NOT re-acquire it.
      */
     private val remoteOpMutex = Mutex()
-    private val activeFlareSolverrOps = AtomicInteger(0)
-    private val activeTestPushOps = AtomicInteger(0)
+    private val loadingFlagLock = Any()
+    private var activeFlareSolverrOps: Int = 0
+    private var activeTestPushOps: Int = 0
 
     private var mutationObserverJob: Job? = null
     private var debounceSyncJob: Job? = null
@@ -246,16 +248,15 @@ class RemoteRestockCoordinator(
         )
 
         _stateFlow.update { it.copy(isDeploying = true) }
-        restockRepository.updateSettings { current ->
-            current.copy(
-                cloudHost = current.cloudHost.copy(
-                    healthState = CloudHostHealthState.DEPLOYING,
-                    lastErrorSummary = null,
-                ),
-            )
-        }
-
         return@withLock try {
+            restockRepository.updateSettings { current ->
+                current.copy(
+                    cloudHost = current.cloudHost.copy(
+                        healthState = CloudHostHealthState.DEPLOYING,
+                        lastErrorSummary = null,
+                    ),
+                )
+            }
             val deployResult = if (isSwitchingHost) {
                 executionPort.migrateHost(
                     fromServerId = previousServerId,
@@ -313,8 +314,10 @@ class RemoteRestockCoordinator(
                 },
             )
         } catch (c: CancellationException) {
-            restockRepository.updateSettings { current ->
-                current.copy(cloudHost = previousSettings.cloudHost)
+            withContext(NonCancellable) {
+                restockRepository.updateSettings { current ->
+                    current.copy(cloudHost = previousSettings.cloudHost)
+                }
             }
             throw c
         } finally {
@@ -327,7 +330,8 @@ class RemoteRestockCoordinator(
         if (cleanId.isEmpty()) {
             return Result.failure(IllegalArgumentException("请选择托管 VPS 主机"))
         }
-        if (activeFlareSolverrOps.incrementAndGet() > 0) {
+        synchronized(loadingFlagLock) {
+            activeFlareSolverrOps++
             _stateFlow.update { it.copy(isInstallingFlareSolverr = true) }
         }
         return try {
@@ -335,8 +339,11 @@ class RemoteRestockCoordinator(
                 deployLoopbackFlareSolverrLocked(cleanId)
             }
         } finally {
-            val remaining = activeFlareSolverrOps.decrementAndGet()
-            _stateFlow.update { it.copy(isInstallingFlareSolverr = remaining > 0) }
+            synchronized(loadingFlagLock) {
+                activeFlareSolverrOps = (activeFlareSolverrOps - 1).coerceAtLeast(0)
+                val stillActive = activeFlareSolverrOps > 0
+                _stateFlow.update { it.copy(isInstallingFlareSolverr = stillActive) }
+            }
         }
     }
 
@@ -361,7 +368,8 @@ class RemoteRestockCoordinator(
         if (cleanId.isEmpty()) {
             return Result.failure(IllegalArgumentException("请选择托管 VPS 主机"))
         }
-        if (activeTestPushOps.incrementAndGet() > 0) {
+        synchronized(loadingFlagLock) {
+            activeTestPushOps++
             _stateFlow.update { it.copy(isTestingPush = true) }
         }
         return try {
@@ -373,8 +381,11 @@ class RemoteRestockCoordinator(
                 )
             }
         } finally {
-            val remaining = activeTestPushOps.decrementAndGet()
-            _stateFlow.update { it.copy(isTestingPush = remaining > 0) }
+            synchronized(loadingFlagLock) {
+                activeTestPushOps = (activeTestPushOps - 1).coerceAtLeast(0)
+                val stillActive = activeTestPushOps > 0
+                _stateFlow.update { it.copy(isTestingPush = stillActive) }
+            }
         }
     }
 

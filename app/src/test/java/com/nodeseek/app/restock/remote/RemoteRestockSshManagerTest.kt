@@ -1550,6 +1550,42 @@ class RemoteRestockSshManagerTest {
         assertTrue(mismatchRes.exceptionOrNull() is SshHostKeyMismatchException)
     }
 
+    @Test
+    fun `multiplexed exec fails instead of defaulting to exitCode 0 when channel ends without Completed event`() = runTest {
+        val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+        val abruptEofTransport = object : SshTransport, SshMultiplexedSessionTransport {
+            override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow {}
+
+            override suspend fun openMultiplexedSession(
+                request: SshConnectionRequest,
+                onHostKeyObserved: (HostKeyVerificationResult, String?) -> Unit,
+            ): SshMultiplexedSession = object : SshMultiplexedSession {
+                override fun executeCommand(command: String): Flow<SshStreamEvent> = flow {
+                    emit(SshStreamEvent.Connected)
+                    emit(SshStreamEvent.OutputChunk("partial output before drop\n"))
+                    // Intentionally omit SshStreamEvent.Completed to simulate mid-stream channel disconnect
+                }
+
+                override suspend fun <T> withSftpClient(block: suspend (SshSftpClient) -> T): T =
+                    error("unused")
+
+                override fun close() = Unit
+            }
+        }
+        val manager = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = abruptEofTransport,
+            retryDelayMillis = 0L,
+        )
+
+        val res = manager.uninstallAndWipe("vps-1")
+        assertTrue("Expected failure when Completed exit event is missing", res.isFailure)
+        assertTrue(
+            "Expected missing exit status diagnostic, got: ${res.exceptionOrNull()?.message}",
+            res.exceptionOrNull()?.message.orEmpty().contains("未收到退出状态"),
+        )
+    }
+
     // ── Test Doubles ────────────────────────────────────────────────────────────────────────
 
     private data class FakeExecResponse(

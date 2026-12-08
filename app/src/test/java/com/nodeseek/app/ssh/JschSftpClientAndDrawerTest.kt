@@ -632,6 +632,99 @@ class JschSftpClientAndDrawerTest {
     }
 
     @Test
+    fun `JSchSshTransport openMultiplexedSession errors on mid-stream session close and closes hops on return-dispatch cancel`() = runBlocking {
+        // 1. Mid-stream session.close() causing EOF (-1) on reader MUST fail executeCommand (never silent success!)
+        val readStarted = java.util.concurrent.CountDownLatch(1)
+        val allowEof = java.util.concurrent.CountDownLatch(1)
+        val disconnectedExec = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val closeMidStreamConnector = SshSessionConnector { _ ->
+            object : ManagedSshSession {
+                override val lastTunnelError: String? = null
+                override fun connect(connectTimeoutMillis: Int): HostKeyVerificationResult? = null
+                override fun setPortForwardingL(bindAddress: String, localPort: Int, targetHost: String, targetPort: Int, connectTimeoutMillis: Int): Int = 0
+                override fun delPortForwardingL(bindAddress: String, localPort: Int) = Unit
+                override fun openExecChannel(): ManagedExecChannel = object : ManagedExecChannel {
+                    override val inputStream: InputStream = object : InputStream() {
+                        override fun read(): Int {
+                            readStarted.countDown()
+                            allowEof.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                            return -1
+                        }
+                    }
+                    override val isClosed: Boolean get() = disconnectedExec.get()
+                    override val exitStatus: Int = 0
+                    override fun connect(connectTimeoutMillis: Int) = Unit
+                    override fun disconnect() {
+                        disconnectedExec.set(true)
+                        allowEof.countDown()
+                    }
+                }
+                override fun disconnect() = Unit
+            }
+        }
+
+        val transport1 = JSchSshTransport(
+            ioDispatcher = Dispatchers.IO,
+            vaultRepository = null,
+            sessionConnector = closeMidStreamConnector,
+        )
+        val session = transport1.openMultiplexedSession(
+            SshConnectionRequest(host = "10.0.0.1", port = 22, username = "root", secret = "pw"),
+        )
+        val closer = launch(Dispatchers.Default) {
+            assertTrue(readStarted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            session.close()
+        }
+        var streamError: Throwable? = null
+        try {
+            session.executeCommand("sleep 10").toList()
+        } catch (t: Throwable) {
+            streamError = t
+        }
+        closer.join()
+        assertNotNull("Expected mid-stream session.close() to fail executeCommand flow", streamError)
+        assertTrue(
+            "Expected session-closed error, got: ${streamError?.message}",
+            streamError?.message.orEmpty().contains("SSH 复用会话已关闭"),
+        )
+        assertTrue(disconnectedExec.get())
+
+        // 2. Cancelling openMultiplexedSession during return-dispatch MUST close the created session & tunnel hops
+        val sessionDisconnected = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cancelSelfRef = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?>(null)
+        val cancelOnReturnConnector = SshSessionConnector { _ ->
+            object : ManagedSshSession {
+                override val lastTunnelError: String? = null
+                override fun connect(connectTimeoutMillis: Int): HostKeyVerificationResult? {
+                    // Cancel the caller coroutine right as connect finishes so withContext throws on return dispatch
+                    cancelSelfRef.get()?.cancel()
+                    return null
+                }
+                override fun setPortForwardingL(bindAddress: String, localPort: Int, targetHost: String, targetPort: Int, connectTimeoutMillis: Int): Int = 0
+                override fun delPortForwardingL(bindAddress: String, localPort: Int) = Unit
+                override fun openExecChannel(): ManagedExecChannel = error("unused")
+                override fun disconnect() {
+                    sessionDisconnected.set(true)
+                }
+            }
+        }
+        val transport2 = JSchSshTransport(
+            ioDispatcher = Dispatchers.IO,
+            vaultRepository = null,
+            sessionConnector = cancelOnReturnConnector,
+        )
+        val openJob = launch(Dispatchers.Default) {
+            cancelSelfRef.set(coroutineContext[kotlinx.coroutines.Job])
+            transport2.openMultiplexedSession(
+                SshConnectionRequest(host = "10.0.0.2", port = 22, username = "root", secret = "pw"),
+            )
+        }
+        openJob.join()
+        assertTrue("Cancelled openMultiplexedSession must disconnect created session", sessionDisconnected.get())
+    }
+
+    @Test
     fun `LiteSshViewModel SFTP drawer guides PANEL_TERMINAL credentials edits with bak and uploads`() = runTest {
         val vault = SshServerVault(
             vaultFile = File(tempFolder.root, "sftp_drawer_vault_${System.nanoTime()}.json"),

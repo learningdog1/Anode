@@ -704,9 +704,11 @@ class RemoteRestockSshManager(
                         is SshStreamEvent.Completed -> exitCode = event.exitCode
                     }
                 }
+                val resolvedExitCode = exitCode
+                    ?: throw IOException("SSH 复用命令通道意外断开，未收到退出状态")
                 SshExecOutcome(
                     output = out.toString(),
-                    exitCode = exitCode ?: 0,
+                    exitCode = resolvedExitCode,
                 )
             }
 

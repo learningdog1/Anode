@@ -1422,4 +1422,143 @@ class RemoteRestockCoreStateTest {
         assertFalse(coordinator.stateFlow.value.isCheckingHealth)
         assertFalse(coordinator.stateFlow.value.isSyncing)
     }
+
+    @Test
+    fun `RemoteRestockCoordinator clears isDeploying and rolls back cloudHost on cancellation and keeps concurrent loading flags accurate`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val repo = RestockRepositoryImpl(
+            storeFile = File(tempDir, "coord_cancel_store.json"),
+            clockMillis = { fakeClockMillis },
+            ioDispatcher = testDispatcher,
+        )
+        val overrideStore = RemotePushOverrideStore(
+            storeFile = File(tempDir, "coord_cancel_override.json"),
+            secretCipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey()),
+            ioDispatcher = testDispatcher,
+        )
+        val alertForwarder = FakeAlertForwarder(
+            AlertForwardingConfig(
+                enabled = true,
+                telegram = TelegramForwardConfig(enabled = true, botToken = "123:BOT", chatId = "456"),
+            ),
+        )
+        val sshVault = FakeSshVaultRepository(
+            listOf(
+                SshServerProfile(id = "srv-a", alias = "Alpha", host = "198.51.100.1", encryptedSecret = "enc"),
+            ),
+        )
+
+        val deployEntered = CompletableDeferred<Unit>()
+        val neverCompletes = CompletableDeferred<Unit>()
+        val firstTestPushEntered = CompletableDeferred<Unit>()
+        val releaseFirstTestPush = CompletableDeferred<Unit>()
+
+        val port = object : RemoteRestockExecutionPort {
+            override suspend fun probeEnvironment(serverId: String): Result<RemoteHostEnvProbe> =
+                Result.success(RemoteHostEnvProbe(python3Available = true))
+
+            override suspend fun deployOrUpgrade(
+                serverId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<RemoteHostEnvProbe> {
+                deployEntered.complete(Unit)
+                neverCompletes.await()
+                return Result.success(RemoteHostEnvProbe(python3Available = true))
+            }
+
+            override suspend fun deployLoopbackFlareSolverr(serverId: String): Result<Unit> =
+                Result.success(Unit)
+
+            override suspend fun pushConfigAndReload(
+                serverId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<Unit> = Result.success(Unit)
+
+            override suspend fun pullStateAndEvents(
+                serverId: String,
+                afterEpochMillis: Long,
+            ): Result<RemotePulledSnapshot> = Result.success(RemotePulledSnapshot(daemonRunning = true))
+
+            override suspend fun checkHealth(
+                serverId: String,
+                afterEpochMillis: Long,
+            ): Result<RemoteHostHealthCheckResult> = Result.success(
+                RemoteHostHealthCheckResult(reachable = true, daemonRunning = true),
+            )
+
+            override suspend fun probeUrlViaRemote(
+                serverId: String,
+                rawUrl: String,
+                customInStockKeyword: String,
+                customOutOfStockKeyword: String,
+                flareSolverrEnabled: Boolean,
+                flareSolverrUrl: String,
+                flareSolverrTimeoutMillis: Int,
+            ): Result<StockAnalysisResult> = Result.success(
+                StockAnalysisResult(rawUrl = rawUrl, resolvedOrderUrl = rawUrl, finalUrl = rawUrl),
+            )
+
+            override suspend fun sendRemoteTestPush(
+                serverId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<Unit> {
+                firstTestPushEntered.complete(Unit)
+                releaseFirstTestPush.await()
+                return Result.success(Unit)
+            }
+
+            override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = Result.success(Unit)
+
+            override suspend fun migrateHost(
+                fromServerId: String?,
+                toServerId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<RemoteHostEnvProbe> = Result.success(RemoteHostEnvProbe(python3Available = true))
+        }
+
+        val coordinator = RemoteRestockCoordinator(
+            restockRepository = repo,
+            remotePushOverrideStore = overrideStore,
+            alertForwarder = alertForwarder,
+            sshVaultRepository = sshVault,
+            executionPort = port,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+        )
+
+        // 1. Mid-deploy cancellation MUST clear isDeploying and roll back DEPLOYING -> UNCONFIGURED via NonCancellable
+        val deployJob = async {
+            coordinator.deployAndEnable(
+                serverId = "srv-a",
+                pushCredentialUploadConsented = true,
+            )
+        }
+        deployEntered.await()
+        assertTrue(coordinator.stateFlow.value.isDeploying)
+        assertEquals(CloudHostHealthState.DEPLOYING, repo.getSettingsSnapshot().cloudHost.healthState)
+
+        deployJob.cancel()
+        deployJob.join()
+        assertFalse("isDeploying must reset to false after cancellation", coordinator.stateFlow.value.isDeploying)
+        assertEquals(
+            "cloudHost healthState must roll back on cancellation",
+            CloudHostHealthState.UNCONFIGURED,
+            repo.getSettingsSnapshot().cloudHost.healthState,
+        )
+
+        // 2. Overlapping sendRemoteTestPush calls (one cancelled while queued) MUST leave isTestingPush == false
+        val push1 = async { coordinator.sendRemoteTestPush("srv-a", usePushChannelOverride = false) }
+        firstTestPushEntered.await()
+        val push2 = async { coordinator.sendRemoteTestPush("srv-a", usePushChannelOverride = false) }
+        runCurrent()
+        assertTrue(coordinator.stateFlow.value.isTestingPush)
+
+        push2.cancel()
+        push2.join()
+        assertTrue("isTestingPush must stay true while push1 is still active", coordinator.stateFlow.value.isTestingPush)
+
+        releaseFirstTestPush.complete(Unit)
+        assertTrue(push1.await().isSuccess)
+        assertFalse("isTestingPush must clear to false once all ops finish", coordinator.stateFlow.value.isTestingPush)
+    }
 }
