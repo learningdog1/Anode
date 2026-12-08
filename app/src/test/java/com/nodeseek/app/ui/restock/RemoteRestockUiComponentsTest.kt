@@ -1,0 +1,331 @@
+package com.nodeseek.app.ui.restock
+
+import com.nodeseek.app.domain.ssh.SshAuthMethod
+import com.nodeseek.app.domain.ssh.SshServerProfile
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RemoteRestockUiComponentsTest {
+
+    private fun directSshServer(
+        id: String = "vps-tokyo-1",
+        alias: String = "东京特惠鸡",
+        host: String = "203.0.113.10",
+    ): SshServerProfile = SshServerProfile(
+        id = id,
+        alias = alias,
+        host = host,
+        port = 22,
+        username = "root",
+        authMethod = SshAuthMethod.PRIVATE_KEY,
+        encryptedSecret = "enc:private-key-blob",
+    )
+
+    private fun probeOnlyServer(
+        id: String = "probe-node-1",
+        alias: String = "哪吒同步节点",
+    ): SshServerProfile = SshServerProfile(
+        id = id,
+        alias = alias,
+        host = "198.51.100.22",
+        encryptedSecret = "",
+        probePanelId = "panel-1",
+        probePanelName = "MyNezha",
+        probePanelType = "NEZHA_V1",
+        probeServerId = "42",
+    )
+
+    private fun healthyProbe(
+        totalMemoryMb: Int = 2048,
+        availableMemoryMb: Int = 1400,
+        dockerAvailable: Boolean = true,
+        loopbackFlareSolverrRunning: Boolean = true,
+        systemdAvailable: Boolean = true,
+        cronAvailable: Boolean = true,
+    ): RemoteEnvProbeUiModel = RemoteEnvProbeUiModel(
+        python3Available = true,
+        python3Version = "Python 3.11.6",
+        keepAliveMethod = if (systemdAvailable) "systemd" else if (cronAvailable) "cron" else "",
+        systemdAvailable = systemdAvailable,
+        cronAvailable = cronAvailable,
+        totalMemoryMb = totalMemoryMb,
+        availableMemoryMb = availableMemoryMb,
+        dockerAvailable = dockerAvailable,
+        dockerVersion = if (dockerAvailable) "26.1.0" else "",
+        loopbackFlareSolverrRunning = loopbackFlareSolverrRunning,
+        probedAtEpochMillis = 1_700_000_000_000L,
+    )
+
+    private fun validBaseWizardState(
+        server: SshServerProfile = directSshServer(),
+        probe: RemoteEnvProbeUiModel? = healthyProbe(),
+    ): RemoteRestockWizardUiState = RemoteRestockWizardUiState(
+        availableServers = listOf(server),
+        selectedServerId = server.id,
+        envProbe = probe,
+        hasGlobalTelegram = true,
+        hasCredentialUploadConsent = true,
+        flareSolverrMode = RemoteFlareSolverrMode.LOOPBACK_LOCAL,
+    )
+
+    // ── RestockIntervalChips tests ──────────────────────────────────────────────
+
+    @Test
+    fun formatRestockIntervalCompact_formatsSecondsMinutesAndMixedDurations() {
+        assertEquals("30s", formatRestockIntervalCompact(30))
+        assertEquals("45s", formatRestockIntervalCompact(45))
+        assertEquals("1m", formatRestockIntervalCompact(60))
+        assertEquals("1m30s", formatRestockIntervalCompact(90))
+        assertEquals("2m", formatRestockIntervalCompact(120))
+        assertEquals("5m", formatRestockIntervalCompact(300))
+        assertEquals("15m", formatRestockIntervalCompact(900))
+        assertEquals("30m", formatRestockIntervalCompact(1800))
+        assertEquals("60m", formatRestockIntervalCompact(3600))
+        assertEquals("1s", formatRestockIntervalCompact(0))
+        assertEquals("1s", formatRestockIntervalCompact(-15))
+    }
+
+    @Test
+    fun formatRestockIntervalChinese_formatsReadableChineseCadence() {
+        assertEquals("每 30 秒", formatRestockIntervalChinese(30))
+        assertEquals("每 1 分钟", formatRestockIntervalChinese(60))
+        assertEquals("每 1 分 30 秒", formatRestockIntervalChinese(90))
+        assertEquals("每 2 分钟", formatRestockIntervalChinese(120))
+        assertEquals("每 15 分钟", formatRestockIntervalChinese(900))
+        assertEquals("每 60 分钟", formatRestockIntervalChinese(3600))
+        assertEquals("每 1 秒", formatRestockIntervalChinese(0))
+    }
+
+    @Test
+    fun availableIntervalOptionsSeconds_unlocks30sOnlyWhenCloudHosted() {
+        val cloudOptions = availableIntervalOptionsSeconds(isCloudHosted = true)
+        val localOptions = availableIntervalOptionsSeconds(isCloudHosted = false)
+
+        assertEquals(listOf(30, 60, 120, 300, 600, 900, 1800, 3600), cloudOptions)
+        assertEquals(listOf(60, 120, 300, 600, 900, 1800, 3600), localOptions)
+        assertTrue(30 in cloudOptions)
+        assertFalse(30 in localOptions)
+    }
+
+    // ── validateRemoteDeployReadiness tests ─────────────────────────────────────
+
+    @Test
+    fun validateRemoteDeployReadiness_blocksWhenSshHostIsMissing() {
+        val state = validBaseWizardState().copy(
+            selectedServerId = null,
+        )
+
+        val result = validateRemoteDeployReadiness(state)
+
+        assertFalse(result.isReady)
+        assertTrue(RemoteDeployBlockingIssue.MISSING_SSH_HOST in result.blockingIssues)
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_blocksWhenSelectedHostLacksDirectSshCredentials() {
+        val probeOnly = probeOnlyServer()
+        val state = validBaseWizardState(server = probeOnly)
+
+        val result = validateRemoteDeployReadiness(state)
+
+        assertFalse(result.isReady)
+        assertTrue(RemoteDeployBlockingIssue.SELECTED_HOST_MISSING_CREDENTIALS in result.blockingIssues)
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_blocksWhenNoGlobalAndNoOverridePushChannel() {
+        val state = validBaseWizardState().copy(
+            hasGlobalTelegram = false,
+            hasGlobalBark = false,
+            hasGlobalWebhook = false,
+            useIsolatedPushOverride = false,
+        )
+
+        val result = validateRemoteDeployReadiness(state)
+
+        assertFalse(result.isReady)
+        assertTrue(RemoteDeployBlockingIssue.MISSING_PUSH_CHANNEL in result.blockingIssues)
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_blocksWhenOverrideEnabledWithoutAnyChannel() {
+        val state = validBaseWizardState().copy(
+            hasGlobalTelegram = true,
+            useIsolatedPushOverride = true,
+            isolatedPushDraft = RemotePushOverrideDraft(),
+        )
+
+        val result = validateRemoteDeployReadiness(state)
+
+        assertFalse(result.isReady)
+        assertTrue(RemoteDeployBlockingIssue.MISSING_PUSH_CHANNEL in result.blockingIssues)
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_blocksWhenOverrideChannelsAreIncomplete() {
+        val badTelegram = validBaseWizardState().copy(
+            useIsolatedPushOverride = true,
+            isolatedPushDraft = RemotePushOverrideDraft(
+                telegramEnabled = true,
+                telegramBotToken = "123456:token",
+                telegramChatId = "",
+            ),
+        )
+        assertTrue(
+            RemoteDeployBlockingIssue.INVALID_OVERRIDE_TELEGRAM in
+                validateRemoteDeployReadiness(badTelegram).blockingIssues,
+        )
+
+        val badBark = validBaseWizardState().copy(
+            useIsolatedPushOverride = true,
+            isolatedPushDraft = RemotePushOverrideDraft(
+                barkEnabled = true,
+                barkServerUrl = "https://api.day.app",
+                barkDeviceKey = "",
+            ),
+        )
+        assertTrue(
+            RemoteDeployBlockingIssue.INVALID_OVERRIDE_BARK in
+                validateRemoteDeployReadiness(badBark).blockingIssues,
+        )
+
+        val badWebhook = validBaseWizardState().copy(
+            useIsolatedPushOverride = true,
+            isolatedPushDraft = RemotePushOverrideDraft(
+                webhookEnabled = true,
+                webhookUrl = "not-a-url",
+            ),
+        )
+        assertTrue(
+            RemoteDeployBlockingIssue.INVALID_OVERRIDE_WEBHOOK in
+                validateRemoteDeployReadiness(badWebhook).blockingIssues,
+        )
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_blocksWhen0600CredentialConsentUnchecked() {
+        val state = validBaseWizardState().copy(
+            hasCredentialUploadConsent = false,
+        )
+
+        val result = validateRemoteDeployReadiness(state)
+
+        assertFalse(result.isReady)
+        assertTrue(RemoteDeployBlockingIssue.MISSING_CREDENTIAL_CONSENT in result.blockingIssues)
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_detectsLowRamFlareSolverrWarningWithoutBlocking() {
+        val lowRam512 = validBaseWizardState(
+            probe = healthyProbe(totalMemoryMb = 512, availableMemoryMb = 320),
+        )
+        val result512 = validateRemoteDeployReadiness(lowRam512)
+        assertTrue(result512.isReady)
+        assertTrue(result512.hasLowRamFlareSolverrWarning)
+        assertTrue(RemoteDeployWarning.LOW_RAM_FLARESOLVERR in result512.warnings)
+
+        val boundary1023 = validBaseWizardState(
+            probe = healthyProbe(totalMemoryMb = 1023, availableMemoryMb = 700),
+        )
+        assertTrue(validateRemoteDeployReadiness(boundary1023).hasLowRamFlareSolverrWarning)
+
+        val exact1024 = validBaseWizardState(
+            probe = healthyProbe(totalMemoryMb = 1024, availableMemoryMb = 768),
+        )
+        assertFalse(validateRemoteDeployReadiness(exact1024).hasLowRamFlareSolverrWarning)
+
+        val lowRamExternalMode = lowRam512.copy(
+            flareSolverrMode = RemoteFlareSolverrMode.EXTERNAL_URL,
+            externalFlareSolverrUrl = "http://192.168.1.50:8191",
+        )
+        val externalResult = validateRemoteDeployReadiness(lowRamExternalMode)
+        assertTrue(externalResult.isReady)
+        assertFalse(externalResult.hasLowRamFlareSolverrWarning)
+
+        val lowRamDisabledMode = lowRam512.copy(
+            flareSolverrMode = RemoteFlareSolverrMode.DISABLED,
+        )
+        assertFalse(validateRemoteDeployReadiness(lowRamDisabledMode).hasLowRamFlareSolverrWarning)
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_blocksInvalidExternalFlareSolverrUrl() {
+        val state = validBaseWizardState().copy(
+            flareSolverrMode = RemoteFlareSolverrMode.EXTERNAL_URL,
+            externalFlareSolverrUrl = "ftp://bad-scheme:8191",
+        )
+
+        val result = validateRemoteDeployReadiness(state)
+
+        assertFalse(result.isReady)
+        assertTrue(RemoteDeployBlockingIssue.INVALID_EXTERNAL_FLARESOLVERR_URL in result.blockingIssues)
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_warnsWhenDockerMissingForLoopbackFlareSolverr() {
+        val state = validBaseWizardState(
+            probe = healthyProbe(
+                totalMemoryMb = 2048,
+                dockerAvailable = false,
+                loopbackFlareSolverrRunning = false,
+            ),
+        )
+
+        val result = validateRemoteDeployReadiness(state)
+
+        assertTrue(result.isReady)
+        assertTrue(RemoteDeployWarning.DOCKER_NOT_INSTALLED_FOR_LOOPBACK in result.warnings)
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_blocksWhenProbeShowsMissingPython3OrKeepAlive() {
+        val noPythonState = validBaseWizardState(
+            probe = healthyProbe().copy(python3Available = false),
+        )
+        val noPythonResult = validateRemoteDeployReadiness(noPythonState)
+        assertFalse(noPythonResult.isReady)
+        assertTrue(RemoteDeployBlockingIssue.PYTHON3_MISSING in noPythonResult.blockingIssues)
+
+        val noKeepAliveState = validBaseWizardState(
+            probe = healthyProbe(systemdAvailable = false, cronAvailable = false),
+        )
+        val noKeepAliveResult = validateRemoteDeployReadiness(noKeepAliveState)
+        assertFalse(noKeepAliveResult.isReady)
+        assertTrue(RemoteDeployBlockingIssue.NO_KEEP_ALIVE_BACKEND in noKeepAliveResult.blockingIssues)
+    }
+
+    @Test
+    fun validateRemoteDeployReadiness_succeedsForValidGlobalAndIsolatedDeployStates() {
+        val globalState = validBaseWizardState()
+        val globalResult = validateRemoteDeployReadiness(globalState)
+        assertTrue(globalResult.isReady)
+        assertTrue(globalResult.blockingIssues.isEmpty())
+        assertTrue(globalResult.warnings.isEmpty())
+        assertNull(globalResult.primaryBlockingMessage)
+
+        val isolatedState = validBaseWizardState(
+            probe = healthyProbe(systemdAvailable = false, cronAvailable = true),
+        ).copy(
+            hasGlobalTelegram = false,
+            hasGlobalBark = false,
+            hasGlobalWebhook = false,
+            useIsolatedPushOverride = true,
+            isolatedPushDraft = RemotePushOverrideDraft(
+                telegramEnabled = true,
+                telegramBotToken = "999888:isolated-bot-token",
+                telegramChatId = "-1001234567890",
+                telegramThreadId = "42",
+                telegramApiBaseUrl = "https://tg-proxy.example.com",
+            ),
+            flareSolverrMode = RemoteFlareSolverrMode.DISABLED,
+            heartbeatSchedule = RemoteHeartbeatSchedule.DAILY,
+        )
+        val isolatedResult = validateRemoteDeployReadiness(isolatedState)
+        assertTrue(isolatedResult.isReady)
+        assertTrue(isolatedResult.blockingIssues.isEmpty())
+        assertTrue(isolatedResult.warnings.isEmpty())
+    }
+}
