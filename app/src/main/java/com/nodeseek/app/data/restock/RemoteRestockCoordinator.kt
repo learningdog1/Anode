@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Live observable runtime state for [RemoteRestockCoordinator] (loading flags, latest environment
@@ -77,7 +78,18 @@ class RemoteRestockCoordinator(
     val stateFlow: StateFlow<RemoteRestockCoordinatorState> = _stateFlow.asStateFlow()
 
     private val lifecycleLock = Any()
+    /**
+     * Serializes all remote SSH / Panel Terminal operations so wizard actions (`probeEnvironment`,
+     * `sendRemoteTestPush`, `deployLoopbackFlareSolverr`, `deployAndEnable`, `migrateHost`,
+     * `uninstallAndDisable`) never collide concurrently with `pullLatestNow()`, foreground health
+     * checks, or background debounced syncs against the same VPS.
+     *
+     * Invariant: Kotlin [Mutex] is non-reentrant; every `*Locked` helper assumes this mutex is
+     * already held by its caller and MUST NOT re-acquire it.
+     */
     private val remoteOpMutex = Mutex()
+    private val activeFlareSolverrOps = AtomicInteger(0)
+    private val activeTestPushOps = AtomicInteger(0)
 
     private var mutationObserverJob: Job? = null
     private var debounceSyncJob: Job? = null
@@ -161,10 +173,15 @@ class RemoteRestockCoordinator(
         if (cleanId.isEmpty()) {
             return Result.failure(IllegalArgumentException("请选择有效的托管 VPS 主机"))
         }
-        return executionPort.probeEnvironment(cleanId).onSuccess { probe ->
-            _stateFlow.update { it.copy(lastEnvProbe = probe) }
+        return remoteOpMutex.withLock {
+            probeEnvironmentLocked(cleanId)
         }
     }
+
+    private suspend fun probeEnvironmentLocked(cleanId: String): Result<RemoteHostEnvProbe> =
+        executionPort.probeEnvironment(cleanId).onSuccess { probe ->
+            _stateFlow.update { it.copy(lastEnvProbe = probe) }
+        }
 
     suspend fun deployAndEnable(
         serverId: String,
@@ -310,20 +327,29 @@ class RemoteRestockCoordinator(
         if (cleanId.isEmpty()) {
             return Result.failure(IllegalArgumentException("请选择托管 VPS 主机"))
         }
-        _stateFlow.update { it.copy(isInstallingFlareSolverr = true) }
-        return try {
-            val result = executionPort.deployLoopbackFlareSolverr(cleanId)
-            if (result.isSuccess) {
-                _stateFlow.update { state ->
-                    state.copy(
-                        lastEnvProbe = state.lastEnvProbe?.copy(localFlareSolverrReachable = true),
-                    )
-                }
-            }
-            result
-        } finally {
-            _stateFlow.update { it.copy(isInstallingFlareSolverr = false) }
+        if (activeFlareSolverrOps.incrementAndGet() > 0) {
+            _stateFlow.update { it.copy(isInstallingFlareSolverr = true) }
         }
+        return try {
+            remoteOpMutex.withLock {
+                deployLoopbackFlareSolverrLocked(cleanId)
+            }
+        } finally {
+            val remaining = activeFlareSolverrOps.decrementAndGet()
+            _stateFlow.update { it.copy(isInstallingFlareSolverr = remaining > 0) }
+        }
+    }
+
+    private suspend fun deployLoopbackFlareSolverrLocked(cleanId: String): Result<Unit> {
+        val result = executionPort.deployLoopbackFlareSolverr(cleanId)
+        if (result.isSuccess) {
+            _stateFlow.update { state ->
+                state.copy(
+                    lastEnvProbe = state.lastEnvProbe?.copy(localFlareSolverrReachable = true),
+                )
+            }
+        }
+        return result
     }
 
     suspend fun sendRemoteTestPush(
@@ -335,6 +361,28 @@ class RemoteRestockCoordinator(
         if (cleanId.isEmpty()) {
             return Result.failure(IllegalArgumentException("请选择托管 VPS 主机"))
         }
+        if (activeTestPushOps.incrementAndGet() > 0) {
+            _stateFlow.update { it.copy(isTestingPush = true) }
+        }
+        return try {
+            remoteOpMutex.withLock {
+                sendRemoteTestPushLocked(
+                    cleanId = cleanId,
+                    usePushChannelOverride = usePushChannelOverride,
+                    overrideConfigDraft = overrideConfigDraft,
+                )
+            }
+        } finally {
+            val remaining = activeTestPushOps.decrementAndGet()
+            _stateFlow.update { it.copy(isTestingPush = remaining > 0) }
+        }
+    }
+
+    private suspend fun sendRemoteTestPushLocked(
+        cleanId: String,
+        usePushChannelOverride: Boolean,
+        overrideConfigDraft: AlertForwardingConfig?,
+    ): Result<Unit> {
         val settings = restockRepository.getSettingsSnapshot()
         val watches = restockRepository.getWatchItemsSnapshot()
         val overrideConfig = overrideConfigDraft ?: remotePushOverrideStore.ensureLoaded()
@@ -352,12 +400,7 @@ class RemoteRestockCoordinator(
             globalPushConfig = globalPushConfig,
             overridePushConfig = overrideConfig,
         )
-        _stateFlow.update { it.copy(isTestingPush = true) }
-        return try {
-            executionPort.sendRemoteTestPush(serverId = cleanId, payload = payload)
-        } finally {
-            _stateFlow.update { it.copy(isTestingPush = false) }
-        }
+        return executionPort.sendRemoteTestPush(serverId = cleanId, payload = payload)
     }
 
     /**

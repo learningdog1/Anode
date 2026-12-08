@@ -21,6 +21,8 @@ import com.nodeseek.app.domain.ssh.SshJumpConnectionStage
 import com.nodeseek.app.domain.ssh.SshJumpHop
 import com.nodeseek.app.domain.ssh.SshJumpHostConnectionException
 import com.nodeseek.app.domain.ssh.SshJumpHostResolver
+import com.nodeseek.app.domain.ssh.SshMultiplexedSession
+import com.nodeseek.app.domain.ssh.SshMultiplexedSessionTransport
 import com.nodeseek.app.domain.ssh.SshPtyResizeCallbackContext
 import com.nodeseek.app.domain.ssh.SshPtyResizer
 import com.nodeseek.app.domain.ssh.SshPtySize
@@ -129,7 +131,7 @@ class JSchSshTransport internal constructor(
     private val ioDispatcher: CoroutineDispatcher,
     private val vaultRepository: SshVaultRepository?,
     private val sessionConnector: SshSessionConnector,
-) : SshTransport, SshSftpTransport {
+) : SshTransport, SshSftpTransport, SshMultiplexedSessionTransport {
 
     constructor(
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -255,6 +257,263 @@ class JSchSshTransport internal constructor(
             connectionModeOverride = SshConnectionMode.DIRECT_SSH,
         )
         return openSftpSession(request = request, onHostKeyObserved = onHostKeyObserved)
+    }
+
+    override suspend fun openMultiplexedSession(
+        request: SshConnectionRequest,
+        onHostKeyObserved: (HostKeyVerificationResult, String?) -> Unit,
+    ): SshMultiplexedSession = withContext(ioDispatcher) {
+        val closeLock = Any()
+        val openedHops = ArrayList<OpenedHopEntry>(2)
+        val closedFlag = AtomicBoolean(false)
+
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                closeOpenedHops(closeLock, openedHops, closedFlag)
+            }
+        }
+        try {
+            val openedTunnel = openTunnelConnection(
+                request = request,
+                closeLock = closeLock,
+                openedHops = openedHops,
+                closedFlag = closedFlag,
+                onHostKeyObserved = onHostKeyObserved,
+            )
+            if (closedFlag.get()) {
+                openedTunnel.close()
+                throw CancellationException("SSH 复用会话已取消")
+            }
+            JschMultiplexedSession(
+                request = request,
+                tunnel = openedTunnel,
+            )
+        } catch (t: Throwable) {
+            closeOpenedHops(closeLock, openedHops, closedFlag)
+            throw t
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private inner class JschMultiplexedSession(
+        private val request: SshConnectionRequest,
+        private val tunnel: TunnelConnection,
+    ) : SshMultiplexedSession {
+
+        private val channelLock = Any()
+        private val activeExecChannels = LinkedHashSet<ManagedExecChannel>()
+        private val activeSftpChannels = LinkedHashSet<ManagedSftpChannel>()
+        private val sessionClosed = AtomicBoolean(false)
+
+        override fun executeCommand(command: String): Flow<SshStreamEvent> = callbackFlow {
+            val channelRef = AtomicReference<ManagedExecChannel?>(null)
+            val channelClosed = AtomicBoolean(false)
+
+            fun disconnectChannelQuietly() {
+                if (!channelClosed.compareAndSet(false, true)) return
+                val ch = channelRef.getAndSet(null) ?: return
+                synchronized(channelLock) {
+                    activeExecChannels.remove(ch)
+                }
+                runCatching { ch.disconnect() }
+            }
+
+            val workerJob = launch(ioDispatcher) {
+                try {
+                    if (sessionClosed.get()) {
+                        throw IllegalStateException("SSH 复用会话已关闭")
+                    }
+                    val channel = tunnel.targetSession.openExecChannel()
+                    val registered = synchronized(channelLock) {
+                        if (sessionClosed.get() || channelClosed.get()) {
+                            false
+                        } else {
+                            activeExecChannels.add(channel)
+                            channelRef.set(channel)
+                            true
+                        }
+                    }
+                    if (!registered) {
+                        runCatching { channel.disconnect() }
+                        throw CancellationException("SSH 复用通道已取消")
+                    }
+
+                    val initialPtySize = SshPtySize(
+                        cols = request.ptyCols,
+                        rows = request.ptyRows,
+                        widthPx = request.ptyWidthPx,
+                        heightPx = request.ptyHeightPx,
+                    ).normalized()
+                    channel.setCommand(command)
+                    channel.setInputStream(null)
+                    channel.setPty(true)
+                    channel.setPtyType(
+                        request.ptyType,
+                        initialPtySize.cols,
+                        initialPtySize.rows,
+                        initialPtySize.widthPx,
+                        initialPtySize.heightPx,
+                    )
+
+                    val reader = InputStreamReader(channel.inputStream, StandardCharsets.UTF_8)
+                    channel.connect(request.connectTimeoutMillis)
+                    if (channelClosed.get() || sessionClosed.get()) {
+                        throw CancellationException("SSH 复用通道已取消")
+                    }
+                    trySend(SshStreamEvent.Connected)
+
+                    val buffer = CharArray(STREAM_READ_BUFFER_CHARS)
+                    while (!channelClosed.get() && !sessionClosed.get()) {
+                        val count = reader.read(buffer)
+                        if (count < 0) break
+                        if (count > 0) {
+                            send(SshStreamEvent.OutputChunk(String(buffer, 0, count)))
+                        }
+                    }
+
+                    var waitAttempts = 0
+                    while (!channel.isClosed &&
+                        !channelClosed.get() &&
+                        !sessionClosed.get() &&
+                        waitAttempts < EXIT_STATUS_POLL_ATTEMPTS
+                    ) {
+                        Thread.sleep(EXIT_STATUS_POLL_MS)
+                        waitAttempts++
+                    }
+
+                    if (!channelClosed.get() && !sessionClosed.get()) {
+                        send(SshStreamEvent.Completed(exitCode = channel.exitStatus))
+                    }
+                    close()
+                } catch (ce: CancellationException) {
+                    disconnectChannelQuietly()
+                    throw ce
+                } catch (t: Throwable) {
+                    if (channelClosed.get()) {
+                        close()
+                    } else {
+                        close(t)
+                    }
+                } finally {
+                    disconnectChannelQuietly()
+                }
+            }
+
+            awaitClose {
+                disconnectChannelQuietly()
+                workerJob.cancel()
+            }
+        }
+
+        override suspend fun <T> withSftpClient(block: suspend (SshSftpClient) -> T): T {
+            val handoffLock = Any()
+            var rawChannel: ManagedSftpChannel? = null
+            var activeClient: JschSftpClient? = null
+            var sftpAborted = false
+
+            fun closeSftpChannelOnly() {
+                val clientToClose: JschSftpClient?
+                val channelToDisconnect: ManagedSftpChannel?
+                synchronized(handoffLock) {
+                    sftpAborted = true
+                    clientToClose = activeClient
+                    activeClient = null
+                    channelToDisconnect = rawChannel
+                    rawChannel = null
+                }
+                if (clientToClose != null) {
+                    runCatching { clientToClose.close() }
+                } else if (channelToDisconnect != null) {
+                    synchronized(channelLock) {
+                        activeSftpChannels.remove(channelToDisconnect)
+                    }
+                    runCatching { channelToDisconnect.disconnect() }
+                }
+            }
+
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    closeSftpChannelOnly()
+                }
+            }
+            try {
+                val client = withContext(ioDispatcher) {
+                    if (sessionClosed.get()) {
+                        throw IllegalStateException("SSH 复用会话已关闭")
+                    }
+                    val ch = tunnel.targetSession.openSftpChannel()
+                    val registered = synchronized(handoffLock) {
+                        if (sftpAborted || sessionClosed.get()) {
+                            false
+                        } else {
+                            synchronized(channelLock) {
+                                if (sessionClosed.get()) {
+                                    false
+                                } else {
+                                    activeSftpChannels.add(ch)
+                                    rawChannel = ch
+                                    true
+                                }
+                            }
+                        }
+                    }
+                    if (!registered) {
+                        runCatching { ch.disconnect() }
+                        throw CancellationException("SSH 复用会话已关闭")
+                    }
+                    ch.connect(request.connectTimeoutMillis)
+                    if (sessionClosed.get()) {
+                        throw CancellationException("SSH 复用会话已关闭")
+                    }
+                    val home = runCatching { ch.getHome() }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: runCatching { ch.pwd() }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: "/"
+                    val built = JschSftpClient(
+                        channel = ch,
+                        homeDirectory = home,
+                        onCloseResources = {
+                            synchronized(channelLock) {
+                                activeSftpChannels.remove(ch)
+                            }
+                        },
+                        ioDispatcher = ioDispatcher,
+                    )
+                    val promoted = synchronized(handoffLock) {
+                        if (sftpAborted || sessionClosed.get()) {
+                            false
+                        } else {
+                            rawChannel = null
+                            activeClient = built
+                            true
+                        }
+                    }
+                    if (!promoted) {
+                        throw CancellationException("SFTP 通道已取消")
+                    }
+                    built
+                }
+                return block(client)
+            } finally {
+                cancelHandle?.dispose()
+                closeSftpChannelOnly()
+            }
+        }
+
+        override fun close() {
+            if (!sessionClosed.compareAndSet(false, true)) return
+            val execSnapshot: List<ManagedExecChannel>
+            val sftpSnapshot: List<ManagedSftpChannel>
+            synchronized(channelLock) {
+                execSnapshot = activeExecChannels.toList()
+                activeExecChannels.clear()
+                sftpSnapshot = activeSftpChannels.toList()
+                activeSftpChannels.clear()
+            }
+            execSnapshot.forEach { runCatching { it.disconnect() } }
+            sftpSnapshot.forEach { runCatching { it.disconnect() } }
+            tunnel.close()
+        }
     }
 
     private suspend fun openTunnelConnection(

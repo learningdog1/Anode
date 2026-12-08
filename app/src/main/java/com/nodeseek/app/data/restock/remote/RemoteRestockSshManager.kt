@@ -13,7 +13,12 @@ import com.nodeseek.app.domain.restock.remote.RemoteRestockWaveEventDto
 import com.nodeseek.app.domain.ssh.HostKeyVerificationResult
 import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshConnectionRequest
+import com.nodeseek.app.domain.ssh.SshHostKeyMismatchException
+import com.nodeseek.app.domain.ssh.SshJumpHostConnectionException
+import com.nodeseek.app.domain.ssh.SshJumpHostCycleException
 import com.nodeseek.app.domain.ssh.SshJumpHostResolver
+import com.nodeseek.app.domain.ssh.SshMultiplexedSession
+import com.nodeseek.app.domain.ssh.SshMultiplexedSessionTransport
 import com.nodeseek.app.domain.ssh.SshServerProfile
 import com.nodeseek.app.domain.ssh.SshSftpClient
 import com.nodeseek.app.domain.ssh.SshSftpErrorCode
@@ -25,33 +30,43 @@ import com.nodeseek.app.domain.ssh.SshVaultRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.EOFException
+import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.PortUnreachableException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
 /**
  * Production [RemoteRestockGateway] implementation orchestrating the cloud-hosted Python 3 restock
  * daemon (`anode_restockd.py`) over either:
- * - Direct SSH (`SshTransport` + `SshSftpTransport`), or
+ * - Direct SSH (`SshMultiplexedSessionTransport` for single-handshake channel multiplexing, with
+ *   graceful fallback to `SshTransport` + `SshSftpTransport`), or
  * - Passwordless Probe Panel WebSocket Terminal (`ProbePanelTerminalTransport` for Nezha v1 & Komari)
  *   using SHA-256-verified GZIP + 76-column Base64 heredoc staging and single-roundtrip state reads.
  *
- * Responsibilities:
- * - Validates [SshServerProfile.canRemoteExecute] and resolves connection mode / ProxyJump /
- *   decrypted credentials via [SshJumpHostResolver].
- * - Enforces TOFU host key persistence (`updateHostKeyFingerprint`) on Direct SSH sessions and
- *   updates `lastConnected` timestamps (`markServerConnected`) on both Direct SSH and Panel Terminal.
- * - Uploads `anode_restockd.py`, `config.json`, and optional `state.json` atomically through
- *   staging temp files inside a `0700` directory followed by `chmod 0600/0700` + `mv -f`.
- * - Automatically upgrades `anode_restockd.py` whenever remote `installedScriptVersion !=
- *   RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION`.
- * - Supports safe host migration (`pull state -> deploy target -> wipe old host`) across any
- *   combination of Direct SSH and Probe Panel Terminal hosts without harming the old host if
- *   target deployment fails.
+ * Reliability & security guarantees:
+ * - Reuses ONE single authenticated SSH session (`openMultiplexedSession`) across multi-step
+ *   `DIRECT_SSH` workflows (`deployOrUpgradeDaemon`, `pushConfigAndReload`, `pullStateAndEvents`,
+ *   `sendRemoteTestPush`), eliminating back-to-back TCP handshakes that trigger `sshd` `MaxStartups`
+ *   / OpenSSH 9.8+ `PerSourcePenalties` / `ufw limit ssh`.
+ * - Combines staging and execution steps in `PANEL_TERMINAL` mode to minimize WebSocket opens.
+ * - Retries transient pre-authentication TCP/SSH handshake failures once after [retryDelayMillis]
+ *   (never retrying host-key mismatches, authentication failures, cancellations, or non-zero exits).
+ * - Automatically falls back from blocked `DIRECT_SSH` (port 22) to `PANEL_TERMINAL` (HTTPS/WSS 443)
+ *   on dual-capable hosts (`canDirectSsh && supportsPanelTerminalProtocol`).
+ * - Translates raw JSch / socket errors into clear actionable Chinese diagnostics while preserving
+ *   a brief raw detail.
  */
 class RemoteRestockSshManager(
     private val vaultRepository: SshVaultRepository,
@@ -62,6 +77,10 @@ class RemoteRestockSshManager(
     private val commandTimeoutMillis: Long = DEFAULT_COMMAND_TIMEOUT_MILLIS,
     private val stageTimeoutMillis: Long = maxOf(commandTimeoutMillis, DEFAULT_STAGE_TIMEOUT_MILLIS),
     private val flareSolverrDeployTimeoutMillis: Long = FLARESOLVERR_DEPLOY_TIMEOUT_MILLIS,
+    private val multiplexedTransport: SshMultiplexedSessionTransport? =
+        sshTransport as? SshMultiplexedSessionTransport,
+    private val maxHandshakeRetries: Int = DEFAULT_MAX_HANDSHAKE_RETRIES,
+    private val retryDelayMillis: Long = DEFAULT_HANDSHAKE_RETRY_DELAY_MILLIS,
 ) : RemoteRestockGateway {
 
     private val json = Json {
@@ -72,10 +91,30 @@ class RemoteRestockSshManager(
         prettyPrint = false
     }
 
+    private class AttemptHandshakeState {
+        @Volatile
+        var connectedOrExecuted: Boolean = false
+    }
+
+    private class AttemptExecutionException(
+        val causeError: Throwable,
+        val connectedOrExecuted: Boolean,
+    ) : RuntimeException(causeError.message, causeError)
+
+    private interface RemoteOperationSession {
+        val supportsSftp: Boolean
+        suspend fun exec(command: String, timeoutMillis: Long): SshExecOutcome
+        suspend fun <T> withSftp(
+            timeoutMillis: Long,
+            block: suspend (SshSftpClient) -> T,
+        ): T
+    }
+
     override suspend fun probeEnvironment(serverId: String): Result<RemoteEnvProbeResult> =
         runGatewayCall {
-            val (profile, request) = resolveRemoteTarget(serverId)
-            executeEnvironmentProbe(profile, request)
+            withRemoteSession(serverId = serverId) { session ->
+                executeEnvironmentProbe(session)
+            }
         }
 
     override suspend fun deployOrUpgradeDaemon(
@@ -83,105 +122,105 @@ class RemoteRestockSshManager(
         config: RemoteDaemonConfigDto,
         initialState: RemoteDaemonStateDto?,
     ): Result<RemoteEnvProbeResult> = runGatewayCall {
-        val (profile, request) = resolveRemoteTarget(serverId)
-        val preProbe = executeEnvironmentProbe(profile, request)
-        if (!preProbe.python3Available) {
-            val verHint = preProbe.pythonVersion.takeIf { it.isNotBlank() }?.let { "（当前版本 $it）" }.orEmpty()
-            throw IllegalStateException("目标主机未安装 Python 3.8+$verHint，无法部署云端补货守护进程")
-        }
+        withRemoteSession(serverId = serverId) { session ->
+            val preProbe = executeEnvironmentProbe(session)
+            if (!preProbe.python3Available) {
+                val verHint = preProbe.pythonVersion.takeIf { it.isNotBlank() }?.let { "（当前版本 $it）" }.orEmpty()
+                throw IllegalStateException("目标主机未安装 Python 3.8+$verHint，无法部署云端补货守护进程")
+            }
 
-        val needsScriptUpload =
-            preProbe.installedScriptVersion != RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION
+            val needsScriptUpload =
+                preProbe.installedScriptVersion != RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION
 
-        // 1. Ensure ~/.anode/restock exists with strict 0700 BEFORE uploading any credentials.
-        val prepResult = execCommand(
-            profile = profile,
-            request = request,
-            command = RemoteRestockDaemonScriptBuilder.buildPrepareDirectoryScript(),
-            timeoutMillis = commandTimeoutMillis,
-        )
-        if (prepResult.exitCode != 0) {
-            throw IllegalStateException(
-                "初始化远端目录 ~/.anode/restock 失败（exit=${prepResult.exitCode}）：${prepResult.cleanTail}",
-            )
-        }
+            // 1. In SFTP mode, ensure ~/.anode/restock exists with strict 0700 BEFORE SFTP uploads.
+            //    In non-SFTP / PANEL_TERMINAL mode, buildStageFilesViaPythonScript already creates
+            //    and chmods 0700, so skipping the separate prepare command saves a WebSocket open.
+            if (session.supportsSftp) {
+                val prepResult = session.exec(
+                    command = RemoteRestockDaemonScriptBuilder.buildPrepareDirectoryScript(),
+                    timeoutMillis = commandTimeoutMillis,
+                )
+                if (prepResult.exitCode != 0) {
+                    throw IllegalStateException(
+                        "初始化远端目录 ~/.anode/restock 失败（exit=${prepResult.exitCode}）：${prepResult.cleanTail}",
+                    )
+                }
+            }
 
-        // 2. Stage script (if missing/outdated), config.json, and optional state.json via SFTP
-        //    (Direct SSH) or SHA-256-verified GZIP+Base64 heredoc (Probe Panel Terminal / no-SFTP).
-        val normalizedConfig = config.normalized()
-        val configBytes = json.encodeToString(normalizedConfig).toByteArray(StandardCharsets.UTF_8)
-        val stateBytes = initialState?.let {
-            json.encodeToString(it).toByteArray(StandardCharsets.UTF_8)
-        }
-        val scriptBytes = if (needsScriptUpload) {
-            RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript().toByteArray(StandardCharsets.UTF_8)
-        } else {
-            null
-        }
+            // 2. Stage script (if missing/outdated), config.json, and optional state.json via SFTP
+            //    (Direct SSH) or SHA-256-verified GZIP+Base64 heredoc (Probe Panel Terminal / no-SFTP).
+            val normalizedConfig = config.normalized()
+            val configBytes = json.encodeToString(normalizedConfig).toByteArray(StandardCharsets.UTF_8)
+            val stateBytes = initialState?.let {
+                json.encodeToString(it).toByteArray(StandardCharsets.UTF_8)
+            }
+            val scriptBytes = if (needsScriptUpload) {
+                RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript().toByteArray(StandardCharsets.UTF_8)
+            } else {
+                null
+            }
 
-        val filesToStage = buildList {
-            if (scriptBytes != null) {
+            val filesToStage = buildList {
+                if (scriptBytes != null) {
+                    add(
+                        RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
+                            fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
+                            payloadBytes = scriptBytes,
+                            modeOctal = "600",
+                        ),
+                    )
+                }
                 add(
                     RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
-                        fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
-                        payloadBytes = scriptBytes,
+                        fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_CONFIG_NAME}.tmp",
+                        payloadBytes = configBytes,
                         modeOctal = "600",
                     ),
                 )
+                if (stateBytes != null) {
+                    add(
+                        RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
+                            fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_STATE_NAME}.tmp",
+                            payloadBytes = stateBytes,
+                            modeOctal = "600",
+                        ),
+                    )
+                }
             }
-            add(
-                RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
-                    fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_CONFIG_NAME}.tmp",
-                    payloadBytes = configBytes,
-                    modeOctal = "600",
+            stageRemoteFiles(session, filesToStage)
+
+            // 3. Atomically promote staged files (0700/0600), configure systemd/cron, start daemon & re-probe.
+            val installResult = session.exec(
+                command = RemoteRestockDaemonScriptBuilder.buildInstallAndStartDaemonScript(
+                    promoteScriptTmp = needsScriptUpload,
+                    promoteConfigTmp = true,
+                    promoteStateTmp = stateBytes != null,
                 ),
+                timeoutMillis = commandTimeoutMillis,
             )
-            if (stateBytes != null) {
-                add(
-                    RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
-                        fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_STATE_NAME}.tmp",
-                        payloadBytes = stateBytes,
-                        modeOctal = "600",
-                    ),
+            if (installResult.exitCode != 0) {
+                throw IllegalStateException(
+                    "部署或启动云端守护进程失败（exit=${installResult.exitCode}）：${installResult.cleanTail}",
                 )
             }
-        }
-        stageRemoteFiles(profile, request, filesToStage)
 
-        // 3. Atomically promote staged files (0700/0600), configure systemd/cron, start daemon & re-probe.
-        val installResult = execCommand(
-            profile = profile,
-            request = request,
-            command = RemoteRestockDaemonScriptBuilder.buildInstallAndStartDaemonScript(
-                promoteScriptTmp = needsScriptUpload,
-                promoteConfigTmp = true,
-                promoteStateTmp = stateBytes != null,
-            ),
-            timeoutMillis = commandTimeoutMillis,
-        )
-        if (installResult.exitCode != 0) {
-            throw IllegalStateException(
-                "部署或启动云端守护进程失败（exit=${installResult.exitCode}）：${installResult.cleanTail}",
-            )
+            RemoteRestockDaemonScriptBuilder.parseEnvironmentProbeOutput(installResult.output)
+                ?: executeEnvironmentProbe(session)
         }
-
-        RemoteRestockDaemonScriptBuilder.parseEnvironmentProbeOutput(installResult.output)
-            ?: executeEnvironmentProbe(profile, request)
     }
 
     override suspend fun deployLoopbackFlareSolverr(serverId: String): Result<Unit> =
         runGatewayCall {
-            val (profile, request) = resolveRemoteTarget(serverId)
-            val exec = execCommand(
-                profile = profile,
-                request = request,
-                command = RemoteRestockDaemonScriptBuilder.buildDeployLoopbackFlareSolverrScript(),
-                timeoutMillis = flareSolverrDeployTimeoutMillis,
-            )
-            if (exec.exitCode != 0) {
-                throw IllegalStateException(
-                    "部署本机回环 FlareSolverr 失败（exit=${exec.exitCode}）：${exec.cleanTail}",
+            withRemoteSession(serverId = serverId) { session ->
+                val exec = session.exec(
+                    command = RemoteRestockDaemonScriptBuilder.buildDeployLoopbackFlareSolverrScript(),
+                    timeoutMillis = flareSolverrDeployTimeoutMillis,
                 )
+                if (exec.exitCode != 0) {
+                    throw IllegalStateException(
+                        "部署本机回环 FlareSolverr 失败（exit=${exec.exitCode}）：${exec.cleanTail}",
+                    )
+                }
             }
         }
 
@@ -189,61 +228,76 @@ class RemoteRestockSshManager(
         serverId: String,
         config: RemoteDaemonConfigDto,
     ): Result<Unit> = runGatewayCall {
-        val (profile, request) = resolveRemoteTarget(serverId)
-        val prepResult = execCommand(
-            profile = profile,
-            request = request,
-            command = RemoteRestockDaemonScriptBuilder.buildPrepareDirectoryScript(),
-            timeoutMillis = commandTimeoutMillis,
-        )
-        if (prepResult.exitCode != 0) {
-            throw IllegalStateException(
-                "准备远端配置目录失败（exit=${prepResult.exitCode}）：${prepResult.cleanTail}",
+        withRemoteSession(serverId = serverId) { session ->
+            val prepResult = session.exec(
+                command = RemoteRestockDaemonScriptBuilder.buildPrepareDirectoryScript(),
+                timeoutMillis = commandTimeoutMillis,
             )
-        }
+            if (prepResult.exitCode != 0) {
+                throw IllegalStateException(
+                    "准备远端配置目录失败（exit=${prepResult.exitCode}）：${prepResult.cleanTail}",
+                )
+            }
 
-        val detectedVersion = RemoteRestockDaemonScriptBuilder.parsePrepareScriptVersion(prepResult.output)
-        val needsScriptUpgrade = detectedVersion != null &&
-            detectedVersion != RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION
+            val detectedVersion = RemoteRestockDaemonScriptBuilder.parsePrepareScriptVersion(prepResult.output)
+            val needsScriptUpgrade = detectedVersion != null &&
+                detectedVersion != RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION
 
-        val configBytes = json.encodeToString(config.normalized()).toByteArray(StandardCharsets.UTF_8)
-        val scriptBytes = if (needsScriptUpgrade) {
-            RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript().toByteArray(StandardCharsets.UTF_8)
-        } else {
-            null
-        }
-        val filesToStage = buildList {
-            if (scriptBytes != null) {
+            val configBytes = json.encodeToString(config.normalized()).toByteArray(StandardCharsets.UTF_8)
+            val scriptBytes = if (needsScriptUpgrade) {
+                RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript().toByteArray(StandardCharsets.UTF_8)
+            } else {
+                null
+            }
+            val filesToStage = buildList {
+                if (scriptBytes != null) {
+                    add(
+                        RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
+                            fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
+                            payloadBytes = scriptBytes,
+                            modeOctal = "600",
+                        ),
+                    )
+                }
                 add(
                     RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
-                        fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
-                        payloadBytes = scriptBytes,
+                        fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_CONFIG_NAME}.tmp",
+                        payloadBytes = configBytes,
                         modeOctal = "600",
                     ),
                 )
             }
-            add(
-                RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
-                    fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_CONFIG_NAME}.tmp",
-                    payloadBytes = configBytes,
-                    modeOctal = "600",
-                ),
-            )
-        }
-        stageRemoteFiles(profile, request, filesToStage)
 
-        val reloadResult = execCommand(
-            profile = profile,
-            request = request,
-            command = RemoteRestockDaemonScriptBuilder.buildPromoteConfigAndReloadScript(
-                promoteScriptTmp = needsScriptUpgrade,
-            ),
-            timeoutMillis = commandTimeoutMillis,
-        )
-        if (reloadResult.exitCode != 0) {
-            throw IllegalStateException(
-                "热更远端配置失败（exit=${reloadResult.exitCode}）：${reloadResult.cleanTail}",
-            )
+            if (session.supportsSftp) {
+                stageRemoteFiles(session, filesToStage)
+                val reloadResult = session.exec(
+                    command = RemoteRestockDaemonScriptBuilder.buildPromoteConfigAndReloadScript(
+                        promoteScriptTmp = needsScriptUpgrade,
+                    ),
+                    timeoutMillis = commandTimeoutMillis,
+                )
+                if (reloadResult.exitCode != 0) {
+                    throw IllegalStateException(
+                        "热更远端配置失败（exit=${reloadResult.exitCode}）：${reloadResult.cleanTail}",
+                    )
+                }
+            } else {
+                // Non-SFTP / PANEL_TERMINAL: combine staging + atomic promote & reload in ONE
+                // terminal session (both scripts start with `set -e`, so staging errors abort promote).
+                val stageScript = RemoteRestockDaemonScriptBuilder.buildStageFilesViaPythonScript(filesToStage)
+                val promoteScript = RemoteRestockDaemonScriptBuilder.buildPromoteConfigAndReloadScript(
+                    promoteScriptTmp = needsScriptUpgrade,
+                )
+                val combinedResult = session.exec(
+                    command = "$stageScript\n$promoteScript",
+                    timeoutMillis = stageTimeoutMillis,
+                )
+                if (combinedResult.exitCode != 0) {
+                    throw IllegalStateException(
+                        "热更远端配置失败（exit=${combinedResult.exitCode}）：${combinedResult.cleanTail}",
+                    )
+                }
+            }
         }
     }
 
@@ -251,65 +305,64 @@ class RemoteRestockSshManager(
         serverId: String,
         afterEpochMillis: Long,
     ): Result<RemotePullResult> = runGatewayCall {
-        val (profile, request) = resolveRemoteTarget(serverId)
-        val useSftp = shouldUseSftp(request)
-        val statusExec = execCommand(
-            profile = profile,
-            request = request,
-            command = RemoteRestockDaemonScriptBuilder.buildPullStatusScript(
-                includePayloads = !useSftp,
-                afterEpochMillis = afterEpochMillis,
-            ),
-            timeoutMillis = commandTimeoutMillis,
-        )
-        val pullStatus = RemoteRestockDaemonScriptBuilder.parsePullStatusOutput(statusExec.output)
-            ?: throw IllegalStateException(
-                "无法解析远端守护进程状态（exit=${statusExec.exitCode}）：${statusExec.cleanTail}",
+        withRemoteSession(serverId = serverId) { session ->
+            val useSftp = session.supportsSftp
+            val statusExec = session.exec(
+                command = RemoteRestockDaemonScriptBuilder.buildPullStatusScript(
+                    includePayloads = !useSftp,
+                    afterEpochMillis = afterEpochMillis,
+                ),
+                timeoutMillis = commandTimeoutMillis,
             )
+            val pullStatus = RemoteRestockDaemonScriptBuilder.parsePullStatusOutput(statusExec.output)
+                ?: throw IllegalStateException(
+                    "无法解析远端守护进程状态（exit=${statusExec.exitCode}）：${statusExec.cleanTail}",
+                )
 
-        var parsedState: RemoteDaemonStateDto? = null
-        var parsedEvents: List<RemoteRestockWaveEventDto> = emptyList()
+            var parsedState: RemoteDaemonStateDto? = null
+            var parsedEvents: List<RemoteRestockWaveEventDto> = emptyList()
 
-        if (useSftp) {
-            withSftpClient(profile, request) { client ->
-                val remoteDir = resolveRemoteRestockDir(client.homeDirectory)
-                val stateText = readOptionalRemoteText(
-                    client = client,
-                    remotePath = "$remoteDir/${RemoteRestockDaemonScriptBuilder.REMOTE_STATE_NAME}",
-                    tailIfLarger = false,
+            if (useSftp) {
+                session.withSftp(timeoutMillis = commandTimeoutMillis) { client ->
+                    val remoteDir = resolveRemoteRestockDir(client.homeDirectory)
+                    val stateText = readOptionalRemoteText(
+                        client = client,
+                        remotePath = "$remoteDir/${RemoteRestockDaemonScriptBuilder.REMOTE_STATE_NAME}",
+                        tailIfLarger = false,
+                    )
+                    parsedState = decodeOptionalState(stateText)
+
+                    val eventsText = readOptionalRemoteText(
+                        client = client,
+                        remotePath = "$remoteDir/${RemoteRestockDaemonScriptBuilder.REMOTE_EVENTS_NAME}",
+                        tailIfLarger = true,
+                    )
+                    parsedEvents = decodeFilteredEvents(eventsText, afterEpochMillis)
+                }
+            } else {
+                val stateText = RemoteRestockDaemonScriptBuilder.extractMarkedGzipBase64Text(
+                    rawOutput = statusExec.output,
+                    beginMarker = RemoteRestockDaemonScriptBuilder.STATE_B64_BEGIN_MARKER,
+                    endMarker = RemoteRestockDaemonScriptBuilder.STATE_B64_END_MARKER,
                 )
                 parsedState = decodeOptionalState(stateText)
 
-                val eventsText = readOptionalRemoteText(
-                    client = client,
-                    remotePath = "$remoteDir/${RemoteRestockDaemonScriptBuilder.REMOTE_EVENTS_NAME}",
-                    tailIfLarger = true,
+                val eventsText = RemoteRestockDaemonScriptBuilder.extractMarkedGzipBase64Text(
+                    rawOutput = statusExec.output,
+                    beginMarker = RemoteRestockDaemonScriptBuilder.EVENTS_B64_BEGIN_MARKER,
+                    endMarker = RemoteRestockDaemonScriptBuilder.EVENTS_B64_END_MARKER,
                 )
                 parsedEvents = decodeFilteredEvents(eventsText, afterEpochMillis)
             }
-        } else {
-            val stateText = RemoteRestockDaemonScriptBuilder.extractMarkedGzipBase64Text(
-                rawOutput = statusExec.output,
-                beginMarker = RemoteRestockDaemonScriptBuilder.STATE_B64_BEGIN_MARKER,
-                endMarker = RemoteRestockDaemonScriptBuilder.STATE_B64_END_MARKER,
-            )
-            parsedState = decodeOptionalState(stateText)
 
-            val eventsText = RemoteRestockDaemonScriptBuilder.extractMarkedGzipBase64Text(
-                rawOutput = statusExec.output,
-                beginMarker = RemoteRestockDaemonScriptBuilder.EVENTS_B64_BEGIN_MARKER,
-                endMarker = RemoteRestockDaemonScriptBuilder.EVENTS_B64_END_MARKER,
+            RemotePullResult(
+                daemonRunning = pullStatus.daemonRunning,
+                keepAliveMode = pullStatus.keepAliveMode,
+                state = parsedState,
+                events = parsedEvents,
+                localFlareSolverrReachable = pullStatus.localFlareSolverrReachable,
             )
-            parsedEvents = decodeFilteredEvents(eventsText, afterEpochMillis)
         }
-
-        RemotePullResult(
-            daemonRunning = pullStatus.daemonRunning,
-            keepAliveMode = pullStatus.keepAliveMode,
-            state = parsedState,
-            events = parsedEvents,
-            localFlareSolverrReachable = pullStatus.localFlareSolverrReachable,
-        )
     }
 
     override suspend fun probeUrlViaRemote(
@@ -319,7 +372,6 @@ class RemoteRestockSshManager(
         customOutOfStockKeyword: String,
         flareSolverr: RemoteFlareSolverrDto,
     ): Result<StockAnalysisResult> = runGatewayCall {
-        val (profile, request) = resolveRemoteTarget(serverId)
         val normalizedFs = flareSolverr.normalized()
         val payloadJson = json.encodeToString(
             RemoteProbeUrlRequestPayload(
@@ -338,25 +390,25 @@ class RemoteRestockSshManager(
             commandTimeoutMillis
         }
 
-        val exec = execCommand(
-            profile = profile,
-            request = request,
-            command = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(b64Payload),
-            timeoutMillis = effectiveTimeout,
-        )
-        if (exec.exitCode != 0) {
-            throw IllegalStateException(
-                "远端商品探测失败（exit=${exec.exitCode}）：${exec.cleanTail}",
+        withRemoteSession(serverId = serverId) { session ->
+            val exec = session.exec(
+                command = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(b64Payload),
+                timeoutMillis = effectiveTimeout,
             )
+            if (exec.exitCode != 0) {
+                throw IllegalStateException(
+                    "远端商品探测失败（exit=${exec.exitCode}）：${exec.cleanTail}",
+                )
+            }
+
+            val extractedJson = RemoteRestockDaemonScriptBuilder.extractMarkedJsonPayload(exec.output)
+                ?: RemoteRestockDaemonScriptBuilder.stripAnsi(exec.output).trim()
+                    .takeIf { it.startsWith("{") && it.endsWith("}") }
+                ?: throw IllegalStateException("远端探测未返回有效的 JSON 分析结果")
+
+            val dto = json.decodeFromString<RemoteProbeUrlResponsePayload>(extractedJson)
+            dto.toDomain(fallbackRawUrl = rawUrl, fallbackClockMillis = clockMillis())
         }
-
-        val extractedJson = RemoteRestockDaemonScriptBuilder.extractMarkedJsonPayload(exec.output)
-            ?: RemoteRestockDaemonScriptBuilder.stripAnsi(exec.output).trim()
-                .takeIf { it.startsWith("{") && it.endsWith("}") }
-            ?: throw IllegalStateException("远端探测未返回有效的 JSON 分析结果")
-
-        val dto = json.decodeFromString<RemoteProbeUrlResponsePayload>(extractedJson)
-        dto.toDomain(fallbackRawUrl = rawUrl, fallbackClockMillis = clockMillis())
     }
 
     override suspend fun sendRemoteTestPush(
@@ -367,69 +419,79 @@ class RemoteRestockSshManager(
         if (!normalized.pushChannels.hasAnyConfiguredChannel) {
             throw IllegalArgumentException("请先启用并配置至少一个推送通道（Telegram / Bark / Webhook）")
         }
-        val (profile, request) = resolveRemoteTarget(serverId)
-
-        val prepResult = execCommand(
-            profile = profile,
-            request = request,
-            command = RemoteRestockDaemonScriptBuilder.buildPrepareDirectoryScript(),
-            timeoutMillis = commandTimeoutMillis,
-        )
-        if (prepResult.exitCode != 0) {
-            throw IllegalStateException(
-                "初始化远端测试环境失败（exit=${prepResult.exitCode}）：${prepResult.cleanTail}",
-            )
-        }
 
         val scriptBytes = RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript()
             .toByteArray(StandardCharsets.UTF_8)
         val testConfigBytes = json.encodeToString(normalized).toByteArray(StandardCharsets.UTF_8)
-
-        stageRemoteFiles(
-            profile = profile,
-            request = request,
-            files = listOf(
-                RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
-                    fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
-                    payloadBytes = scriptBytes,
-                    modeOctal = "600",
-                ),
-                RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
-                    fileName = RemoteRestockDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME,
-                    payloadBytes = testConfigBytes,
-                    modeOctal = "600",
-                ),
+        val filesToStage = listOf(
+            RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
+                fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
+                payloadBytes = scriptBytes,
+                modeOctal = "600",
+            ),
+            RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
+                fileName = RemoteRestockDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME,
+                payloadBytes = testConfigBytes,
+                modeOctal = "600",
             ),
         )
 
-        val exec = execCommand(
-            profile = profile,
-            request = request,
-            command = RemoteRestockDaemonScriptBuilder.buildTestPushCommand(
-                promoteScriptTmp = true,
-                useTempConfig = true,
-            ),
-            timeoutMillis = commandTimeoutMillis,
-        )
-        val parsed = RemoteRestockDaemonScriptBuilder.parseTestPushOutput(exec.output)
-        if (exec.exitCode != 0 || parsed?.first == false) {
-            val detail = parsed?.second?.takeIf { it.isNotBlank() } ?: exec.cleanTail
-            throw IllegalStateException("远端测试推送失败：$detail")
+        withRemoteSession(serverId = serverId) { session ->
+            val exec = if (session.supportsSftp) {
+                val prepResult = session.exec(
+                    command = RemoteRestockDaemonScriptBuilder.buildPrepareDirectoryScript(),
+                    timeoutMillis = commandTimeoutMillis,
+                )
+                if (prepResult.exitCode != 0) {
+                    throw IllegalStateException(
+                        "初始化远端测试环境失败（exit=${prepResult.exitCode}）：${prepResult.cleanTail}",
+                    )
+                }
+                stageRemoteFiles(session, filesToStage)
+                session.exec(
+                    command = RemoteRestockDaemonScriptBuilder.buildTestPushCommand(
+                        promoteScriptTmp = true,
+                        useTempConfig = true,
+                    ),
+                    timeoutMillis = commandTimeoutMillis,
+                )
+            } else {
+                // Non-SFTP / PANEL_TERMINAL: run dir prep + file staging + test push in ONE
+                // single WebSocket session. Install EXIT cleanup trap before staging and switch
+                // `set +e` before running `--test-push` so push errors still clean up temp config
+                // and emit the structured __ANODE_RESTOCK_TEST_PUSH__ diagnostic marker.
+                val cleanupTrap =
+                    """trap 'rm -f "${'$'}HOME/${RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/${RemoteRestockDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME}" 2>/dev/null || true' EXIT HUP INT TERM"""
+                val stageScript = RemoteRestockDaemonScriptBuilder.buildStageFilesViaPythonScript(filesToStage)
+                val testPushScript = RemoteRestockDaemonScriptBuilder.buildTestPushCommand(
+                    promoteScriptTmp = true,
+                    useTempConfig = true,
+                )
+                session.exec(
+                    command = "$cleanupTrap\n$stageScript\nset +e\n$testPushScript",
+                    timeoutMillis = stageTimeoutMillis,
+                )
+            }
+
+            val parsed = RemoteRestockDaemonScriptBuilder.parseTestPushOutput(exec.output)
+            if (exec.exitCode != 0 || parsed?.first == false) {
+                val detail = parsed?.second?.takeIf { it.isNotBlank() } ?: exec.cleanTail
+                throw IllegalStateException("远端测试推送失败：$detail")
+            }
         }
     }
 
     override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = runGatewayCall {
-        val (profile, request) = resolveRemoteTarget(serverId)
-        val exec = execCommand(
-            profile = profile,
-            request = request,
-            command = RemoteRestockDaemonScriptBuilder.buildUninstallAndWipeScript(),
-            timeoutMillis = commandTimeoutMillis,
-        )
-        if (exec.exitCode != 0) {
-            throw IllegalStateException(
-                "卸载并擦除远端守护文件失败（exit=${exec.exitCode}）：${exec.cleanTail}",
+        withRemoteSession(serverId = serverId) { session ->
+            val exec = session.exec(
+                command = RemoteRestockDaemonScriptBuilder.buildUninstallAndWipeScript(),
+                timeoutMillis = commandTimeoutMillis,
             )
+            if (exec.exitCode != 0) {
+                throw IllegalStateException(
+                    "卸载并擦除远端守护文件失败（exit=${exec.exitCode}）：${exec.cleanTail}",
+                )
+            }
         }
     }
 
@@ -475,13 +537,221 @@ class RemoteRestockSshManager(
         return deployResult
     }
 
-    private suspend fun executeEnvironmentProbe(
+    private suspend fun <T> withRemoteSession(
+        serverId: String,
+        block: suspend (RemoteOperationSession) -> T,
+    ): T {
+        val (profile, primaryRequest) = resolveRemoteTarget(serverId)
+        return try {
+            runWithHandshakeRetry(
+                profile = profile,
+                request = primaryRequest,
+                block = block,
+            )
+        } catch (attemptEx: AttemptExecutionException) {
+            val primaryError = attemptEx.causeError
+            val canFallbackToPanel = primaryRequest.connectionMode == SshConnectionMode.DIRECT_SSH &&
+                !attemptEx.connectedOrExecuted &&
+                profile.canDirectSsh &&
+                profile.supportsPanelTerminalProtocol &&
+                panelTerminalTransport != null &&
+                isDirectSshFallbackEligible(primaryError)
+
+            if (canFallbackToPanel) {
+                val panelRequest = SshJumpHostResolver.buildConnectionRequest(
+                    vaultRepository = vaultRepository,
+                    server = profile,
+                    connectionModeOverride = SshConnectionMode.PANEL_TERMINAL,
+                )
+                try {
+                    return runWithHandshakeRetry(
+                        profile = profile,
+                        request = panelRequest,
+                        block = block,
+                    )
+                } catch (fallbackAttemptEx: AttemptExecutionException) {
+                    val fallbackError = fallbackAttemptEx.causeError
+                    if (fallbackError is CancellationException && fallbackError !is TimeoutCancellationException) {
+                        throw fallbackError
+                    }
+                    if (fallbackError is TimeoutCancellationException) {
+                        currentCoroutineContext().ensureActive()
+                    }
+                    val translatedDirect = translateFriendlySshError(
+                        throwable = primaryError,
+                        connectionMode = SshConnectionMode.DIRECT_SSH,
+                    )
+                    val translatedFallback = translateFriendlySshError(
+                        throwable = fallbackError,
+                        connectionMode = SshConnectionMode.PANEL_TERMINAL,
+                    )
+                    val directMsg = translatedDirect.message?.trim().orEmpty()
+                    val fallbackMsg = translatedFallback.message?.trim().orEmpty()
+                    throw IOException(
+                        "$directMsg；自动切换「探针终端」回退仍失败：$fallbackMsg",
+                        fallbackError,
+                    )
+                }
+            }
+            throw translateFriendlySshError(
+                throwable = primaryError,
+                connectionMode = primaryRequest.connectionMode,
+            )
+        }
+    }
+
+    private suspend fun <T> runWithHandshakeRetry(
         profile: SshServerProfile,
         request: SshConnectionRequest,
-    ): RemoteEnvProbeResult {
-        val exec = execCommand(
+        block: suspend (RemoteOperationSession) -> T,
+    ): T {
+        val retries = maxHandshakeRetries.coerceAtLeast(0)
+        var attempt = 0
+        while (true) {
+            val handshakeState = AttemptHandshakeState()
+            try {
+                return executeSingleAttempt(
+                    profile = profile,
+                    request = request,
+                    handshakeState = handshakeState,
+                    block = block,
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException && t !is TimeoutCancellationException) {
+                    throw t
+                }
+                if (t is TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                }
+                val canRetry = !handshakeState.connectedOrExecuted &&
+                    attempt < retries &&
+                    isTransientHandshakeFailure(t)
+                if (canRetry) {
+                    attempt++
+                    if (retryDelayMillis > 0L) {
+                        delay(retryDelayMillis)
+                    }
+                    continue
+                }
+                throw AttemptExecutionException(
+                    causeError = t,
+                    connectedOrExecuted = handshakeState.connectedOrExecuted,
+                )
+            }
+        }
+    }
+
+    private suspend fun <T> executeSingleAttempt(
+        profile: SshServerProfile,
+        request: SshConnectionRequest,
+        handshakeState: AttemptHandshakeState,
+        block: suspend (RemoteOperationSession) -> T,
+    ): T {
+        val isPanelTerminal = request.connectionMode == SshConnectionMode.PANEL_TERMINAL
+        if (isPanelTerminal && panelTerminalTransport == null) {
+            throw IllegalStateException(
+                "当前主机「${profile.displayName}」使用探针终端免密连接，但探针终端传输通道尚未就绪，请检查探针面板配置或为该主机补充直连 SSH 凭据",
+            )
+        }
+
+        val muxTransport = if (!isPanelTerminal) multiplexedTransport else null
+        if (muxTransport != null) {
+            val observedKeys = ArrayList<Pair<HostKeyVerificationResult, String?>>()
+            val session = withTimeout(commandTimeoutMillis) {
+                muxTransport.openMultiplexedSession(request = request) { verification, checkedServerId ->
+                    observedKeys += verification to checkedServerId
+                }
+            }
+            handshakeState.connectedOrExecuted = true
+            try {
+                for ((verification, checkedServerId) in observedKeys) {
+                    persistObservedHostKey(
+                        verification = verification,
+                        serverId = checkedServerId ?: profile.id,
+                    )
+                }
+                vaultRepository.markServerConnected(profile.id, clockMillis())
+                return block(MultiplexedRemoteOperationSession(session))
+            } finally {
+                runCatching { session.close() }
+            }
+        }
+
+        val legacySession = LegacyRemoteOperationSession(
             profile = profile,
             request = request,
+            handshakeState = handshakeState,
+        )
+        return block(legacySession)
+    }
+
+    private inner class MultiplexedRemoteOperationSession(
+        private val multiplexedSession: SshMultiplexedSession,
+    ) : RemoteOperationSession {
+
+        override val supportsSftp: Boolean = true
+
+        override suspend fun exec(command: String, timeoutMillis: Long): SshExecOutcome =
+            withTimeout(timeoutMillis) {
+                val out = StringBuilder(2048)
+                var exitCode: Int? = null
+                multiplexedSession.executeCommand(command = command).collect { event ->
+                    when (event) {
+                        is SshStreamEvent.HostKeyObserved,
+                        SshStreamEvent.Connected,
+                        -> Unit
+                        is SshStreamEvent.OutputChunk -> appendTailBounded(out, event.rawText)
+                        is SshStreamEvent.Completed -> exitCode = event.exitCode
+                    }
+                }
+                SshExecOutcome(
+                    output = out.toString(),
+                    exitCode = exitCode ?: 0,
+                )
+            }
+
+        override suspend fun <T> withSftp(
+            timeoutMillis: Long,
+            block: suspend (SshSftpClient) -> T,
+        ): T = withTimeout(timeoutMillis) {
+            multiplexedSession.withSftpClient(block)
+        }
+    }
+
+    private inner class LegacyRemoteOperationSession(
+        private val profile: SshServerProfile,
+        private val request: SshConnectionRequest,
+        private val handshakeState: AttemptHandshakeState,
+    ) : RemoteOperationSession {
+
+        override val supportsSftp: Boolean =
+            request.connectionMode == SshConnectionMode.DIRECT_SSH && sftpTransport != null
+
+        override suspend fun exec(command: String, timeoutMillis: Long): SshExecOutcome =
+            execCommandLegacy(
+                profile = profile,
+                request = request,
+                command = command,
+                timeoutMillis = timeoutMillis,
+                handshakeState = handshakeState,
+            )
+
+        override suspend fun <T> withSftp(
+            timeoutMillis: Long,
+            block: suspend (SshSftpClient) -> T,
+        ): T = withSftpClientLegacy(
+            profile = profile,
+            request = request,
+            timeoutMillis = timeoutMillis,
+            handshakeState = handshakeState,
+            block = block,
+        )
+    }
+
+    private suspend fun executeEnvironmentProbe(
+        session: RemoteOperationSession,
+    ): RemoteEnvProbeResult {
+        val exec = session.exec(
             command = RemoteRestockDaemonScriptBuilder.buildEnvironmentProbeScript(),
             timeoutMillis = commandTimeoutMillis,
         )
@@ -519,17 +789,13 @@ class RemoteRestockSshManager(
         return profile to request
     }
 
-    private fun shouldUseSftp(request: SshConnectionRequest): Boolean =
-        request.connectionMode == SshConnectionMode.DIRECT_SSH && sftpTransport != null
-
     private suspend fun stageRemoteFiles(
-        profile: SshServerProfile,
-        request: SshConnectionRequest,
+        session: RemoteOperationSession,
         files: List<RemoteRestockDaemonScriptBuilder.StagedRemoteFile>,
     ) {
         if (files.isEmpty()) return
-        if (shouldUseSftp(request)) {
-            withSftpClient(profile, request) { client ->
+        if (session.supportsSftp) {
+            session.withSftp(timeoutMillis = commandTimeoutMillis) { client ->
                 val remoteDir = resolveRemoteRestockDir(client.homeDirectory)
                 files.forEach { file ->
                     client.uploadBytes(
@@ -541,9 +807,7 @@ class RemoteRestockSshManager(
             }
         } else {
             val stageScript = RemoteRestockDaemonScriptBuilder.buildStageFilesViaPythonScript(files)
-            val stageResult = execCommand(
-                profile = profile,
-                request = request,
+            val stageResult = session.exec(
                 command = stageScript,
                 timeoutMillis = stageTimeoutMillis,
             )
@@ -581,11 +845,12 @@ class RemoteRestockSshManager(
             .toList()
     }
 
-    private suspend fun execCommand(
+    private suspend fun execCommandLegacy(
         profile: SshServerProfile,
         request: SshConnectionRequest,
         command: String,
         timeoutMillis: Long,
+        handshakeState: AttemptHandshakeState,
     ): SshExecOutcome {
         val isPanelTerminal = request.connectionMode == SshConnectionMode.PANEL_TERMINAL
         val transport = if (isPanelTerminal) {
@@ -612,15 +877,18 @@ class RemoteRestockSshManager(
                         }
                     }
                     SshStreamEvent.Connected -> {
+                        handshakeState.connectedOrExecuted = true
                         if (!connectedRecorded) {
                             connectedRecorded = true
                             vaultRepository.markServerConnected(profile.id, clockMillis())
                         }
                     }
                     is SshStreamEvent.OutputChunk -> {
+                        handshakeState.connectedOrExecuted = true
                         appendTailBounded(out, event.rawText)
                     }
                     is SshStreamEvent.Completed -> {
+                        handshakeState.connectedOrExecuted = true
                         exitCode = event.exitCode
                     }
                 }
@@ -633,19 +901,22 @@ class RemoteRestockSshManager(
         }
     }
 
-    private suspend fun <T> withSftpClient(
+    private suspend fun <T> withSftpClientLegacy(
         profile: SshServerProfile,
         request: SshConnectionRequest,
+        timeoutMillis: Long,
+        handshakeState: AttemptHandshakeState,
         block: suspend (SshSftpClient) -> T,
     ): T {
         val transport = sftpTransport
             ?: throw IllegalStateException("当前 SSH 传输层不支持 SFTP 文件同步")
         val observedKeys = ArrayList<Pair<HostKeyVerificationResult, String?>>()
-        val client = withTimeout(commandTimeoutMillis) {
+        val client = withTimeout(timeoutMillis) {
             transport.openSftpSession(request = request) { verification, checkedServerId ->
                 observedKeys += verification to checkedServerId
             }
         }
+        handshakeState.connectedOrExecuted = true
         try {
             for ((verification, checkedServerId) in observedKeys) {
                 persistObservedHostKey(
@@ -654,7 +925,7 @@ class RemoteRestockSshManager(
                 )
             }
             vaultRepository.markServerConnected(profile.id, clockMillis())
-            return withTimeout(commandTimeoutMillis) {
+            return withTimeout(timeoutMillis) {
                 block(client)
             }
         } finally {
@@ -703,7 +974,7 @@ class RemoteRestockSshManager(
             Result.success(block())
         } catch (tce: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Result.failure(tce)
+            Result.failure(translateFriendlySshError(tce))
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -771,8 +1042,232 @@ class RemoteRestockSshManager(
         const val DEFAULT_COMMAND_TIMEOUT_MILLIS: Long = 35_000L
         const val DEFAULT_STAGE_TIMEOUT_MILLIS: Long = 90_000L
         const val FLARESOLVERR_DEPLOY_TIMEOUT_MILLIS: Long = 180_000L
+        const val DEFAULT_MAX_HANDSHAKE_RETRIES: Int = 1
+        const val DEFAULT_HANDSHAKE_RETRY_DELAY_MILLIS: Long = 1_200L
         private const val MAX_REMOTE_STATE_BYTES: Long = 1024L * 1024L
         internal const val MAX_CAPTURED_OUTPUT_CHARS: Int = 3 * 1024 * 1024
+        private val CJK_CHAR_REGEX = Regex("""[\u4E00-\u9FFF]""")
+
+        private fun collectCauseChain(root: Throwable): List<Throwable> {
+            val result = ArrayList<Throwable>(4)
+            val seen = HashSet<Throwable>(4)
+            var current: Throwable? = root
+            var depth = 0
+            while (current != null && depth < 8 && seen.add(current)) {
+                result.add(current)
+                current = current.cause
+                depth++
+            }
+            return result
+        }
+
+        private fun isNonRetryableSecurityOrAuthError(throwable: Throwable): Boolean {
+            val chain = collectCauseChain(throwable)
+            if (chain.any {
+                    it is SshHostKeyMismatchException ||
+                        it is SshJumpHostCycleException ||
+                        it is IllegalArgumentException ||
+                        it is UnsupportedOperationException
+                }
+            ) {
+                return true
+            }
+            if (throwable is CancellationException && throwable !is TimeoutCancellationException) {
+                return true
+            }
+            val combined = chain.mapNotNull { it.message }.joinToString(" | ")
+            return combined.contains("Auth fail", ignoreCase = true) ||
+                combined.contains("Auth cancel", ignoreCase = true) ||
+                combined.contains("USERAUTH fail", ignoreCase = true) ||
+                combined.contains("authentication fail", ignoreCase = true) ||
+                combined.contains("invalid privatekey", ignoreCase = true) ||
+                combined.contains("SSH 认证失败") ||
+                combined.contains("SSH 登录认证失败")
+        }
+
+        /**
+         * Returns `true` ONLY for transient pre-authentication TCP/SSH handshake drops that are
+         * safe to retry once (e.g. `SocketTimeoutException`, `"Read timed out"`,
+         * `"connection is closed by foreign host"`, `"Connection reset"`, `"Broken pipe"`,
+         * `"EOFException"`). Never matches host-key mismatches, auth failures, or cancellations.
+         */
+        internal fun isTransientHandshakeFailure(throwable: Throwable): Boolean {
+            if (throwable is CancellationException) return false
+            if (isNonRetryableSecurityOrAuthError(throwable)) return false
+            val chain = collectCauseChain(throwable)
+            if (chain.any { it is SocketTimeoutException || it is EOFException }) {
+                return true
+            }
+            val combined = chain.mapNotNull { it.message }.joinToString(" | ")
+            return combined.contains("Read timed out", ignoreCase = true) ||
+                combined.contains("connect timed out", ignoreCase = true) ||
+                combined.contains("connection is closed by foreign host", ignoreCase = true) ||
+                combined.contains("Connection reset", ignoreCase = true) ||
+                combined.contains("ECONNRESET", ignoreCase = true) ||
+                combined.contains("Broken pipe", ignoreCase = true) ||
+                combined.contains("connection abort", ignoreCase = true) ||
+                combined.contains("ECONNABORTED", ignoreCase = true) ||
+                combined.contains("EOFException", ignoreCase = true) ||
+                combined.contains("End of IO Stream Read", ignoreCase = true) ||
+                (combined.contains("Session.connect", ignoreCase = true) &&
+                    (combined.contains("timed out", ignoreCase = true) ||
+                        combined.contains("timeout", ignoreCase = true) ||
+                        combined.contains("closed", ignoreCase = true) ||
+                        combined.contains("reset", ignoreCase = true)))
+        }
+
+        /**
+         * Returns `true` when a `DIRECT_SSH` pre-connect / handshake failure indicates port 22 or
+         * the TCP tunnel is blocked/unreachable and automatic fallback to `PANEL_TERMINAL`
+         * (HTTPS/WSS 443) is safe. Never falls back on host-key mismatches or auth failures.
+         */
+        internal fun isDirectSshFallbackEligible(throwable: Throwable): Boolean {
+            if (throwable is CancellationException && throwable !is TimeoutCancellationException) {
+                return false
+            }
+            if (isNonRetryableSecurityOrAuthError(throwable)) return false
+            if (throwable is TimeoutCancellationException) return true
+            if (isTransientHandshakeFailure(throwable)) return true
+
+            val chain = collectCauseChain(throwable)
+            if (chain.any {
+                    it is ConnectException ||
+                        it is NoRouteToHostException ||
+                        it is PortUnreachableException ||
+                        it is SocketException
+                }
+            ) {
+                return true
+            }
+            val combined = chain.mapNotNull { it.message }.joinToString(" | ")
+            return combined.contains("Connection refused", ignoreCase = true) ||
+                combined.contains("ECONNREFUSED", ignoreCase = true) ||
+                combined.contains("No route to host", ignoreCase = true) ||
+                combined.contains("Network is unreachable", ignoreCase = true) ||
+                combined.contains("Host is unreachable", ignoreCase = true) ||
+                combined.contains("ENETUNREACH", ignoreCase = true) ||
+                combined.contains("EHOSTUNREACH", ignoreCase = true)
+        }
+
+        /**
+         * Translates raw JSch / JVM socket exceptions into clear, actionable Chinese diagnostics
+         * while preserving a concise raw error tail. Domain exceptions (e.g.
+         * [SshHostKeyMismatchException], [SshJumpHostConnectionException], already-localized errors)
+         * are returned unchanged.
+         */
+        internal fun translateFriendlySshError(
+            throwable: Throwable,
+            connectionMode: SshConnectionMode = SshConnectionMode.DIRECT_SSH,
+        ): Throwable {
+            if (throwable is CancellationException && throwable !is TimeoutCancellationException) {
+                return throwable
+            }
+            if (throwable is SshHostKeyMismatchException ||
+                throwable is SshJumpHostConnectionException ||
+                throwable is SshJumpHostCycleException ||
+                throwable is SshSftpException ||
+                throwable is IllegalArgumentException
+            ) {
+                return throwable
+            }
+
+            val topMessage = throwable.message?.trim().orEmpty()
+            val chain = collectCauseChain(throwable)
+            val combined = chain.mapNotNull { it.message?.trim()?.takeIf(String::isNotEmpty) }
+                .joinToString(" | ")
+            val hasRawTransportPrefix = combined.contains("Session.connect", ignoreCase = true) ||
+                combined.contains("JSchException", ignoreCase = true) ||
+                combined.contains("SocketTimeoutException", ignoreCase = true) ||
+                combined.contains("connection is closed by foreign host", ignoreCase = true)
+
+            if (throwable is IllegalStateException &&
+                CJK_CHAR_REGEX.containsMatchIn(topMessage) &&
+                !hasRawTransportPrefix
+            ) {
+                return throwable
+            }
+
+            val briefRaw = topMessage
+                .ifBlank { throwable.javaClass.simpleName }
+                .replace(Regex("""\s+"""), " ")
+                .take(120)
+
+            val isPanel = connectionMode == SshConnectionMode.PANEL_TERMINAL
+            val friendlyPrefix = when {
+                !isPanel && (
+                    combined.contains("Auth fail", ignoreCase = true) ||
+                        combined.contains("Auth cancel", ignoreCase = true) ||
+                        combined.contains("USERAUTH fail", ignoreCase = true) ||
+                        combined.contains("authentication fail", ignoreCase = true)
+                    ) ->
+                    "SSH 登录认证失败，请在轻量 SSH 保险库核对用户名、密码或私钥"
+
+                !isPanel && (
+                    combined.contains("invalid privatekey", ignoreCase = true) ||
+                        combined.contains("failed to decrypt", ignoreCase = true)
+                    ) ->
+                    "SSH 私钥格式无效或私钥口令错误，请在轻量 SSH 保险库核对私钥配置"
+
+                combined.contains("connection is closed by foreign host", ignoreCase = true) ->
+                    if (isPanel) {
+                        "探针终端连接被远端中断，请检查探针面板与节点在线状态后重试"
+                    } else {
+                        "SSH 握手被远端中断（可能触发了服务器 sshd 并发/防爆破限制，或手机 VPN 代理节点拦截了 22 端口；建议将 VPS IP 加入 VPN 直连规则或切换为「探针终端」）"
+                    }
+
+                chain.any { it is SocketTimeoutException } ||
+                    throwable is TimeoutCancellationException ||
+                    combined.contains("Read timed out", ignoreCase = true) ||
+                    combined.contains("connect timed out", ignoreCase = true) ||
+                    combined.contains("SocketTimeoutException", ignoreCase = true) ||
+                    (combined.contains("Session.connect", ignoreCase = true) &&
+                        (combined.contains("timed out", ignoreCase = true) ||
+                            combined.contains("timeout", ignoreCase = true))) ->
+                    if (isPanel) {
+                        "探针终端连接超时，请检查探针面板与目标节点网络连通性后重试"
+                    } else {
+                        "SSH 连接握手超时（请检查服务器端口连通性；若开启了手机 VPN 建议将 VPS IP 设为直连，或切换为「探针终端」）"
+                    }
+
+                chain.any { it is ConnectException } ||
+                    combined.contains("Connection refused", ignoreCase = true) ||
+                    combined.contains("ECONNREFUSED", ignoreCase = true) ->
+                    if (isPanel) {
+                        "探针面板连接被拒绝，请确认面板服务在线"
+                    } else {
+                        "SSH 连接被拒绝，请确认服务器 SSH 端口是否正确且 sshd 服务在线"
+                    }
+
+                chain.any { it is EOFException } ||
+                    combined.contains("Connection reset", ignoreCase = true) ||
+                    combined.contains("ECONNRESET", ignoreCase = true) ||
+                    combined.contains("Broken pipe", ignoreCase = true) ||
+                    combined.contains("connection abort", ignoreCase = true) ||
+                    combined.contains("ECONNABORTED", ignoreCase = true) ||
+                    combined.contains("EOFException", ignoreCase = true) ||
+                    combined.contains("End of IO Stream Read", ignoreCase = true) ->
+                    if (isPanel) {
+                        "探针终端连接被重置或中断，请稍后重试或检查探针面板状态"
+                    } else {
+                        "SSH 握手连接被重置或中断（可能受网络波动、服务器 sshd 并发限制或手机 VPN 22 端口代理影响；建议将 VPS IP 设为 VPN 直连或切换为「探针终端」）"
+                    }
+
+                chain.any { it is UnknownHostException } ||
+                    combined.contains("UnknownHostException", ignoreCase = true) ||
+                    combined.contains("Unable to resolve host", ignoreCase = true) ->
+                    "无法解析服务器域名，请检查主机地址拼写或 DNS 设置"
+
+                chain.any { it is NoRouteToHostException || it is PortUnreachableException } ||
+                    combined.contains("No route to host", ignoreCase = true) ||
+                    combined.contains("Network is unreachable", ignoreCase = true) ||
+                    combined.contains("Host is unreachable", ignoreCase = true) ->
+                    "无法连接至目标服务器网络，请检查网络状态或手机 VPN 分流规则"
+
+                else -> null
+            } ?: return throwable
+
+            return IOException("$friendlyPrefix（原始错误：$briefRaw）", throwable)
+        }
 
         internal fun appendTailBounded(
             buffer: StringBuilder,

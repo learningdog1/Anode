@@ -33,6 +33,8 @@ import com.nodeseek.app.domain.restock.StockAnalysisResult
 import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshServerProfile
 import com.nodeseek.app.domain.ssh.SshVaultRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +48,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 @Immutable
 data class RestockMonitorUiState(
@@ -106,6 +109,8 @@ class RestockMonitorViewModel(
     )
 
     private val _wizardDraft = MutableStateFlow(WizardDraftState())
+    private val probeGeneration = AtomicLong(0L)
+    private var activeProbeJob: Job? = null
 
     private val fallbackCoordinatorStateFlow = MutableStateFlow(RemoteRestockCoordinatorState())
     private val fallbackSshServersFlow = MutableStateFlow<List<SshServerProfile>>(emptyList())
@@ -359,6 +364,44 @@ class RestockMonitorViewModel(
         }
     }
 
+    fun setCloudServerConnectionMode(
+        serverId: String,
+        mode: SshConnectionMode,
+    ) {
+        val vault = sshVaultRepository
+        if (vault == null) {
+            _snackbarChannel.trySend("SSH 保险库尚未就绪")
+            return
+        }
+        val targetServer = sshServersFlow.value.firstOrNull { it.id == serverId } ?: return
+        if (!targetServer.canDirectSsh || !targetServer.supportsPanelTerminalProtocol) return
+        if (targetServer.resolvedRemoteExecutionMode == mode) return
+
+        viewModelScope.launch {
+            try {
+                vault.updateServerConnectionMode(serverId = serverId, mode = mode)
+                _wizardDraft.update { draft ->
+                    draft.copy(
+                        selectedServerId = serverId,
+                        envProbesByServerId = draft.envProbesByServerId - serverId,
+                        remoteTestPushFeedback = null,
+                        remoteTestPushSuccess = null,
+                        operationError = null,
+                    )
+                }
+                if (remoteCoordinator != null) {
+                    launchCloudServerProbe(serverId)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Throwable) {
+                val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "切换连接方式失败"
+                _wizardDraft.update { it.copy(operationError = detail) }
+                _snackbarChannel.trySend("切换连接方式失败：$detail")
+            }
+        }
+    }
+
     fun probeSelectedCloudServer() {
         val coordinator = remoteCoordinator
         if (coordinator == null) {
@@ -370,7 +413,14 @@ class RestockMonitorViewModel(
             _wizardDraft.update { it.copy(operationError = "请先选择一台托管 VPS") }
             return
         }
-        viewModelScope.launch {
+        launchCloudServerProbe(serverId)
+    }
+
+    private fun launchCloudServerProbe(serverId: String) {
+        val coordinator = remoteCoordinator ?: return
+        val generation = probeGeneration.incrementAndGet()
+        activeProbeJob?.cancel()
+        activeProbeJob = viewModelScope.launch {
             _wizardDraft.update {
                 it.copy(
                     isProbingServer = true,
@@ -379,6 +429,7 @@ class RestockMonitorViewModel(
             }
             try {
                 val result = coordinator.probeEnvironment(serverId)
+                if (probeGeneration.get() != generation) return@launch
                 result.fold(
                     onSuccess = { probe ->
                         val uiModel = probe.toUiModel(probedAtEpochMillis = clockMillis())
@@ -402,7 +453,9 @@ class RestockMonitorViewModel(
                     },
                 )
             } finally {
-                _wizardDraft.update { it.copy(isProbingServer = false) }
+                if (probeGeneration.get() == generation) {
+                    _wizardDraft.update { it.copy(isProbingServer = false) }
+                }
             }
         }
     }

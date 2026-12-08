@@ -411,6 +411,7 @@ fun RemoteRestockWizardBottomSheet(
     onMigrateToServer: (targetServerId: String) -> Unit,
     onUnbindAndWipeRemote: () -> Unit,
     modifier: Modifier = Modifier,
+    onSwitchServerConnectionMode: (serverId: String, mode: SshConnectionMode) -> Unit = { _, _ -> },
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val ext = NodePulseThemeTokens.extendedColors
@@ -459,6 +460,7 @@ fun RemoteRestockWizardBottomSheet(
                 onSelectServer = onSelectServer,
                 onProbeSelectedServer = onProbeSelectedServer,
                 onOpenLiteSshVault = onOpenLiteSshVault,
+                onSwitchServerConnectionMode = onSwitchServerConnectionMode,
             )
 
             PulseGradientDivider()
@@ -586,6 +588,7 @@ private fun HostSelectionAndProbeSection(
     onSelectServer: (String) -> Unit,
     onProbeSelectedServer: () -> Unit,
     onOpenLiteSshVault: (String?) -> Unit,
+    onSwitchServerConnectionMode: (String, SshConnectionMode) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         PulseSectionHeader(
@@ -621,8 +624,12 @@ private fun HostSelectionAndProbeSection(
                         server = server,
                         isSelected = server.id == state.selectedServerId,
                         isCurrentHosted = state.isAlreadyHosted && server.id == state.hostedServerId,
+                        isSwitchingDisabled = state.isProbingServer || state.isSubmittingDeploy,
                         onSelect = { onSelectServer(server.id) },
                         onCompleteCredentials = { onOpenLiteSshVault(server.id) },
+                        onSwitchConnectionMode = { mode ->
+                            onSwitchServerConnectionMode(server.id, mode)
+                        },
                     )
                 }
             }
@@ -635,6 +642,9 @@ private fun HostSelectionAndProbeSection(
                 isProbing = state.isProbingServer,
                 probe = state.envProbe,
                 onProbeClick = onProbeSelectedServer,
+                onSwitchConnectionMode = { mode ->
+                    onSwitchServerConnectionMode(selected.id, mode)
+                },
             )
         }
     }
@@ -696,13 +706,16 @@ private fun VpsHostSelectionRow(
     server: SshServerProfile,
     isSelected: Boolean,
     isCurrentHosted: Boolean,
+    isSwitchingDisabled: Boolean,
     onSelect: () -> Unit,
     onCompleteCredentials: () -> Unit,
+    onSwitchConnectionMode: (SshConnectionMode) -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val shape = PulseArchitecturalShapes.EditorialCard
     val canExec = server.canRemoteExecute
     val execMode = server.resolvedRemoteExecutionMode
+    val isDualModeCapable = server.canDirectSsh && server.supportsPanelTerminalProtocol
     val borderColor = when {
         isSelected && canExec -> MaterialTheme.colorScheme.primary
         else -> ext.cardBorder
@@ -778,7 +791,7 @@ private fun VpsHostSelectionRow(
                     )
                 }
                 val probeLabel = server.probePanelShortLabel
-                if (probeLabel != null && (execMode == SshConnectionMode.PANEL_TERMINAL || !canExec)) {
+                if (probeLabel != null && (execMode == SshConnectionMode.PANEL_TERMINAL || isDualModeCapable || !canExec)) {
                     PulseAccentPill(
                         text = probeLabel,
                         containerColor = if (canExec) {
@@ -828,6 +841,49 @@ private fun VpsHostSelectionRow(
                 }
             }
 
+            if (isSelected && isDualModeCapable) {
+                FlowRow(
+                    modifier = Modifier.padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "连接方式：",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    FilterChip(
+                        selected = execMode == SshConnectionMode.DIRECT_SSH,
+                        enabled = !isSwitchingDisabled,
+                        onClick = { onSwitchConnectionMode(SshConnectionMode.DIRECT_SSH) },
+                        label = {
+                            Text(
+                                text = SshConnectionMode.DIRECT_SSH.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        },
+                    )
+                    FilterChip(
+                        selected = execMode == SshConnectionMode.PANEL_TERMINAL,
+                        enabled = !isSwitchingDisabled,
+                        onClick = { onSwitchConnectionMode(SshConnectionMode.PANEL_TERMINAL) },
+                        label = {
+                            Text(
+                                text = SshConnectionMode.PANEL_TERMINAL.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        },
+                    )
+                }
+            }
+
             if (!canExec) {
                 Text(
                     text = if (server.isProbeSynced) {
@@ -866,8 +922,11 @@ private fun RemoteEnvironmentProbeCard(
     isProbing: Boolean,
     probe: RemoteEnvProbeUiModel?,
     onProbeClick: () -> Unit,
+    onSwitchConnectionMode: (SshConnectionMode) -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
+    val isDualModeCapable = server.canDirectSsh && server.supportsPanelTerminalProtocol
+    val execMode = server.resolvedRemoteExecutionMode
 
     Column(
         modifier = Modifier
@@ -938,6 +997,33 @@ private fun RemoteEnvironmentProbeCard(
         if (probe != null) {
             if (!probe.probeError.isNullOrBlank()) {
                 WizardErrorBanner(message = probe.probeError)
+                if (isDualModeCapable) {
+                    val alternateMode = if (execMode == SshConnectionMode.DIRECT_SSH) {
+                        SshConnectionMode.PANEL_TERMINAL
+                    } else {
+                        SshConnectionMode.DIRECT_SSH
+                    }
+                    FilledTonalButton(
+                        onClick = { onSwitchConnectionMode(alternateMode) },
+                        enabled = !isProbing,
+                        shape = PulseArchitecturalShapes.SmallChip,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SwapHoriz,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "切换为「${alternateMode.label}」并重新预检",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
             } else {
                 PulseGradientDivider(color = ext.cardBorder.copy(alpha = 0.6f))
                 Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {

@@ -40,6 +40,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -452,6 +453,182 @@ class JschSftpClientAndDrawerTest {
         assertTrue("delfwd:bastion.example.com:45678" in events)
         assertTrue("disconnect:bastion.example.com" in events)
         assertFalse(events.any { it.startsWith("openSftp:") })
+    }
+
+    @Test
+    fun `JSchSshTransport openMultiplexedSession reuses single session across exec and SFTP with ProxyJump reverse teardown`() = runBlocking {
+        val events = mutableListOf<String>()
+        var createCount = 0
+        var targetConnectCount = 0
+        var bastionConnectCount = 0
+        var execChannelSeq = 0
+        var sftpChannelSeq = 0
+        val createdSftpChannels = mutableListOf<FakeManagedSftpChannel>()
+
+        val connector = SshSessionConnector { spec: SshHopEndpointSpec ->
+            createCount++
+            object : ManagedSshSession {
+                override val lastTunnelError: String? = null
+                override fun connect(connectTimeoutMillis: Int): HostKeyVerificationResult {
+                    events += "connect:${spec.logicalHost}:${spec.connectHost}:${spec.connectPort}"
+                    if (spec.logicalHost == "10.10.0.5") targetConnectCount++ else bastionConnectCount++
+                    if (spec.expectedHostKeyFingerprint != null &&
+                        spec.expectedHostKeyFingerprint != "SHA256:good" &&
+                        !spec.allowHostKeyMismatchOverride
+                    ) {
+                        throw SshHostKeyMismatchException(
+                            expectedFingerprint = spec.expectedHostKeyFingerprint,
+                            actualHostKey = HostKeyInfo(spec.logicalHost, spec.logicalPort, "ssh-ed25519", "SHA256:good"),
+                            serverId = spec.serverId,
+                            serverAlias = spec.displayLabel,
+                        )
+                    }
+                    return HostKeyVerificationResult.FirstUseTrust(
+                        HostKeyInfo(spec.logicalHost, spec.logicalPort, "ssh-ed25519", "SHA256:good"),
+                    )
+                }
+
+                override fun setPortForwardingL(
+                    bindAddress: String,
+                    localPort: Int,
+                    targetHost: String,
+                    targetPort: Int,
+                    connectTimeoutMillis: Int,
+                ): Int {
+                    events += "fwd:${spec.logicalHost}->$targetHost:$targetPort"
+                    return 46789
+                }
+
+                override fun delPortForwardingL(bindAddress: String, localPort: Int) {
+                    events += "delfwd:${spec.logicalHost}:$localPort"
+                }
+
+                override fun openExecChannel(): ManagedExecChannel {
+                    val id = ++execChannelSeq
+                    events += "openExec#$id:${spec.logicalHost}"
+                    var cmdText = ""
+                    return object : ManagedExecChannel {
+                        override val inputStream: InputStream
+                            get() = ByteArrayInputStream("out#$id:$cmdText\n".toByteArray(StandardCharsets.UTF_8))
+                        override val isClosed: Boolean = true
+                        override val exitStatus: Int = 0
+                        override fun setCommand(command: String) {
+                            cmdText = command
+                        }
+                        override fun connect(connectTimeoutMillis: Int) {
+                            events += "connectExec#$id"
+                        }
+                        override fun disconnect() {
+                            events += "disconnectExec#$id"
+                        }
+                    }
+                }
+
+                override fun openSftpChannel(): ManagedSftpChannel {
+                    val id = ++sftpChannelSeq
+                    events += "openSftp#$id:${spec.logicalHost}"
+                    val ch = FakeManagedSftpChannel("/home/ops")
+                    createdSftpChannels += ch
+                    return object : ManagedSftpChannel by ch {
+                        override fun connect(connectTimeoutMillis: Int) {
+                            events += "connectSftp#$id"
+                            ch.connect(connectTimeoutMillis)
+                        }
+                        override fun disconnect() {
+                            events += "disconnectSftp#$id"
+                            ch.disconnect()
+                        }
+                    }
+                }
+
+                override fun disconnect() {
+                    events += "disconnectSession:${spec.logicalHost}"
+                }
+            }
+        }
+
+        val transport = JSchSshTransport(
+            ioDispatcher = Dispatchers.Unconfined,
+            vaultRepository = null,
+            sessionConnector = connector,
+        )
+        val req = SshConnectionRequest(
+            serverId = "target",
+            alias = "Target",
+            host = "10.10.0.5",
+            port = 22,
+            username = "ops",
+            secret = "pw",
+            jumpHosts = listOf(
+                com.nodeseek.app.domain.ssh.SshJumpHop(
+                    serverId = "bastion",
+                    alias = "Bastion",
+                    host = "bastion.example.com",
+                    port = 22,
+                    username = "jump",
+                    secret = "pw",
+                ),
+            ),
+        )
+
+        val observed = mutableListOf<String?>()
+        val session = transport.openMultiplexedSession(req) { _, id -> observed += id }
+        assertEquals(listOf("bastion", "target"), observed)
+        assertEquals(2, createCount)
+        assertEquals(1, bastionConnectCount)
+        assertEquals(1, targetConnectCount)
+
+        // 1. First exec command on open session -> disconnects ONLY exec channel #1
+        val ev1 = session.executeCommand("echo step1").toList()
+        val out1 = ev1.filterIsInstance<SshStreamEvent.OutputChunk>().joinToString("") { it.rawText }
+        assertEquals("out#1:echo step1\n", out1)
+        assertEquals(0, ev1.filterIsInstance<SshStreamEvent.Completed>().single().exitCode)
+        assertTrue("disconnectExec#1" in events)
+        assertFalse(events.any { it.startsWith("disconnectSession:") })
+
+        // 2. SFTP upload on SAME open session -> disconnects ONLY sftp channel #1
+        val uploadedBytes = session.withSftpClient { client ->
+            assertEquals("/home/ops", client.homeDirectory)
+            client.uploadBytes("/home/ops/.config.json.tmp", "{\"ok\":true}".toByteArray())
+        }
+        assertEquals(11L, uploadedBytes)
+        assertEquals("{\"ok\":true}", String(createdSftpChannels.single().files.getValue("/home/ops/.config.json.tmp")))
+        assertTrue("disconnectSftp#1" in events)
+        assertFalse(events.any { it.startsWith("disconnectSession:") })
+
+        // 3. Second exec command on SAME open session -> STILL 1 connect total!
+        val ev2 = session.executeCommand("echo step2").toList()
+        val out2 = ev2.filterIsInstance<SshStreamEvent.OutputChunk>().joinToString("") { it.rawText }
+        assertEquals("out#2:echo step2\n", out2)
+        assertEquals(1, bastionConnectCount)
+        assertEquals(1, targetConnectCount)
+        assertEquals(2, createCount)
+        assertTrue("disconnectExec#2" in events)
+        assertFalse(events.any { it.startsWith("disconnectSession:") })
+
+        // 4. Close session (idempotent) -> tears down target then jump delForward -> jump disconnect
+        session.close()
+        session.close()
+
+        val targetDisconnectIdx = events.indexOf("disconnectSession:10.10.0.5")
+        val delFwdIdx = events.indexOf("delfwd:bastion.example.com:46789")
+        val jumpDisconnectIdx = events.indexOf("disconnectSession:bastion.example.com")
+        assertTrue(targetDisconnectIdx in 0 until delFwdIdx)
+        assertTrue(delFwdIdx < jumpDisconnectIdx)
+        assertEquals(1, events.count { it == "disconnectSession:10.10.0.5" })
+        assertEquals(1, events.count { it == "disconnectSession:bastion.example.com" })
+
+        // 5. Host-key mismatch during openMultiplexedSession tears down bastion hop cleanly
+        events.clear()
+        var threwMismatch = false
+        try {
+            transport.openMultiplexedSession(req.copy(expectedHostKeyFingerprint = "SHA256:wrong"))
+        } catch (_: SshHostKeyMismatchException) {
+            threwMismatch = true
+        }
+        assertTrue(threwMismatch)
+        assertTrue("delfwd:bastion.example.com:46789" in events)
+        assertTrue("disconnectSession:bastion.example.com" in events)
     }
 
     @Test

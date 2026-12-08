@@ -146,6 +146,22 @@ class RestockMonitorViewModelCloudHostingTest {
         ) = Unit
 
         override suspend fun markServerConnected(serverId: String, timestampMillis: Long) = Unit
+
+        override suspend fun updateServerConnectionMode(
+            serverId: String,
+            mode: SshConnectionMode,
+        ) {
+            _serversFlow.update { list ->
+                list.map { profile ->
+                    if (profile.id == serverId && profile.isProbeSynced) {
+                        profile.copy(connectionMode = mode)
+                    } else {
+                        profile
+                    }
+                }
+            }
+        }
+
         override suspend fun saveCustomPreset(preset: CustomSshPreset): CustomSshPreset = preset
         override suspend fun deleteCustomPreset(presetId: String) = Unit
         override suspend fun saveRunRecord(record: SshExecutionRecord) = Unit
@@ -774,6 +790,93 @@ class RestockMonitorViewModelCloudHostingTest {
             assertTrue(v1Readiness.isReady)
 
             bannerJob.cancel()
+            wizardJob.cancel()
+        }
+
+    @Test
+    fun `setCloudServerConnectionMode switches dual-capable host mode, clears stale probe error, and auto re-probes`() =
+        runTest(testDispatcher) {
+            val dualHost = SshServerProfile(
+                id = "srv-dual-neburst",
+                alias = "neburst",
+                host = "203.0.113.88",
+                port = 22,
+                username = "root",
+                authMethod = SshAuthMethod.PASSWORD,
+                encryptedSecret = "enc-pass",
+                probePanelId = "p-nz1",
+                probePanelName = "NezhaV1",
+                probePanelType = "NEZHA_V1",
+                probeServerId = "15",
+                connectionMode = SshConnectionMode.DIRECT_SSH,
+            )
+            val directOnlyHost = SshServerProfile(
+                id = "srv-direct-only",
+                alias = "DirectOnly",
+                host = "203.0.113.89",
+                port = 22,
+                username = "root",
+                authMethod = SshAuthMethod.PASSWORD,
+                encryptedSecret = "enc-pass",
+            )
+
+            val h = createHarness(
+                testScope = this,
+                initialServers = listOf(dualHost, directOnlyHost),
+            )
+            val wizardJob = backgroundScope.launch { h.viewModel.wizardUiState.collect {} }
+            advanceUntilIdle()
+
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            assertEquals("srv-dual-neburst", h.viewModel.wizardUiState.value.selectedServerId)
+            assertEquals(
+                SshConnectionMode.DIRECT_SSH,
+                h.viewModel.wizardUiState.value.selectedServer?.resolvedRemoteExecutionMode,
+            )
+
+            // 1. Initial probe fails under DIRECT_SSH (e.g. VPN blocked port 22)
+            h.gateway.envProbeResult = Result.failure(IOException("SSH 连接握手超时"))
+            h.viewModel.probeSelectedCloudServer()
+            advanceUntilIdle()
+            assertEquals(
+                "SSH 连接握手超时",
+                h.viewModel.wizardUiState.value.envProbe?.probeError,
+            )
+
+            // 2. User switches to PANEL_TERMINAL inside wizard -> vault updated, error cleared, auto re-probe succeeds!
+            h.gateway.envProbeResult = Result.success(
+                RemoteEnvProbeResult(
+                    python3Available = true,
+                    pythonVersion = "3.12.3",
+                    isRoot = true,
+                    hasSystemd = true,
+                    hasCrontab = true,
+                    totalMemoryMb = 2048L,
+                    availableMemoryMb = 1600L,
+                    isDaemonRunning = false,
+                    keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                ),
+            )
+            h.viewModel.setCloudServerConnectionMode("srv-dual-neburst", SshConnectionMode.PANEL_TERMINAL)
+            advanceUntilIdle()
+
+            val updatedWizard = h.viewModel.wizardUiState.value
+            assertEquals(
+                SshConnectionMode.PANEL_TERMINAL,
+                updatedWizard.selectedServer?.resolvedRemoteExecutionMode,
+            )
+            assertEquals(null, updatedWizard.envProbe?.probeError)
+            assertTrue(updatedWizard.envProbe?.python3Available == true)
+            assertEquals("3.12.3", updatedWizard.envProbe?.python3Version)
+
+            // 3. Direct-only host ignores mode switch to PANEL_TERMINAL cleanly
+            h.viewModel.setCloudServerConnectionMode("srv-direct-only", SshConnectionMode.PANEL_TERMINAL)
+            advanceUntilIdle()
+            val directOnlyAfter = h.viewModel.wizardUiState.value.availableServers
+                .first { it.id == "srv-direct-only" }
+            assertEquals(SshConnectionMode.DIRECT_SSH, directOnlyAfter.resolvedRemoteExecutionMode)
+
             wizardJob.cancel()
         }
 }

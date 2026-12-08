@@ -508,6 +508,7 @@ fun RestockMonitorScreen(
             onDismiss = viewModel::dismissCloudWizard,
             onSelectServer = viewModel::selectCloudServer,
             onProbeSelectedServer = viewModel::probeSelectedCloudServer,
+            onSwitchServerConnectionMode = viewModel::setCloudServerConnectionMode,
             onOpenLiteSshVault = { serverIdToEdit ->
                 viewModel.dismissCloudWizard()
                 onOpenLiteSshVault?.invoke(serverIdToEdit)

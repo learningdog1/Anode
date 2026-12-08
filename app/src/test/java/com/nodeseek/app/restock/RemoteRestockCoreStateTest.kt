@@ -53,12 +53,18 @@ import com.nodeseek.app.domain.ssh.SshServerDraft
 import com.nodeseek.app.domain.ssh.SshServerProfile
 import com.nodeseek.app.domain.ssh.SshVaultRepository
 import com.nodeseek.app.data.valuation.FxRatesState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -1206,5 +1212,214 @@ class RemoteRestockCoreStateTest {
         assertFalse(afterUninstall.enabled)
         assertNull(afterUninstall.hostedServerId)
         assertEquals(CloudHostHealthState.UNCONFIGURED, afterUninstall.healthState)
+    }
+
+    @Test
+    fun `RemoteRestockCoordinator serializes probe, testPush, flareSolverr, pull, sync, deploy, migrate, and uninstall without overlap or deadlock`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val repo = RestockRepositoryImpl(
+            storeFile = File(tempDir, "coord_mutex_store.json"),
+            clockMillis = { fakeClockMillis },
+            ioDispatcher = testDispatcher,
+        )
+        val overrideStore = RemotePushOverrideStore(
+            storeFile = File(tempDir, "coord_mutex_override.json"),
+            secretCipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey()),
+            ioDispatcher = testDispatcher,
+        )
+        val alertForwarder = FakeAlertForwarder(
+            AlertForwardingConfig(
+                enabled = true,
+                telegram = TelegramForwardConfig(enabled = true, botToken = "123:BOT", chatId = "456"),
+            ),
+        )
+        val sshVault = FakeSshVaultRepository(
+            listOf(
+                SshServerProfile(id = "srv-a", alias = "Alpha", host = "198.51.100.1", encryptedSecret = "enc"),
+                SshServerProfile(id = "srv-b", alias = "Beta", host = "198.51.100.2", encryptedSecret = "enc"),
+            ),
+        )
+
+        repo.updateSettings {
+            it.copy(
+                cloudHost = CloudRestockHostSettings(
+                    enabled = true,
+                    hostedServerId = "srv-a",
+                    hostedServerAliasSnapshot = "Alpha",
+                    pendingRemoteSync = true, // forces performHealthCheckLocked -> syncConfigLocked path!
+                    healthState = CloudHostHealthState.SYNC_PENDING,
+                ),
+            )
+        }
+
+        val inFlight = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+        val completedOps = AtomicInteger(0)
+        val pullStarted = CompletableDeferred<Unit>()
+        val releasePull = CompletableDeferred<Unit>()
+
+        suspend fun <T> trackSerialized(op: suspend () -> T): T {
+            val current = inFlight.incrementAndGet()
+            while (true) {
+                val prevMax = maxConcurrent.get()
+                if (current <= prevMax || maxConcurrent.compareAndSet(prevMax, current)) break
+            }
+            try {
+                return op()
+            } finally {
+                completedOps.incrementAndGet()
+                inFlight.decrementAndGet()
+            }
+        }
+
+        val serializedPort = object : RemoteRestockExecutionPort {
+            private val probeDto = RemoteHostEnvProbe(
+                python3Available = true,
+                pythonVersion = "3.11.9",
+                hasSystemd = true,
+                isDaemonRunning = true,
+                keepAliveModeLabel = "systemd",
+            )
+
+            override suspend fun probeEnvironment(serverId: String): Result<RemoteHostEnvProbe> =
+                trackSerialized {
+                    delay(20L)
+                    Result.success(probeDto)
+                }
+
+            override suspend fun deployOrUpgrade(
+                serverId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<RemoteHostEnvProbe> = trackSerialized {
+                delay(20L)
+                Result.success(probeDto)
+            }
+
+            override suspend fun deployLoopbackFlareSolverr(serverId: String): Result<Unit> =
+                trackSerialized {
+                    delay(20L)
+                    Result.success(Unit)
+                }
+
+            override suspend fun pushConfigAndReload(
+                serverId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<Unit> = trackSerialized {
+                delay(20L)
+                Result.success(Unit)
+            }
+
+            override suspend fun pullStateAndEvents(
+                serverId: String,
+                afterEpochMillis: Long,
+            ): Result<RemotePulledSnapshot> = trackSerialized {
+                delay(20L)
+                Result.success(RemotePulledSnapshot(daemonRunning = true, keepAliveModeLabel = "systemd"))
+            }
+
+            override suspend fun checkHealth(
+                serverId: String,
+                afterEpochMillis: Long,
+            ): Result<RemoteHostHealthCheckResult> = trackSerialized {
+                pullStarted.complete(Unit)
+                releasePull.await()
+                Result.success(
+                    RemoteHostHealthCheckResult(
+                        reachable = true,
+                        daemonRunning = true,
+                        keepAliveModeLabel = "systemd",
+                        lastHeartbeatEpochMillis = fakeClockMillis,
+                        pulledSnapshot = RemotePulledSnapshot(
+                            daemonRunning = true,
+                            keepAliveModeLabel = "systemd",
+                            lastHeartbeatEpochMillis = fakeClockMillis,
+                        ),
+                    ),
+                )
+            }
+
+            override suspend fun probeUrlViaRemote(
+                serverId: String,
+                rawUrl: String,
+                customInStockKeyword: String,
+                customOutOfStockKeyword: String,
+                flareSolverrEnabled: Boolean,
+                flareSolverrUrl: String,
+                flareSolverrTimeoutMillis: Int,
+            ): Result<StockAnalysisResult> = Result.success(
+                StockAnalysisResult(rawUrl = rawUrl, resolvedOrderUrl = rawUrl, finalUrl = rawUrl),
+            )
+
+            override suspend fun sendRemoteTestPush(
+                serverId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<Unit> = trackSerialized {
+                delay(20L)
+                Result.success(Unit)
+            }
+
+            override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = trackSerialized {
+                delay(20L)
+                Result.success(Unit)
+            }
+
+            override suspend fun migrateHost(
+                fromServerId: String?,
+                toServerId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<RemoteHostEnvProbe> = trackSerialized {
+                delay(20L)
+                Result.success(probeDto)
+            }
+        }
+
+        val coordinator = RemoteRestockCoordinator(
+            restockRepository = repo,
+            remotePushOverrideStore = overrideStore,
+            alertForwarder = alertForwarder,
+            sshVaultRepository = sshVault,
+            executionPort = serializedPort,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+        )
+
+        withTimeout(10_000L) {
+            // Launch pullLatestNow() first (holds remoteOpMutex AND triggers nested syncConfigLocked!)
+            val pullJob = async { coordinator.pullLatestNow() }
+            pullStarted.await()
+
+            // Concurrently launch wizard actions while pullLatestNow() holds remoteOpMutex
+            val probeJob = async { coordinator.probeEnvironment("srv-a") }
+            val testPushJob = async {
+                coordinator.sendRemoteTestPush(
+                    serverId = "srv-a",
+                    usePushChannelOverride = false,
+                )
+            }
+            val flareJob = async { coordinator.deployLoopbackFlareSolverr("srv-a") }
+            val syncJob = async { coordinator.syncConfigNow() }
+
+            // Let queued operations pile onto the mutex, then release pullLatestNow()
+            delay(10L)
+            assertEquals("No concurrent remote op may overlap with held pullLatestNow", 1, maxConcurrent.get())
+            releasePull.complete(Unit)
+
+            val results = awaitAll(pullJob, probeJob, testPushJob, flareJob, syncJob)
+            results.forEach { res ->
+                assertTrue("Expected serialized operation success, got $res", res.isSuccess)
+            }
+
+            // Exercise deploy, migrate, and uninstall sequentially without any deadlock
+            assertTrue(coordinator.deployAndEnable(serverId = "srv-a", pushCredentialUploadConsented = true).isSuccess)
+            assertTrue(coordinator.migrateHost("srv-b").isSuccess)
+            assertTrue(coordinator.uninstallAndDisable().isSuccess)
+        }
+
+        assertEquals("Max concurrent remote operations MUST stay strictly 1", 1, maxConcurrent.get())
+        assertTrue("Expected all serialized operations to execute", completedOps.get() >= 9)
+        assertFalse(coordinator.stateFlow.value.isTestingPush)
+        assertFalse(coordinator.stateFlow.value.isInstallingFlareSolverr)
+        assertFalse(coordinator.stateFlow.value.isCheckingHealth)
+        assertFalse(coordinator.stateFlow.value.isSyncing)
     }
 }

@@ -22,6 +22,9 @@ import com.nodeseek.app.domain.ssh.SshAuthMethod
 import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshConnectionRequest
 import com.nodeseek.app.domain.ssh.SshExecutionRecord
+import com.nodeseek.app.domain.ssh.SshHostKeyMismatchException
+import com.nodeseek.app.domain.ssh.SshMultiplexedSession
+import com.nodeseek.app.domain.ssh.SshMultiplexedSessionTransport
 import com.nodeseek.app.domain.ssh.SshServerDraft
 import com.nodeseek.app.domain.ssh.SshServerProfile
 import com.nodeseek.app.domain.ssh.SshSftpClient
@@ -50,6 +53,8 @@ import org.junit.Assume
 import org.junit.Test
 import java.io.File
 import java.io.InputStream
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
@@ -842,6 +847,20 @@ class RemoteRestockSshManagerTest {
                     assertEquals("panel-km", req.probePanelId)
                     assertEquals("node-uuid-1", req.probeServerId)
                     when {
+                        cmd.contains("<<'__ANODE_PAYLOAD__'") && cmd.contains("--test-push") -> {
+                            // Combined PANEL_TERMINAL test push: run staging portion locally to verify
+                            // SHA-256 staging of .test_push_config.json without calling live Telegram API
+                            val stageOnly = cmd.substringBefore("\nset +e\n")
+                                .lineSequence()
+                                .filterNot { it.startsWith("trap ") }
+                                .joinToString("\n")
+                            val stageOutcome = runLocalSh(stageOnly, fakeHome)
+                            assertEquals("Combined test-push stage failed: ${stageOutcome.output}", 0, stageOutcome.exitCode)
+                            FakeExecResponse(
+                                output = "__ANODE_RESTOCK_TEST_PUSH__|ok=1|detail=OK\n",
+                                exitCode = 0,
+                            )
+                        }
                         cmd.contains("<<'__ANODE_PAYLOAD__'") -> runLocalSh(cmd, fakeHome)
                         cmd.contains("__ANODE_RESTOCK_PULL__|") -> runLocalSh(cmd, fakeHome)
                         cmd.contains("__ANODE_RESTOCK_PREP__|") -> runLocalSh(cmd, fakeHome)
@@ -890,14 +909,17 @@ class RemoteRestockSshManagerTest {
             assertEquals("Komari-HK", stagedCfg.serverAlias)
             assertEquals(30, stagedCfg.watches.single().pollIntervalSeconds)
 
-            // 2. pushConfigAndReload -> stages updated config via python3 heredoc
+            // 2. pushConfigAndReload -> prep + combined stage & promote (2 WS opens instead of 3!)
+            val panelCallsBeforePush = panelTransport.executedCommands.size
             val updatedCfg = sampleConfig("Komari-HK-Reloaded")
             val pushRes = manager.pushConfigAndReload("komari-hk", updatedCfg)
             assertTrue("pushConfigAndReload failed: ${pushRes.exceptionOrNull()}", pushRes.isSuccess)
+            assertEquals(2, panelTransport.executedCommands.size - panelCallsBeforePush)
             val reloadedCfg = json.decodeFromString<RemoteDaemonConfigDto>(
-                File(restockDir, ".config.json.tmp").readText(StandardCharsets.UTF_8),
+                File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_CONFIG_NAME).readText(StandardCharsets.UTF_8),
             )
             assertEquals("Komari-HK-Reloaded", reloadedCfg.serverAlias)
+            assertFalse(File(restockDir, ".config.json.tmp").exists())
 
             // 3. pullStateAndEvents -> single round-trip live python3 GZIP+Base64 decode
             val remoteState = RemoteDaemonStateDto(
@@ -934,9 +956,11 @@ class RemoteRestockSshManagerTest {
             assertEquals(99L, pulled.state?.totalChecksCount)
             assertEquals(listOf("ev-km-new"), pulled.events.map { it.id })
 
-            // 4. sendRemoteTestPush -> stages .test_push_config.json via python3 heredoc
+            // 4. sendRemoteTestPush -> combined dir prep + staging + test push in ONE WebSocket open!
+            val panelCallsBeforeTestPush = panelTransport.executedCommands.size
             val testPushRes = manager.sendRemoteTestPush("komari-hk", sampleConfig("Komari-HK"))
             assertTrue("sendRemoteTestPush failed: ${testPushRes.exceptionOrNull()}", testPushRes.isSuccess)
+            assertEquals(1, panelTransport.executedCommands.size - panelCallsBeforeTestPush)
             assertTrue(File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME).isFile)
 
             // 5. probeUrlViaRemote -> routes via panelTerminalTransport
@@ -1170,6 +1194,362 @@ class RemoteRestockSshManagerTest {
         assertTrue(buf.toString().endsWith("TAIL_MARKER"))
     }
 
+    @Test
+    fun `multiplexed DIRECT_SSH opens only 1 session per multi-step deploy, push, pull, and testPush`() = runTest {
+        val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+        val sftpClient = FakeSshSftpClient(
+            homeDirectory = "/root",
+            readableFiles = mutableMapOf(
+                "/root/.anode/restock/state.json" to json.encodeToString(
+                    RemoteDaemonStateDto(scriptVersion = 1, daemonPid = 8080L, totalChecksCount = 12L),
+                ),
+            ),
+        )
+        val muxTransport = FakeMultiplexedSshTransport(
+            sftpClient = sftpClient,
+            hostKeyEvent = HostKeyVerificationResult.FirstUseTrust(
+                HostKeyInfo("203.0.113.10", 22, "ssh-ed25519", "SHA256:muxHostKey"),
+            ),
+            commandHandler = { _, cmd ->
+                when {
+                    cmd.contains("systemctl enable") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.8|is_root=1|sudo_np=0|" +
+                            "systemd=1|user_systemd=0|crontab=1|docker=1|docker_ready=1|mem_total=2048|" +
+                            "mem_avail=1500|fs_local=1|script_ver=1|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                        exitCode = 0,
+                    )
+                    cmd.contains("__ANODE_RESTOCK_PROBE__|") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.8|is_root=1|sudo_np=0|" +
+                            "systemd=1|user_systemd=0|crontab=1|docker=1|docker_ready=1|mem_total=2048|" +
+                            "mem_avail=1500|fs_local=1|script_ver=0|running=0|keep_alive=NONE\n",
+                        exitCode = 0,
+                    )
+                    cmd.contains("__ANODE_RESTOCK_PREP__|") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PREP__|script_ver=1\n",
+                        exitCode = 0,
+                    )
+                    cmd.contains("__ANODE_RESTOCK_PULL__|") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PULL__|running=1|keep_alive=SYSTEMD_SYSTEM|fs_local=1|script_ver=1\n",
+                        exitCode = 0,
+                    )
+                    cmd.contains("--test-push") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_TEST_PUSH__|ok=1|detail=OK\n",
+                        exitCode = 0,
+                    )
+                    else -> FakeExecResponse(exitCode = 0)
+                }
+            },
+        )
+        val manager = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = muxTransport,
+            clockMillis = { 1_760_500_000_000L },
+            retryDelayMillis = 0L,
+        )
+
+        // 1. deployOrUpgradeDaemon -> 1 multiplexed session (preProbe + prep + SFTP + install)
+        val deployRes = manager.deployOrUpgradeDaemon("vps-1", sampleConfig())
+        assertTrue("deploy failed: ${deployRes.exceptionOrNull()}", deployRes.isSuccess)
+        assertEquals(1, muxTransport.openSessionCount)
+        assertEquals(1, muxTransport.closedSessionCount)
+        assertEquals(0, muxTransport.legacyExecuteCount)
+        assertEquals(3, muxTransport.muxExecCommands.size)
+        assertEquals(1, muxTransport.muxSftpCallCount)
+        assertEquals("SHA256:muxHostKey", vault.recordedFingerprints["vps-1"])
+        assertEquals(1_760_500_000_000L, vault.recordedConnections["vps-1"])
+
+        // 2. sendRemoteTestPush -> 1 multiplexed session (prep + SFTP + testPush)
+        val testPushRes = manager.sendRemoteTestPush("vps-1", sampleConfig())
+        assertTrue("testPush failed: ${testPushRes.exceptionOrNull()}", testPushRes.isSuccess)
+        assertEquals(2, muxTransport.openSessionCount)
+        assertEquals(2, muxTransport.closedSessionCount)
+        assertEquals(0, muxTransport.legacyExecuteCount)
+        assertEquals(2, muxTransport.muxSftpCallCount)
+
+        // 3. pushConfigAndReload -> 1 multiplexed session (prep + SFTP + reload)
+        val pushRes = manager.pushConfigAndReload("vps-1", sampleConfig())
+        assertTrue("pushConfigAndReload failed: ${pushRes.exceptionOrNull()}", pushRes.isSuccess)
+        assertEquals(3, muxTransport.openSessionCount)
+        assertEquals(3, muxTransport.closedSessionCount)
+
+        // 4. pullStateAndEvents -> 1 multiplexed session (pullStatus + SFTP state/events)
+        val pullRes = manager.pullStateAndEvents("vps-1")
+        assertTrue("pull failed: ${pullRes.exceptionOrNull()}", pullRes.isSuccess)
+        assertEquals(8080L, pullRes.getOrThrow().state?.daemonPid)
+        assertEquals(4, muxTransport.openSessionCount)
+        assertEquals(4, muxTransport.closedSessionCount)
+        assertEquals(0, muxTransport.legacyExecuteCount)
+    }
+
+    @Test
+    fun `transient SSH handshake failures retry once and succeed while post-connect errors never retry`() = runTest {
+        val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+
+        // Case 1: "connection is closed by foreign host" on 1st attempt -> succeeds on 2nd attempt
+        var foreignCloseAttempts = 0
+        val foreignCloseTransport = FakeMultiplexedSshTransport(
+            onOpenSession = {
+                foreignCloseAttempts++
+                if (foreignCloseAttempts == 1) {
+                    throw RuntimeException("connection is closed by foreign host")
+                }
+            },
+            commandHandler = { _, _ ->
+                FakeExecResponse(
+                    output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.0|is_root=1|sudo_np=0|" +
+                        "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                        "mem_avail=800|fs_local=0|script_ver=1|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                    exitCode = 0,
+                )
+            },
+        )
+        val manager1 = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = foreignCloseTransport,
+            retryDelayMillis = 0L,
+        )
+        val res1 = manager1.probeEnvironment("vps-1")
+        assertTrue("Expected retry success on foreign host close: ${res1.exceptionOrNull()}", res1.isSuccess)
+        assertEquals(2, foreignCloseAttempts)
+
+        // Case 2: SocketTimeoutException("Read timed out") on 1st attempt -> succeeds on 2nd attempt
+        var timeoutAttempts = 0
+        val timeoutTransport = FakeMultiplexedSshTransport(
+            onOpenSession = {
+                timeoutAttempts++
+                if (timeoutAttempts == 1) {
+                    throw RuntimeException(
+                        "Session.connect: java.net.SocketTimeoutException: Read timed out",
+                        SocketTimeoutException("Read timed out"),
+                    )
+                }
+            },
+            commandHandler = { _, _ ->
+                FakeExecResponse(
+                    output = "__ANODE_RESTOCK_TEST_PUSH__|ok=1|detail=OK\n",
+                    exitCode = 0,
+                )
+            },
+        )
+        val manager2 = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = timeoutTransport,
+            retryDelayMillis = 0L,
+        )
+        val res2 = manager2.sendRemoteTestPush("vps-1", sampleConfig())
+        assertTrue("Expected retry success on Read timed out: ${res2.exceptionOrNull()}", res2.isSuccess)
+        assertEquals(2, timeoutAttempts)
+
+        // Case 3: Non-zero command exit after connected must NEVER retry
+        var postConnectAttempts = 0
+        val nonZeroTransport = FakeMultiplexedSshTransport(
+            onOpenSession = { postConnectAttempts++ },
+            commandHandler = { _, _ ->
+                FakeExecResponse(output = "command failed", exitCode = 1)
+            },
+        )
+        val manager3 = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = nonZeroTransport,
+            retryDelayMillis = 0L,
+        )
+        val res3 = manager3.probeEnvironment("vps-1")
+        assertTrue(res3.isFailure)
+        assertEquals(1, postConnectAttempts)
+    }
+
+    @Test
+    fun `dual-capable host automatically falls back from blocked DIRECT_SSH to PANEL_TERMINAL`() = runTest {
+        val dualHost = SshServerProfile(
+            id = "dual-neburst",
+            alias = "neburst",
+            host = "203.0.113.88",
+            port = 22,
+            username = "root",
+            authMethod = SshAuthMethod.PASSWORD,
+            encryptedSecret = "enc-pass",
+            probePanelId = "panel-nz1",
+            probePanelName = "NezhaV1",
+            probePanelType = "NEZHA_V1",
+            probeServerId = "15",
+            connectionMode = SshConnectionMode.DIRECT_SSH,
+        )
+        assertTrue(dualHost.canDirectSsh)
+        assertTrue(dualHost.supportsPanelTerminalProtocol)
+
+        val vault = FakeSshVaultRepository(listOf(dualHost))
+        var directAttempts = 0
+        val blockedDirectTransport = FakeMultiplexedSshTransport(
+            onOpenSession = {
+                directAttempts++
+                throw RuntimeException(
+                    "Session.connect: java.net.SocketTimeoutException: Read timed out",
+                    SocketTimeoutException("Read timed out"),
+                )
+            },
+        )
+        val panelTransport = FakeSshAndSftpTransport(
+            commandHandler = { req, cmd ->
+                assertEquals(SshConnectionMode.PANEL_TERMINAL, req.connectionMode)
+                when {
+                    cmd.contains("__ANODE_RESTOCK_PROBE__|") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.12.2|is_root=1|sudo_np=0|" +
+                            "systemd=1|user_systemd=0|crontab=1|docker=1|docker_ready=1|mem_total=2048|" +
+                            "mem_avail=1600|fs_local=0|script_ver=1|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                        exitCode = 0,
+                    )
+                    cmd.contains("--test-push") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_TEST_PUSH__|ok=1|detail=Panel Fallback OK\n",
+                        exitCode = 0,
+                    )
+                    else -> FakeExecResponse(exitCode = 0)
+                }
+            },
+        )
+        val manager = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = blockedDirectTransport,
+            panelTerminalTransport = panelTransport,
+            retryDelayMillis = 0L,
+        )
+
+        // 1. probeEnvironment fails DIRECT_SSH (1 initial + 1 retry) then succeeds via PANEL_TERMINAL!
+        val probeRes = manager.probeEnvironment("dual-neburst")
+        assertTrue("Expected panel fallback probe success: ${probeRes.exceptionOrNull()}", probeRes.isSuccess)
+        assertEquals("3.12.2", probeRes.getOrThrow().pythonVersion)
+        assertEquals(2, directAttempts)
+        assertEquals(1, panelTransport.executedCommands.size)
+
+        // 2. sendRemoteTestPush also falls back to PANEL_TERMINAL and completes in 1 WS open!
+        val testPushRes = manager.sendRemoteTestPush("dual-neburst", sampleConfig("neburst"))
+        assertTrue("Expected panel fallback testPush success: ${testPushRes.exceptionOrNull()}", testPushRes.isSuccess)
+        assertEquals(4, directAttempts)
+        assertEquals(2, panelTransport.executedCommands.size)
+    }
+
+    @Test
+    fun `friendly Chinese diagnostics format exhausted handshake errors and never retry or fallback Auth fail or HostKeyMismatch`() = runTest {
+        val directOnlyHost = sampleProfile(id = "direct-only", alias = "DirectOnly")
+        val dualHost = SshServerProfile(
+            id = "dual-1",
+            alias = "DualHost",
+            host = "203.0.113.90",
+            port = 22,
+            username = "root",
+            authMethod = SshAuthMethod.PASSWORD,
+            encryptedSecret = "enc-pass",
+            probePanelId = "panel-km",
+            probePanelName = "Komari",
+            probePanelType = "KOMARI",
+            probeServerId = "node-9",
+            connectionMode = SshConnectionMode.DIRECT_SSH,
+        )
+        val vault = FakeSshVaultRepository(listOf(directOnlyHost, dualHost))
+
+        // 1. Exhausted "connection is closed by foreign host" -> friendly Chinese message + raw tail
+        var foreignAttempts = 0
+        val foreignMgr = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = FakeMultiplexedSshTransport(
+                onOpenSession = {
+                    foreignAttempts++
+                    throw RuntimeException("connection is closed by foreign host")
+                },
+            ),
+            retryDelayMillis = 0L,
+        )
+        val foreignRes = foreignMgr.probeEnvironment("direct-only")
+        assertTrue(foreignRes.isFailure)
+        assertEquals(2, foreignAttempts)
+        val foreignMsg = foreignRes.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Unexpected foreignMsg: $foreignMsg", foreignMsg.contains("SSH 握手被远端中断"))
+        assertTrue("Expected VPN/panel hint: $foreignMsg", foreignMsg.contains("探针终端"))
+        assertTrue("Expected raw tail: $foreignMsg", foreignMsg.contains("connection is closed by foreign host"))
+
+        // 2. Exhausted SocketTimeoutException("Read timed out") -> friendly Chinese message + raw tail
+        var timeoutAttempts = 0
+        val timeoutMgr = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = FakeMultiplexedSshTransport(
+                onOpenSession = {
+                    timeoutAttempts++
+                    throw RuntimeException(
+                        "Session.connect: java.net.SocketTimeoutException: Read timed out",
+                        SocketTimeoutException("Read timed out"),
+                    )
+                },
+            ),
+            retryDelayMillis = 0L,
+        )
+        val timeoutRes = timeoutMgr.probeEnvironment("direct-only")
+        assertTrue(timeoutRes.isFailure)
+        assertEquals(2, timeoutAttempts)
+        val timeoutMsg = timeoutRes.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Unexpected timeoutMsg: $timeoutMsg", timeoutMsg.contains("SSH 连接握手超时"))
+        assertTrue("Expected raw tail: $timeoutMsg", timeoutMsg.contains("Read timed out"))
+
+        // 3. Connection refused -> no retry, friendly Chinese message
+        var refusedAttempts = 0
+        val refusedMgr = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = FakeMultiplexedSshTransport(
+                onOpenSession = {
+                    refusedAttempts++
+                    throw ConnectException("Connection refused")
+                },
+            ),
+            retryDelayMillis = 0L,
+        )
+        val refusedRes = refusedMgr.probeEnvironment("direct-only")
+        assertTrue(refusedRes.isFailure)
+        assertEquals(1, refusedAttempts)
+        assertTrue(refusedRes.exceptionOrNull()?.message.orEmpty().contains("SSH 连接被拒绝"))
+
+        // 4. Auth fail on dual-capable host -> NEVER retried, NEVER fallen back to PANEL_TERMINAL!
+        var authAttempts = 0
+        val panelSpy = FakeSshAndSftpTransport()
+        val authMgr = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = FakeMultiplexedSshTransport(
+                onOpenSession = {
+                    authAttempts++
+                    throw RuntimeException("Auth fail for methods 'password,keyboard-interactive'")
+                },
+            ),
+            panelTerminalTransport = panelSpy,
+            retryDelayMillis = 0L,
+        )
+        val authRes = authMgr.probeEnvironment("dual-1")
+        assertTrue(authRes.isFailure)
+        assertEquals(1, authAttempts)
+        assertTrue("Auth fail must NEVER fall back to PANEL_TERMINAL", panelSpy.executedCommands.isEmpty())
+        assertTrue(authRes.exceptionOrNull()?.message.orEmpty().contains("SSH 登录认证失败"))
+
+        // 5. SshHostKeyMismatchException on dual-capable host -> NEVER retried, NEVER fallen back, exact type preserved!
+        var mismatchAttempts = 0
+        val mismatchMgr = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = FakeMultiplexedSshTransport(
+                onOpenSession = {
+                    mismatchAttempts++
+                    throw SshHostKeyMismatchException(
+                        expectedFingerprint = "SHA256:oldKey",
+                        actualHostKey = HostKeyInfo("203.0.113.90", 22, "ssh-ed25519", "SHA256:newKey"),
+                        serverId = "dual-1",
+                        serverAlias = "DualHost",
+                    )
+                },
+            ),
+            panelTerminalTransport = panelSpy,
+            retryDelayMillis = 0L,
+        )
+        val mismatchRes = mismatchMgr.probeEnvironment("dual-1")
+        assertTrue(mismatchRes.isFailure)
+        assertEquals(1, mismatchAttempts)
+        assertTrue("Host key mismatch must NEVER fall back to PANEL_TERMINAL", panelSpy.executedCommands.isEmpty())
+        assertTrue(mismatchRes.exceptionOrNull() is SshHostKeyMismatchException)
+    }
+
     // ── Test Doubles ────────────────────────────────────────────────────────────────────────
 
     private data class FakeExecResponse(
@@ -1302,6 +1682,62 @@ class RemoteRestockSshManagerTest {
                 onHostKeyObserved(hostKeyEvent, request.serverId)
             }
             return sftpProvider?.invoke(request) ?: sftpClient
+        }
+    }
+
+    private class FakeMultiplexedSshTransport(
+        private val sftpClient: FakeSshSftpClient = FakeSshSftpClient(),
+        private val hostKeyEvent: HostKeyVerificationResult? = null,
+        private val onOpenSession: (SshConnectionRequest) -> Unit = {},
+        private val commandHandler: (SshConnectionRequest, String) -> FakeExecResponse = { _, _ -> FakeExecResponse() },
+    ) : SshTransport, SshMultiplexedSessionTransport {
+        var openSessionCount: Int = 0
+        var closedSessionCount: Int = 0
+        var legacyExecuteCount: Int = 0
+        var muxSftpCallCount: Int = 0
+        val muxExecCommands = mutableListOf<Pair<SshConnectionRequest, String>>()
+
+        override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow {
+            legacyExecuteCount++
+            emit(SshStreamEvent.Completed(0))
+        }
+
+        override suspend fun openMultiplexedSession(
+            request: SshConnectionRequest,
+            onHostKeyObserved: (HostKeyVerificationResult, String?) -> Unit,
+        ): SshMultiplexedSession {
+            openSessionCount++
+            onOpenSession(request)
+            if (hostKeyEvent != null) {
+                onHostKeyObserved(hostKeyEvent, request.serverId)
+            }
+            return object : SshMultiplexedSession {
+                private var closed = false
+
+                override fun executeCommand(command: String): Flow<SshStreamEvent> = flow {
+                    check(!closed) { "Multiplexed session already closed" }
+                    muxExecCommands += request to command
+                    emit(SshStreamEvent.Connected)
+                    val response = commandHandler(request, command)
+                    if (response.output.isNotEmpty()) {
+                        emit(SshStreamEvent.OutputChunk(response.output))
+                    }
+                    emit(SshStreamEvent.Completed(response.exitCode))
+                }
+
+                override suspend fun <T> withSftpClient(block: suspend (SshSftpClient) -> T): T {
+                    check(!closed) { "Multiplexed session already closed" }
+                    muxSftpCallCount++
+                    return block(sftpClient)
+                }
+
+                override fun close() {
+                    if (!closed) {
+                        closed = true
+                        closedSessionCount++
+                    }
+                }
+            }
         }
     }
 }

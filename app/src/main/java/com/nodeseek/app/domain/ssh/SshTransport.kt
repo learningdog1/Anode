@@ -165,3 +165,41 @@ interface SshTransport {
         command = command,
     ).flowOn(SshStdinCallbackContext(onStdinReady))
 }
+
+/**
+ * Reusable authenticated SSH session keeping the underlying TCP transport (and any ProxyJump
+ * local port-forwarding tunnel hops) open across multiple sequential `exec` commands and `sftp`
+ * operations so multi-step workflows use a single SSH handshake instead of triggering back-to-back
+ * `sshd` `MaxStartups` / `PerSourcePenalties` / `ufw limit ssh` throttling.
+ */
+interface SshMultiplexedSession : AutoCloseable {
+    /**
+     * Opens an `exec` channel on the already-open target session, streams output and exit status,
+     * and disconnects ONLY that `exec` channel on completion or cancellation.
+     */
+    fun executeCommand(command: String): Flow<SshStreamEvent>
+
+    /**
+     * Opens an `sftp` channel on the already-open target session, runs [block], and disconnects
+     * ONLY the `sftp` channel when [block] finishes or fails.
+     */
+    suspend fun <T> withSftpClient(block: suspend (SshSftpClient) -> T): T
+
+    /**
+     * Tears down any active channels and closes the underlying SSH session(s) in strict reverse
+     * ProxyJump hop order.
+     */
+    override fun close()
+}
+
+/**
+ * Optional multiplexing capability interface implemented by SSH transports that support channel
+ * multiplexing over a single authenticated session (kept separate from [SshTransport] so existing
+ * test fakes remain 100% compatible).
+ */
+interface SshMultiplexedSessionTransport {
+    suspend fun openMultiplexedSession(
+        request: SshConnectionRequest,
+        onHostKeyObserved: (HostKeyVerificationResult, String?) -> Unit = { _, _ -> },
+    ): SshMultiplexedSession
+}
