@@ -224,7 +224,7 @@ class RemoteRestockSshManagerTest {
                     cmd.contains("systemctl enable") -> FakeExecResponse(
                         output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.10.12|is_root=1|sudo_np=0|" +
                             "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
-                            "mem_avail=700|fs_local=0|script_ver=1|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                            "mem_avail=700|fs_local=0|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}|running=1|keep_alive=SYSTEMD_SYSTEM\n",
                         exitCode = 0,
                     )
                     cmd.contains("__ANODE_RESTOCK_PROBE__|") -> {
@@ -276,13 +276,13 @@ class RemoteRestockSshManagerTest {
                     cmd.contains("crontab -") -> FakeExecResponse(
                         output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.9.2|is_root=0|sudo_np=0|" +
                             "systemd=0|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=512|" +
-                            "mem_avail=256|fs_local=0|script_ver=1|running=1|keep_alive=CRON_WATCHDOG\n",
+                            "mem_avail=256|fs_local=0|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}|running=1|keep_alive=CRON_WATCHDOG\n",
                         exitCode = 0,
                     )
                     cmd.contains("__ANODE_RESTOCK_PROBE__|") -> FakeExecResponse(
                         output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.9.2|is_root=0|sudo_np=0|" +
                             "systemd=0|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=512|" +
-                            "mem_avail=256|fs_local=0|script_ver=1|running=1|keep_alive=CRON_WATCHDOG\n",
+                            "mem_avail=256|fs_local=0|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}|running=1|keep_alive=CRON_WATCHDOG\n",
                         exitCode = 0,
                     )
                     else -> FakeExecResponse(exitCode = 0)
@@ -441,6 +441,7 @@ class RemoteRestockSshManagerTest {
         assertTrue(pulled.daemonRunning)
         assertEquals(RemoteKeepAliveMode.SYSTEMD_SYSTEM, pulled.keepAliveMode)
         assertTrue(pulled.localFlareSolverrReachable)
+        assertEquals(1, pulled.installedScriptVersion)
         val state = requireNotNull(pulled.state)
         assertEquals(4242L, state.daemonPid)
         assertEquals(18L, state.totalChecksCount)
@@ -474,30 +475,40 @@ class RemoteRestockSshManagerTest {
     @Test
     fun `probeUrlViaRemote parses structured JSON between markers into StockAnalysisResult`() = runTest {
         val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+        val sftpClient = FakeSshSftpClient(homeDirectory = "/root")
         val transport = FakeSshAndSftpTransport(
+            sftpClient = sftpClient,
             commandHandler = { _, cmd ->
-                assertTrue(cmd.contains("--probe-url"))
-                val responseJson = """
-                    {
-                      "rawUrl": "https://www.dmit.io/cart.php?a=add&pid=183",
-                      "resolvedOrderUrl": "https://www.dmit.io/cart.php?a=add&pid=183",
-                      "finalUrl": "https://www.dmit.io/cart.php?a=confproduct&i=0",
-                      "httpStatusCode": 200,
-                      "panelType": "WHMCS",
-                      "stockStatus": "IN_STOCK",
-                      "detectedTitle": "DMIT LAX.Pro.WEE",
-                      "detectedPriceHint": "$36.90/年",
-                      "matchedSignal": "CF 盾已突破（FlareSolverr）· WHMCS 检测到可配置下单表单",
-                      "errorMessage": null,
-                      "isTransientNetworkError": false,
-                      "usedFlareSolverr": true,
-                      "checkedAtEpochMillis": 1760000012345
+                when {
+                    cmd.contains("__ANODE_RESTOCK_PREP__|") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PREP__|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}\n",
+                        exitCode = 0,
+                    )
+                    cmd.contains("--probe-url") -> {
+                        val responseJson = """
+                            {
+                              "rawUrl": "https://www.dmit.io/cart.php?a=add&pid=183",
+                              "resolvedOrderUrl": "https://www.dmit.io/cart.php?a=add&pid=183",
+                              "finalUrl": "https://www.dmit.io/cart.php?a=confproduct&i=0",
+                              "httpStatusCode": 200,
+                              "panelType": "WHMCS",
+                              "stockStatus": "IN_STOCK",
+                              "detectedTitle": "DMIT LAX.Pro.WEE",
+                              "detectedPriceHint": "$36.90/年",
+                              "matchedSignal": "CF 盾已突破（FlareSolverr）· WHMCS 检测到可配置下单表单",
+                              "errorMessage": null,
+                              "isTransientNetworkError": false,
+                              "usedFlareSolverr": true,
+                              "checkedAtEpochMillis": 1760000012345
+                            }
+                        """.trimIndent()
+                        FakeExecResponse(
+                            output = "MOTD noise\n__ANODE_RESTOCK_JSON_BEGIN__\n$responseJson\n__ANODE_RESTOCK_JSON_END__\n",
+                            exitCode = 0,
+                        )
                     }
-                """.trimIndent()
-                FakeExecResponse(
-                    output = "MOTD noise\n__ANODE_RESTOCK_JSON_BEGIN__\n$responseJson\n__ANODE_RESTOCK_JSON_END__\n",
-                    exitCode = 0,
-                )
+                    else -> FakeExecResponse(exitCode = 1)
+                }
             },
         )
         val manager = RemoteRestockSshManager(vault, transport)
@@ -508,6 +519,8 @@ class RemoteRestockSshManagerTest {
             flareSolverr = RemoteFlareSolverrDto(enabled = true, baseUrl = "http://127.0.0.1:8191"),
         )
         assertTrue(res.isSuccess)
+        // Up-to-date v2 remote script -> must NOT re-upload anode_restockd.py
+        assertTrue(sftpClient.uploadedFiles.isEmpty())
         val analysis = res.getOrThrow()
         assertEquals(MerchantPanelType.WHMCS, analysis.panelType)
         assertEquals(RestockStockStatus.IN_STOCK, analysis.stockStatus)
@@ -515,6 +528,76 @@ class RemoteRestockSshManagerTest {
         assertEquals("$36.90/年", analysis.detectedPriceHint)
         assertTrue(analysis.usedFlareSolverr)
         assertEquals(1760000012345L, analysis.checkedAtEpochMillis)
+    }
+
+    @Test
+    fun `probeUrlViaRemote auto-upgrades outdated v1 remote script to v2 in the same session before probing`() = runTest {
+        val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+        val sftpClient = FakeSshSftpClient(homeDirectory = "/root")
+        val muxTransport = FakeMultiplexedSshTransport(
+            sftpClient = sftpClient,
+            commandHandler = { _, cmd ->
+                when {
+                    cmd.contains("__ANODE_RESTOCK_PREP__|") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PREP__|script_ver=1\n",
+                        exitCode = 0,
+                    )
+                    cmd.contains("--probe-url") -> {
+                        val responseJson = """
+                            {
+                              "rawUrl": "https://akile.io/shop/server?productId=21&planId=236&cycle=1",
+                              "resolvedOrderUrl": "https://akile.io/shop/server?productId=21&planId=236&cycle=1",
+                              "finalUrl": "https://akile.io/shop/server?productId=21&planId=236&cycle=1",
+                              "httpStatusCode": 200,
+                              "panelType": "GENERIC",
+                              "stockStatus": "UNKNOWN",
+                              "detectedTitle": "AkileCloud",
+                              "detectedPriceHint": "",
+                              "matchedSignal": "前端动态渲染页面 (SPA)，静态 HTML 未包含库存信息，可配置自定义关键词或监控直出页面",
+                              "errorMessage": null,
+                              "isTransientNetworkError": false,
+                              "usedFlareSolverr": false,
+                              "checkedAtEpochMillis": 1760000099999
+                            }
+                        """.trimIndent()
+                        FakeExecResponse(
+                            output = "__ANODE_RESTOCK_JSON_BEGIN__\n$responseJson\n__ANODE_RESTOCK_JSON_END__\n",
+                            exitCode = 0,
+                        )
+                    }
+                    else -> FakeExecResponse(exitCode = 1)
+                }
+            },
+        )
+        val manager = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = muxTransport,
+            retryDelayMillis = 0L,
+        )
+
+        val res = manager.probeUrlViaRemote(
+            serverId = "vps-1",
+            rawUrl = "https://akile.io/shop/server?productId=21&planId=236&cycle=1",
+        )
+        assertTrue("Expected auto-upgrade probe success: ${res.exceptionOrNull()}", res.isSuccess)
+        // Must reuse ONE multiplexed SSH session for prep + SFTP stage + promote&probe!
+        assertEquals(1, muxTransport.openSessionCount)
+        assertEquals(1, muxTransport.closedSessionCount)
+        assertEquals(1, muxTransport.muxSftpCallCount)
+        val uploadedScript = sftpClient.uploadedFiles["/root/.anode/restock/.anode_restockd.py.tmp"]
+            ?.toString(StandardCharsets.UTF_8)
+        assertTrue(
+            "Expected latest v${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION} script to be staged",
+            uploadedScript.orEmpty().contains("SCRIPT_VERSION = ${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}"),
+        )
+        val probeCmd = muxTransport.muxExecCommands.last().second
+        assertTrue(probeCmd.contains("chmod 600 \"\${'$'}BASE/.anode_restockd.py.tmp\"".replace("\${'$'}", "$")))
+        assertTrue(probeCmd.contains("mv -f \"\${'$'}BASE/.anode_restockd.py.tmp\"".replace("\${'$'}", "$")))
+        assertTrue(probeCmd.contains("--probe-url"))
+
+        val analysis = res.getOrThrow()
+        assertEquals(RestockStockStatus.UNKNOWN, analysis.stockStatus)
+        assertTrue(analysis.matchedSignal.contains("SPA"))
     }
 
     @Test
@@ -861,6 +944,25 @@ class RemoteRestockSshManagerTest {
                                 exitCode = 0,
                             )
                         }
+                        cmd.contains("<<'__ANODE_PAYLOAD__'") && cmd.contains("--probe-url") -> {
+                            // Combined PANEL_TERMINAL probe-url auto-upgrade: run staging + promote locally
+                            // and verify v2 anode_restockd.py is installed with 0600 before mocking HTTP result
+                            val stageOnly = cmd.substringBefore("\nset +e\n")
+                            val stageOutcome = runLocalSh(stageOnly, fakeHome)
+                            assertEquals("Combined probe-url stage failed: ${stageOutcome.output}", 0, stageOutcome.exitCode)
+                            val promoteLines = cmd.substringAfter("\nset +e\n")
+                                .lineSequence()
+                                .takeWhile { !it.contains("--probe-url") }
+                                .joinToString("\n")
+                            val promoteOutcome = runLocalSh(promoteLines, fakeHome)
+                            assertEquals("Combined probe-url promote failed: ${promoteOutcome.output}", 0, promoteOutcome.exitCode)
+                            FakeExecResponse(
+                                output = "__ANODE_RESTOCK_JSON_BEGIN__\n" +
+                                    """{"rawUrl":"https://dmit.io/cart","resolvedOrderUrl":"https://dmit.io/cart","finalUrl":"https://dmit.io/cart","httpStatusCode":200,"panelType":"WHMCS","stockStatus":"IN_STOCK","detectedTitle":"DMIT","detectedPriceHint":"$36.90/年","matchedSignal":"Order Now","usedFlareSolverr":false,"checkedAtEpochMillis":1760000010000}""" +
+                                    "\n__ANODE_RESTOCK_JSON_END__\n",
+                                exitCode = 0,
+                            )
+                        }
                         cmd.contains("<<'__ANODE_PAYLOAD__'") -> runLocalSh(cmd, fakeHome)
                         cmd.contains("__ANODE_RESTOCK_PULL__|") -> runLocalSh(cmd, fakeHome)
                         cmd.contains("__ANODE_RESTOCK_PREP__|") -> runLocalSh(cmd, fakeHome)
@@ -963,10 +1065,16 @@ class RemoteRestockSshManagerTest {
             assertEquals(1, panelTransport.executedCommands.size - panelCallsBeforeTestPush)
             assertTrue(File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME).isFile)
 
-            // 5. probeUrlViaRemote -> routes via panelTerminalTransport
+            // 5. probeUrlViaRemote -> auto-upgrades missing/outdated script & routes via panelTerminalTransport
             val probeUrlRes = manager.probeUrlViaRemote("komari-hk", "https://dmit.io/cart")
             assertTrue("probeUrlViaRemote failed: ${probeUrlRes.exceptionOrNull()}", probeUrlRes.isSuccess)
             assertEquals(RestockStockStatus.IN_STOCK, probeUrlRes.getOrThrow().stockStatus)
+            val promotedPanelScript = File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME)
+            assertTrue(promotedPanelScript.isFile)
+            assertTrue(
+                promotedPanelScript.readText(StandardCharsets.UTF_8)
+                    .contains("SCRIPT_VERSION = ${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}"),
+            )
 
             // Verify zero Direct SSH / SFTP usage, TOFU skipped, lastConnected recorded
             assertTrue(directTransport.executedCommands.isEmpty())
@@ -1215,7 +1323,7 @@ class RemoteRestockSshManagerTest {
                     cmd.contains("systemctl enable") -> FakeExecResponse(
                         output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.8|is_root=1|sudo_np=0|" +
                             "systemd=1|user_systemd=0|crontab=1|docker=1|docker_ready=1|mem_total=2048|" +
-                            "mem_avail=1500|fs_local=1|script_ver=1|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                            "mem_avail=1500|fs_local=1|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}|running=1|keep_alive=SYSTEMD_SYSTEM\n",
                         exitCode = 0,
                     )
                     cmd.contains("__ANODE_RESTOCK_PROBE__|") -> FakeExecResponse(
@@ -1225,11 +1333,11 @@ class RemoteRestockSshManagerTest {
                         exitCode = 0,
                     )
                     cmd.contains("__ANODE_RESTOCK_PREP__|") -> FakeExecResponse(
-                        output = "__ANODE_RESTOCK_PREP__|script_ver=1\n",
+                        output = "__ANODE_RESTOCK_PREP__|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}\n",
                         exitCode = 0,
                     )
                     cmd.contains("__ANODE_RESTOCK_PULL__|") -> FakeExecResponse(
-                        output = "__ANODE_RESTOCK_PULL__|running=1|keep_alive=SYSTEMD_SYSTEM|fs_local=1|script_ver=1\n",
+                        output = "__ANODE_RESTOCK_PULL__|running=1|keep_alive=SYSTEMD_SYSTEM|fs_local=1|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}\n",
                         exitCode = 0,
                     )
                     cmd.contains("--test-push") -> FakeExecResponse(

@@ -727,6 +727,232 @@ class RemoteRestockDaemonScriptBuilderTest {
         }
     }
 
+    @Test
+    fun `live python3 probe-url does not false-positive on HTTP 200 passive CF JSD or login Turnstile and reports SPA shells honestly`() {
+        assumePython3Available()
+
+        val flareHits = AtomicInteger(0)
+
+        val whmcsWithPassiveJsd = """
+            <!doctype html>
+            <html>
+            <head><title>Shopping Cart - ZGO</title></head>
+            <body>
+              <div id="order-standard_cart">
+                <form id="frmConfigureProduct" action="cart.php?a=confproduct" method="post">
+                  <div class="product-info"><p class="product-title">ZGO 9929 Plan</p></div>
+                  <select name="billingcycle" id="inputBillingcycle">
+                    <option value="annually" selected>${'$'}39.90 USD Annually</option>
+                  </select>
+                  <button type="submit" id="btnCompleteProductConfig">Continue</button>
+                </form>
+              </div>
+              <script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>
+              <script src="/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js"></script>
+              <script defer src="https://static.cloudflareinsights.com/beacon.min.js"></script>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val vueSpaWithPassiveJsd = """
+            <!doctype html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="UTF-8" />
+              <title>AkileCloud</title>
+              <script type="module" crossorigin src="/assets/index-C7x81k2.js"></script>
+              <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+            </head>
+            <body>
+              <div id="app"></div>
+              <script src="/cdn-cgi/challenge-platform/h/g/scripts/jsd/main.js"></script>
+              <script>window.__i18n={sec:"安全验证",ray:"Ray ID"};</script>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val nonWhmcsWithLoginTurnstile = """
+            <!doctype html>
+            <html>
+            <head>
+              <title>极光云 - 香港 BGP</title>
+              <script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>
+            </head>
+            <body>
+              <nav><a href="/login">登录</a></nav>
+              <main>
+                <h1>香港 BGP 2G</h1>
+                <p>库存：9台</p>
+                <button type="button">立即购买</button>
+              </main>
+              <div class="login-box"><div class="cf-turnstile"></div><span>安全验证</span></div>
+              <footer>Ray ID: 12345abc</footer>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val realCf200Interstitial = """
+            <!doctype html>
+            <html>
+            <head><title>Just a moment...</title></head>
+            <body>
+              <script>window._cf_chl_opt = {cvId: '3'};</script>
+              <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>
+            </body>
+            </html>
+        """.trimIndent()
+
+        server.createContext("/whmcs-jsd") { ex ->
+            respondText(ex, 200, whmcsWithPassiveJsd, "text/html; charset=utf-8")
+        }
+        server.createContext("/shop/server") { ex ->
+            respondText(ex, 200, vueSpaWithPassiveJsd, "text/html; charset=utf-8")
+        }
+        server.createContext("/nonwhmcs-turnstile") { ex ->
+            respondText(ex, 200, nonWhmcsWithLoginTurnstile, "text/html; charset=utf-8")
+        }
+        server.createContext("/real-cf-200") { ex ->
+            respondText(ex, 200, realCf200Interstitial, "text/html; charset=utf-8")
+        }
+        server.createContext("/real-cf-403") { ex ->
+            ex.responseHeaders.add("cf-mitigated", "challenge")
+            respondText(ex, 403, realCf200Interstitial, "text/html; charset=utf-8")
+        }
+        server.createContext("/v1") { ex ->
+            flareHits.incrementAndGet()
+            val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            val solvedHtml = if (reqBody.contains("real-cf-403")) vueSpaWithPassiveJsd else realCf200Interstitial
+            val solvedUrl = if (reqBody.contains("real-cf-403")) {
+                "$baseUrl/real-cf-403?productId=21&planId=236&cycle=1"
+            } else {
+                "$baseUrl/real-cf-200"
+            }
+            val respJson = buildString {
+                append("""{"status":"ok","message":"Challenge solved!","solution":{""")
+                append(""""url":${json.encodeToString(solvedUrl)},"status":200,"userAgent":"Mozilla/5.0","response":""")
+                append(json.encodeToString(solvedHtml))
+                append("}}")
+            }
+            respondText(ex, 200, respJson, "application/json")
+        }
+
+        fun probe(url: String, fsEnabled: Boolean = true): Map<String, String?> {
+            val payloadJson = """
+                {
+                  "rawUrl": "$url",
+                  "customInStockKeyword": "",
+                  "customOutOfStockKeyword": "",
+                  "flareSolverr": {"enabled": $fsEnabled, "baseUrl": "$baseUrl", "maxTimeoutMillis": 30000}
+                }
+            """.trimIndent()
+            val b64 = Base64.getEncoder().encodeToString(payloadJson.toByteArray(StandardCharsets.UTF_8))
+            val (rc, out) = runPythonDaemon("--probe-url", b64)
+            assertEquals("--probe-url failed for $url: $out", 0, rc)
+            val obj = json.parseToJsonElement(out.trim()).jsonObject
+            return obj.mapValues { (_, v) ->
+                val p = v.jsonPrimitive
+                if (p.isString) p.content else if (p.content == "null") null else p.content
+            }
+        }
+
+        // 1. WHMCS HTTP 200 + passive JSD -> IN_STOCK directly without FlareSolverr
+        val whmcsRes = probe("$baseUrl/whmcs-jsd")
+        assertEquals("IN_STOCK", whmcsRes["stockStatus"])
+        assertEquals("false", whmcsRes["usedFlareSolverr"])
+        assertEquals("ZGO 9929 Plan", whmcsRes["detectedTitle"])
+        assertEquals(0, flareHits.get())
+
+        // 2. Vue SPA HTTP 200 + passive JSD + Turnstile script -> UNKNOWN with honest SPA diagnostic, zero FlareSolverr calls!
+        val spaRes = probe("$baseUrl/shop/server?areaId=1&nodeId=2&productId=21&planId=236&cycle=1")
+        assertEquals("UNKNOWN", spaRes["stockStatus"])
+        assertEquals("false", spaRes["usedFlareSolverr"])
+        assertNull(spaRes["errorMessage"])
+        assertTrue(
+            "Expected SPA signal, got: ${spaRes["matchedSignal"]}",
+            spaRes["matchedSignal"].orEmpty().contains("SPA"),
+        )
+        assertEquals(0, flareHits.get())
+
+        // 3. Non-WHMCS HTTP 200 storefront with login Turnstile + 安全验证 + Ray ID -> IN_STOCK
+        val storefrontRes = probe("$baseUrl/nonwhmcs-turnstile")
+        assertEquals("IN_STOCK", storefrontRes["stockStatus"])
+        assertEquals("false", storefrontRes["usedFlareSolverr"])
+        assertEquals(0, flareHits.get())
+
+        // 4. Real CF 403 -> FlareSolverr returns HTTP 200 Vue SPA that still has passive JSD script
+        //    -> MUST NOT fail with "解盾后页面仍停留在 Cloudflare 安全验证 (HTTP 200)"!
+        val solvedSpaRes = probe("$baseUrl/real-cf-403?productId=21&planId=236&cycle=1", fsEnabled = true)
+        assertEquals("UNKNOWN", solvedSpaRes["stockStatus"])
+        assertEquals("true", solvedSpaRes["usedFlareSolverr"])
+        assertNull(solvedSpaRes["errorMessage"])
+        assertTrue(solvedSpaRes["matchedSignal"].orEmpty().contains("SPA"))
+        assertEquals(1, flareHits.get())
+
+        // 5. Real CF HTTP 200 interstitial (_cf_chl_opt + Just a moment... + orchestrate/chl_page) IS detected!
+        val realCfDirect = probe("$baseUrl/real-cf-200", fsEnabled = false)
+        assertEquals("CHECK_ERROR", realCfDirect["stockStatus"])
+        assertTrue(realCfDirect["matchedSignal"].orEmpty().contains("Cloudflare"))
+
+        // 6. Real CF HTTP 200 interstitial returned by FlareSolverr still fails as CHECK_ERROR!
+        val stillBlocked = probe("$baseUrl/real-cf-200", fsEnabled = true)
+        assertEquals("CHECK_ERROR", stillBlocked["stockStatus"])
+        assertTrue(stillBlocked["errorMessage"].orEmpty().contains("解盾后页面仍停留在 Cloudflare"))
+        assertEquals(2, flareHits.get())
+    }
+
+    @Test
+    fun `buildProbeUrlCommand with promoteScriptTmp atomically promotes staged v2 script with 0600 permissions`() {
+        assumePython3Available()
+        val fakeHome = Files.createTempDirectory("anode-probe-promote-test").toFile()
+        try {
+            val restockDir = File(fakeHome, RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL).apply { mkdirs() }
+            val liveScript = File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME)
+            liveScript.writeText("#!/usr/bin/env python3\nSCRIPT_VERSION = 1\n", StandardCharsets.UTF_8)
+
+            val stagedScript = File(restockDir, ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp")
+            val latestSource = RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript()
+            stagedScript.writeText(latestSource, StandardCharsets.UTF_8)
+
+            // Verify version is bumped to 2
+            assertEquals(2, RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION)
+            assertTrue(latestSource.contains("SCRIPT_VERSION = 2"))
+
+            val probeUrl = "$baseUrl/probe-promote-check"
+            server.createContext("/probe-promote-check") { ex ->
+                respondText(ex, 200, "<html><head><title>Shop</title><script type=\"module\" src=\"/assets/app.js\"></script></head><body><div id=\"app\"></div></body></html>", "text/html; charset=utf-8")
+            }
+            val payloadB64 = Base64.getEncoder().encodeToString(
+                """{"rawUrl":"$probeUrl"}""".toByteArray(StandardCharsets.UTF_8),
+            )
+            val cmd = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(
+                base64Payload = payloadB64,
+                promoteScriptTmp = true,
+            )
+            val proc = ProcessBuilder("/bin/sh", "-c", cmd).apply {
+                environment()["HOME"] = fakeHome.absolutePath
+                redirectErrorStream(true)
+            }.start()
+            val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertTrue("Probe promote shell timed out: $out", proc.waitFor(20, TimeUnit.SECONDS))
+            assertEquals("Probe promote failed: $out", 0, proc.exitValue())
+
+            assertFalse(stagedScript.exists())
+            assertTrue(liveScript.readText(StandardCharsets.UTF_8).contains("SCRIPT_VERSION = 2"))
+            runCatching {
+                val perms = Files.getPosixFilePermissions(liveScript.toPath())
+                assertEquals("rw-------", PosixFilePermissions.toString(perms))
+            }
+
+            val jsonOut = RemoteRestockDaemonScriptBuilder.extractMarkedJsonPayload(out)
+            assertNotNull(jsonOut)
+            val parsed = json.parseToJsonElement(jsonOut!!).jsonObject
+            assertEquals("UNKNOWN", parsed["stockStatus"]?.jsonPrimitive?.content)
+            assertTrue(parsed["matchedSignal"]?.jsonPrimitive?.content.orEmpty().contains("SPA"))
+        } finally {
+            fakeHome.deleteRecursively()
+        }
+    }
+
     private fun respondText(exchange: HttpExchange, code: Int, body: String, contentType: String) {
         val bytes = body.toByteArray(StandardCharsets.UTF_8)
         exchange.responseHeaders.set("Content-Type", contentType)

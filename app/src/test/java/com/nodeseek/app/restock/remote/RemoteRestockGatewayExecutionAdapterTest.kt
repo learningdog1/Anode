@@ -454,4 +454,44 @@ class RemoteRestockGatewayExecutionAdapterTest {
             adapter.uninstallAndWipe("srv-2").getOrThrow()
             assertEquals("srv-2", gateway.lastUninstallServerId)
         }
+
+    @Test
+    fun `pullStateAndEvents resolves scriptVersion from both state and installedScriptVersion to catch stale running v1 daemons`() =
+        runTest {
+            val gateway = RecordingGateway()
+            val adapter = RemoteRestockGatewayExecutionAdapter(gateway)
+
+            // 1. Running daemon still v1 while disk script was already upgraded to v2 -> resolves to 1!
+            gateway.pullResult = Result.success(
+                RemotePullResult(
+                    daemonRunning = true,
+                    keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                    state = RemoteDaemonStateDto(scriptVersion = 1),
+                    installedScriptVersion = 2,
+                ),
+            )
+            assertEquals(1, adapter.pullStateAndEvents("srv-1").getOrThrow().scriptVersion)
+
+            // 2. state.json absent yet, but disk reports v1 -> resolves to 1!
+            gateway.pullResult = Result.success(
+                RemotePullResult(
+                    daemonRunning = true,
+                    keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                    state = null,
+                    installedScriptVersion = 1,
+                ),
+            )
+            assertEquals(1, adapter.pullStateAndEvents("srv-1").getOrThrow().scriptVersion)
+
+            // 3. Both running daemon and disk are v2 -> resolves to 2!
+            gateway.pullResult = Result.success(
+                RemotePullResult(
+                    daemonRunning = true,
+                    keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                    state = RemoteDaemonStateDto(scriptVersion = 2),
+                    installedScriptVersion = 2,
+                ),
+            )
+            assertEquals(2, adapter.pullStateAndEvents("srv-1").getOrThrow().scriptVersion)
+        }
 }

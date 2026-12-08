@@ -13,6 +13,7 @@ import com.nodeseek.app.data.restock.RestockRepositoryImpl
 import com.nodeseek.app.data.restock.RestockWorkManagerGateway
 import com.nodeseek.app.data.restock.RestockWorkScheduler
 import com.nodeseek.app.data.restock.StockPageAnalyzer
+import com.nodeseek.app.data.restock.remote.RemoteRestockDaemonScriptBuilder
 import com.nodeseek.app.domain.alerts.AlertForwarder
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.alerts.BarkForwardConfig
@@ -1560,5 +1561,90 @@ class RemoteRestockCoreStateTest {
         releaseFirstTestPush.complete(Unit)
         assertTrue(push1.await().isSuccess)
         assertFalse("isTestingPush must clear to false once all ops finish", coordinator.stateFlow.value.isTestingPush)
+    }
+
+    @Test
+    fun `RemoteRestockCoordinator pullLatestNow auto-upgrades outdated v1 remote daemon via syncConfigLocked and skips when already v2`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val repo = RestockRepositoryImpl(
+            storeFile = File(tempDir, "coord_v2_upgrade_store.json"),
+            clockMillis = { fakeClockMillis },
+            ioDispatcher = testDispatcher,
+        )
+        val overrideStore = RemotePushOverrideStore(
+            storeFile = File(tempDir, "coord_v2_upgrade_override.json"),
+            secretCipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey()),
+            ioDispatcher = testDispatcher,
+        )
+        val alertForwarder = FakeAlertForwarder()
+        val sshVault = FakeSshVaultRepository(
+            listOf(
+                SshServerProfile(id = "zgo9929", alias = "zgo9929", host = "198.51.100.99", encryptedSecret = "enc"),
+            ),
+        )
+        repo.updateSettings {
+            it.copy(
+                cloudHost = CloudRestockHostSettings(
+                    enabled = true,
+                    hostedServerId = "zgo9929",
+                    hostedServerAliasSnapshot = "zgo9929",
+                    pendingRemoteSync = false,
+                    healthState = CloudHostHealthState.HEALTHY,
+                ),
+            )
+        }
+
+        val remotePort = FakeRemoteExecutionPort().apply {
+            nextHealthResult = Result.success(
+                RemoteHostHealthCheckResult(
+                    reachable = true,
+                    daemonRunning = true,
+                    keepAliveModeLabel = "systemd",
+                    lastHeartbeatEpochMillis = fakeClockMillis + 1_000L,
+                    pulledSnapshot = RemotePulledSnapshot(
+                        daemonRunning = true,
+                        keepAliveModeLabel = "systemd",
+                        scriptVersion = 1, // Outdated v1 running daemon!
+                        lastHeartbeatEpochMillis = fakeClockMillis + 1_000L,
+                    ),
+                ),
+            )
+        }
+        val coordinator = RemoteRestockCoordinator(
+            restockRepository = repo,
+            remotePushOverrideStore = overrideStore,
+            alertForwarder = alertForwarder,
+            sshVaultRepository = sshVault,
+            executionPort = remotePort,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+        )
+
+        // 1. Pulling from a running v1 daemon triggers automatic syncConfigLocked() upgrade!
+        val v1Pull = coordinator.pullLatestNow()
+        assertTrue(v1Pull.isSuccess)
+        assertEquals(1, remotePort.pushCalls.size)
+        assertEquals("zgo9929", remotePort.pushCalls.single().serverId)
+        assertEquals(CloudHostHealthState.HEALTHY, repo.getSettingsSnapshot().cloudHost.healthState)
+        assertFalse(repo.getSettingsSnapshot().cloudHost.pendingRemoteSync)
+
+        // 2. Once remote daemon reports CURRENT_SCRIPT_VERSION (2), subsequent pull does NOT push redundantly!
+        remotePort.nextHealthResult = Result.success(
+            RemoteHostHealthCheckResult(
+                reachable = true,
+                daemonRunning = true,
+                keepAliveModeLabel = "systemd",
+                lastHeartbeatEpochMillis = fakeClockMillis + 2_000L,
+                pulledSnapshot = RemotePulledSnapshot(
+                    daemonRunning = true,
+                    keepAliveModeLabel = "systemd",
+                    scriptVersion = RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION,
+                    lastHeartbeatEpochMillis = fakeClockMillis + 2_000L,
+                ),
+            ),
+        )
+        val v2Pull = coordinator.pullLatestNow()
+        assertTrue(v2Pull.isSuccess)
+        assertEquals(1, remotePort.pushCalls.size)
     }
 }

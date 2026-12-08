@@ -318,6 +318,7 @@ data class RemotePullResult(
     val state: RemoteDaemonStateDto? = null,
     val events: List<RemoteRestockWaveEventDto> = emptyList(),
     val localFlareSolverrReachable: Boolean = false,
+    val installedScriptVersion: Int? = null,
 )
 
 /**

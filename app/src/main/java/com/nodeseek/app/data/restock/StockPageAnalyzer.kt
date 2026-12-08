@@ -271,6 +271,7 @@ class StockPageAnalyzer(
             resolvedUrl = resolvedOrderUrl,
             finalUrl = finalUrl,
             doc = doc,
+            httpStatusCode = httpStatusCode,
             customInStockKeyword = customInStockKeyword,
             customOutOfStockKeyword = customOutOfStockKeyword,
         )
@@ -506,6 +507,7 @@ class StockPageAnalyzer(
         resolvedUrl: String,
         finalUrl: String,
         doc: Document,
+        httpStatusCode: Int = 200,
         customInStockKeyword: String,
         customOutOfStockKeyword: String,
     ): StockEvaluation {
@@ -685,10 +687,76 @@ class StockPageAnalyzer(
             )
         }
 
+        if (httpStatusCode == 200 && isUnrenderedSpaShell(doc, cleanedDoc, fullVisibleText)) {
+            return StockEvaluation(
+                status = RestockStockStatus.UNKNOWN,
+                signal = SPA_DYNAMIC_SHELL_SIGNAL,
+            )
+        }
+
         return StockEvaluation(
             status = RestockStockStatus.UNKNOWN,
             signal = "未识别到明确库存标识，建议配置自定义关键词",
         )
+    }
+
+    private fun isUnrenderedSpaShell(
+        doc: Document,
+        cleanedDoc: Document,
+        fullVisibleText: String,
+    ): Boolean {
+        if (fullVisibleText.trim().length >= SPA_MAX_VISIBLE_TEXT_CHARS) return false
+        if (cleanedDoc.selectFirst("form") != null) return false
+
+        val hasSpaRoot = cleanedDoc.selectFirst(
+            "#app, #root, #__nuxt, #__next, #q-app, #svelte, #app-root, app-root",
+        ) != null
+        if (!hasSpaRoot) return false
+
+        val scripts = doc.select("script")
+        for (script in scripts) {
+            val type = script.attr("type").trim().lowercase()
+            val src = script.attr("src").trim().lowercase()
+            if (src.isNotEmpty() && isPassiveTelemetryOrCfScript(src)) continue
+
+            if (type == "module") return true
+            if (src.isNotEmpty() && isSpaBundleScriptSrc(src)) return true
+
+            val inline = script.data()
+            if (inline.isNotEmpty()) {
+                val inlineLower = inline.lowercase()
+                if (!isPassiveTelemetryOrCfScript(inlineLower) && (
+                        inlineLower.contains("__nuxt__") ||
+                            inlineLower.contains("__next_data__") ||
+                            inlineLower.contains("webpackchunk") ||
+                            inlineLower.contains("vite")
+                        )
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isPassiveTelemetryOrCfScript(lowerText: String): Boolean =
+        lowerText.contains("cdn-cgi/challenge-platform") ||
+            lowerText.contains("cloudflareinsights.com") ||
+            lowerText.contains("challenges.cloudflare.com/turnstile") ||
+            lowerText.contains("googletagmanager.com") ||
+            lowerText.contains("google-analytics.com")
+
+    private fun isSpaBundleScriptSrc(lowerSrc: String): Boolean {
+        val cleanPath = lowerSrc.substringBefore('?').substringBefore('#')
+        return cleanPath.endsWith(".js") ||
+            cleanPath.endsWith(".mjs") ||
+            cleanPath.endsWith(".ts") ||
+            cleanPath.endsWith(".tsx") ||
+            cleanPath.contains("/assets/") ||
+            cleanPath.contains("/_nuxt/") ||
+            cleanPath.contains("/_next/") ||
+            cleanPath.contains("/static/js/") ||
+            cleanPath.contains("/dist/")
     }
 
     private fun selectFocusContainer(doc: Document, panelType: MerchantPanelType): Element {
@@ -1250,42 +1318,110 @@ class StockPageAnalyzer(
         cfMitigatedHeader: String,
         body: String,
     ): Boolean {
-        if (cfMitigatedHeader.equals("challenge", ignoreCase = true)) return true
+        if (cfMitigatedHeader.trim().equals("challenge", ignoreCase = true)) return true
         val lower = body.lowercase()
-        val hasStrongInterstitialMarker = lower.contains("cdn-cgi/challenge-platform") ||
+        val titleText = extractNormalizedHtmlTitle(lower)
+
+        val hasChallengePlatformOrchestration = lower.contains("cdn-cgi/challenge-platform") && (
+            lower.contains("orchestrate/chl_page") ||
+                lower.contains("orchestrate/managed") ||
+                lower.contains("orchestrate/jsch") ||
+                lower.contains("/turnstile/if/")
+            )
+        val hasStrongInterstitialMarker = hasChallengePlatformOrchestration ||
             lower.contains("attention required! | cloudflare") ||
             lower.contains("<title>just a moment...</title>") ||
             lower.contains("<title>请稍候…</title>") ||
             lower.contains("<title>请稍候...</title>") ||
+            titleText == "just a moment..." ||
+            titleText == "请稍候…" ||
+            titleText == "请稍候..." ||
             lower.contains("_cf_chl_opt") ||
             lower.contains("id=\"challenge-running\"") ||
             lower.contains("id='challenge-running'") ||
+            lower.contains("id=\"cf-challenge-running\"") ||
+            lower.contains("id='cf-challenge-running'") ||
+            lower.contains("id=\"challenge-error-title\"") ||
+            lower.contains("id='challenge-error-title'") ||
             lower.contains("checking if the site connection is secure") ||
             lower.contains("enable javascript and cookies to continue") ||
             (lower.contains("ddos-guard") && (lower.contains("checking your browser") || lower.contains("check.ddos-guard.net")))
-        val hasStandaloneTurnstileGate = (lower.contains("cf-turnstile") || lower.contains("challenges.cloudflare.com/turnstile")) &&
-            !lower.contains("frmconfigureproduct") &&
-            !lower.contains("name=\"billingcycle\"") &&
-            !lower.contains("name='billingcycle'") &&
-            !lower.contains("btn-order-now") &&
-            (
-                lower.contains("verify you are human") ||
-                    lower.contains("just a moment") ||
-                    lower.contains("请稍候") ||
-                    lower.contains("security check") ||
-                    lower.contains("安全验证") ||
-                    lower.contains("ray id")
-                )
+
+        val hasTurnstileMarker = lower.contains("cf-turnstile") ||
+            lower.contains("challenges.cloudflare.com/turnstile")
+        val hasOrderFormMarkers = lower.contains("frmconfigureproduct") ||
+            lower.contains("name=\"billingcycle\"") ||
+            lower.contains("name='billingcycle'") ||
+            lower.contains("btn-order-now")
+        val hasChallengeTitle = titleText.contains("just a moment") ||
+            titleText.contains("请稍候") ||
+            titleText.contains("attention required") ||
+            titleText.contains("security check") ||
+            titleText.contains("安全验证") ||
+            titleText.contains("verify you are human") ||
+            titleText.contains("cloudflare")
+        val hasTurnstileInterstitialPhrase = lower.contains("verify you are human") ||
+            lower.contains("just a moment") ||
+            lower.contains("请稍候") ||
+            lower.contains("security check") ||
+            lower.contains("安全验证") ||
+            lower.contains("ray id")
+        val hasStandaloneTurnstileGate = if (hasTurnstileMarker && !hasOrderFormMarkers) {
+            if (hasChallengeTitle && hasTurnstileInterstitialPhrase) {
+                true
+            } else if (lower.contains("cf-turnstile")) {
+                val hasNormalAppChrome = lower.contains("<nav") ||
+                    lower.contains("type=\"password\"") ||
+                    lower.contains("type='password'") ||
+                    SPA_ROOT_ATTR_REGEX.containsMatchIn(lower)
+                if (hasNormalAppChrome) {
+                    false
+                } else {
+                    val visibleBodyText = extractVisibleBodyTextForChallengeCheck(lower)
+                    visibleBodyText.isNotEmpty() &&
+                        visibleBodyText.length <= 400 &&
+                        (
+                            visibleBodyText.contains("verify you are human") ||
+                                visibleBodyText.contains("just a moment") ||
+                                visibleBodyText.contains("请稍候") ||
+                                visibleBodyText.contains("checking if the site connection is secure") ||
+                                visibleBodyText.contains("performing security verification") ||
+                                visibleBodyText.contains("verify that you are not a robot")
+                            )
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+
         if (statusCode == 200) {
             return hasStrongInterstitialMarker || hasStandaloneTurnstileGate
         }
         if (statusCode != 403 && statusCode != 503 && statusCode != 429) return false
+        val hasNonPassiveChallengePlatform = lower.contains("cdn-cgi/challenge-platform") &&
+            PASSIVE_CF_JSD_REGEX.replace(lower, "").contains("cdn-cgi/challenge-platform")
         return hasStrongInterstitialMarker ||
             hasStandaloneTurnstileGate ||
+            hasNonPassiveChallengePlatform ||
             lower.contains("just a moment...") ||
             lower.contains("请稍候") ||
             lower.contains("cf-turnstile") ||
             lower.contains("verify you are human")
+    }
+
+    private fun extractNormalizedHtmlTitle(lowerHtml: String): String {
+        val raw = HTML_TITLE_REGEX.find(lowerHtml)?.groupValues?.getOrNull(1) ?: return ""
+        return WHITESPACE_REGEX.replace(raw, " ").trim()
+    }
+
+    private fun extractVisibleBodyTextForChallengeCheck(lowerHtml: String): String {
+        val bodySlice = HTML_BODY_REGEX.find(lowerHtml)?.groupValues?.getOrNull(1) ?: lowerHtml
+        val noComments = HTML_COMMENT_REGEX.replace(bodySlice, " ")
+        val noScripts = NON_VISIBLE_BLOCK_REGEX.replace(noComments, " ")
+        val noTags = HTML_TAG_REGEX.replace(noScripts, " ")
+        return WHITESPACE_REGEX.replace(noTags, " ").trim()
     }
 
     private fun readBoundedBody(response: okhttp3.Response): String {
@@ -1301,6 +1437,33 @@ class StockPageAnalyzer(
     companion object {
         private const val MAX_BODY_BYTES = 1_500_000L
         internal const val CF_HOST_CACHE_TTL_MILLIS = 6L * 60L * 60L * 1000L
+        internal const val SPA_MAX_VISIBLE_TEXT_CHARS = 120
+        internal const val SPA_DYNAMIC_SHELL_SIGNAL =
+            "前端动态渲染页面 (SPA)，静态 HTML 未包含库存信息，可配置自定义关键词或监控直出页面"
+
+        private val WHITESPACE_REGEX = Regex("""\s+""")
+        private val HTML_TITLE_REGEX = Regex(
+            """<title\b[^>]*>(.*?)</title>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val HTML_BODY_REGEX = Regex(
+            """<body\b[^>]*>(.*?)</body>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val HTML_COMMENT_REGEX = Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL)
+        private val NON_VISIBLE_BLOCK_REGEX = Regex(
+            """<(script|style|noscript|template|svg)\b[^>]*>.*?</\1>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+        private val PASSIVE_CF_JSD_REGEX = Regex(
+            """cdn-cgi/challenge-platform/(?:h/[a-z0-9_-]+/)?scripts/jsd(?:/[^\s"'<>]*)?""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val SPA_ROOT_ATTR_REGEX = Regex(
+            """\bid\s*=\s*["'](?:app|root|__nuxt|__next|q-app|svelte|app-root)["']""",
+            RegexOption.IGNORE_CASE,
+        )
 
         private val CUSTOM_KEYWORD_SPLIT_REGEX = Regex("""[,，;；\n\r]+""")
 

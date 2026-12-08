@@ -1,6 +1,7 @@
 package com.nodeseek.app.data.restock
 
 import androidx.compose.runtime.Immutable
+import com.nodeseek.app.data.restock.remote.RemoteRestockDaemonScriptBuilder
 import com.nodeseek.app.domain.alerts.AlertForwarder
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.fleet.FleetRepository
@@ -916,12 +917,16 @@ class RemoteRestockCoordinator(
                         val previousHealth = restockRepository.getSettingsSnapshot().cloudHost.healthState
                         var stillPendingSync = restockRepository.getSettingsSnapshot().cloudHost.pendingRemoteSync
                         var syncError: String? = null
+                        val remoteScriptVersion = health.pulledSnapshot?.scriptVersion ?: 0
+                        val needsScriptUpgrade =
+                            remoteScriptVersion in 1 until RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION
 
-                        if (stillPendingSync) {
+                        if (stillPendingSync || needsScriptUpgrade) {
                             val retryResult = syncConfigLocked()
                             if (retryResult.isSuccess) {
                                 stillPendingSync = false
                             } else {
+                                stillPendingSync = true
                                 syncError = retryResult.exceptionOrNull()?.message?.trim()
                                     ?.takeIf { it.isNotEmpty() }
                                     ?: "远端规则同步失败"

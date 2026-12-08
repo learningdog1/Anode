@@ -26,7 +26,7 @@ import java.util.zip.GZIPOutputStream
  */
 object RemoteRestockDaemonScriptBuilder {
 
-    const val CURRENT_SCRIPT_VERSION: Int = 1
+    const val CURRENT_SCRIPT_VERSION: Int = 2
 
     const val REMOTE_BASE_DIR_REL: String = ".anode/restock"
     const val REMOTE_SCRIPT_NAME: String = "anode_restockd.py"
@@ -361,7 +361,14 @@ EOF
         parts += """IS_ROOT=0; [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ] && IS_ROOT=1"""
         parts += """SUDO=""; if [ "${'$'}IS_ROOT" -eq 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then SUDO="sudo -n"; fi"""
         parts += """RELOADED=0"""
-        val systemdAction = if (promoteScriptTmp) "restart" else "reload"
+        val systemdAction = if (promoteScriptTmp) {
+            "restart"
+        } else {
+            parts += """NEED_RESTART=0"""
+            parts += """if [ -f "${'$'}BASE/$REMOTE_STATE_NAME" ]; then _st_ver=$(sed -n 's/.*"scriptVersion"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${'$'}BASE/$REMOTE_STATE_NAME" 2>/dev/null | head -n 1); if [ -n "${'$'}_st_ver" ] && [ "${'$'}_st_ver" != "$CURRENT_SCRIPT_VERSION" ]; then NEED_RESTART=1; fi; fi"""
+            parts += """SYSTEMD_ACTION="reload"; [ "${'$'}NEED_RESTART" -eq 1 ] && SYSTEMD_ACTION="restart""""
+            """"${'$'}SYSTEMD_ACTION""""
+        }
         parts += """if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && [ -f "/etc/systemd/system/$SYSTEMD_SERVICE_NAME" ]; then """ +
             """if systemctl is-active --quiet "$SYSTEMD_SERVICE_NAME" 2>/dev/null; then """ +
             """(${'$'}SUDO systemctl $systemdAction "$SYSTEMD_SERVICE_NAME" 2>/dev/null || ${'$'}SUDO systemctl restart "$SYSTEMD_SERVICE_NAME" 2>/dev/null) && RELOADED=1 || true; """ +
@@ -379,7 +386,7 @@ EOF
         val nonSystemdPidAction = if (promoteScriptTmp) {
             STOP_VERIFIED_PID_SHELL
         } else {
-            """kill -HUP "${'$'}_pid" 2>/dev/null && RELOADED=1 || true"""
+            """if [ "${'$'}NEED_RESTART" -eq 1 ]; then $STOP_VERIFIED_PID_SHELL; else kill -HUP "${'$'}_pid" 2>/dev/null && RELOADED=1 || true; fi"""
         }
         parts += """if [ "${'$'}RELOADED" -eq 0 ] && [ -f "${'$'}BASE/$REMOTE_PID_NAME" ]; then """ +
             """_pid=$(tr -dc '0-9' < "${'$'}BASE/$REMOTE_PID_NAME" 2>/dev/null || true); """ +
@@ -420,23 +427,32 @@ EOF
     ).joinToString("\n")
 
     /**
-     * Runs `anode_restockd.py --probe-url <base64Payload>` wrapped in deterministic JSON markers.
+     * Runs `anode_restockd.py --probe-url <base64Payload>` wrapped in deterministic JSON markers,
+     * optionally atomically promoting a staged `.anode_restockd.py.tmp` upgrade (`0600`) first.
      */
-    fun buildProbeUrlCommand(base64Payload: String): String {
+    fun buildProbeUrlCommand(
+        base64Payload: String,
+        promoteScriptTmp: Boolean = false,
+    ): String {
         val clean = base64Payload.trim()
         require(clean.isNotEmpty() && SAFE_BASE64_REGEX.matches(clean)) {
             "Invalid base64 probe payload"
         }
-        return listOf(
+        val parts = mutableListOf(
             """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
             """BASE="${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
-            """[ -f "${'$'}BASE/$REMOTE_SCRIPT_NAME" ] || { echo "远端守护脚本尚未部署，请先完成云端部署" >&2; exit 4; }""",
-            """printf '%s%s\n' '__ANODE_RESTOCK_' 'JSON_BEGIN__'""",
-            """python3 "${'$'}BASE/$REMOTE_SCRIPT_NAME" --dir "${'$'}BASE" --probe-url '$clean'""",
-            """_rc=${'$'}?""",
-            """printf '\n%s%s\n' '__ANODE_RESTOCK_' 'JSON_END__'""",
-            """exit "${'$'}_rc"""",
-        ).joinToString("\n")
+        )
+        if (promoteScriptTmp) {
+            parts += """mkdir -p "${'$'}HOME/.anode" "${'$'}BASE" && chmod 700 "${'$'}HOME/.anode" "${'$'}BASE""""
+            parts += """if [ -f "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" ]; then chmod 600 "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" && mv -f "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" "${'$'}BASE/$REMOTE_SCRIPT_NAME" || exit 5; fi"""
+        }
+        parts += """[ -f "${'$'}BASE/$REMOTE_SCRIPT_NAME" ] || { echo "远端守护脚本尚未部署，请先完成云端部署" >&2; exit 4; }"""
+        parts += """printf '%s%s\n' '__ANODE_RESTOCK_' 'JSON_BEGIN__'"""
+        parts += """python3 "${'$'}BASE/$REMOTE_SCRIPT_NAME" --dir "${'$'}BASE" --probe-url '$clean'"""
+        parts += """_rc=${'$'}?"""
+        parts += """printf '\n%s%s\n' '__ANODE_RESTOCK_' 'JSON_END__'"""
+        parts += """exit "${'$'}_rc""""
+        return parts.joinToString("\n")
     }
 
     /**
@@ -822,6 +838,26 @@ VOID_HTML_TAGS = {
 }
 SKIP_TEXT_TAGS = {"script", "style", "noscript", "template", "svg"}
 TRAILING_PUNCTUATION = set(".,;:!?)]}\"'，。；")
+SPA_MAX_VISIBLE_TEXT_CHARS = 120
+SPA_DYNAMIC_SHELL_SIGNAL = "前端动态渲染页面 (SPA)，静态 HTML 未包含库存信息，可配置自定义关键词或监控直出页面"
+SPA_ROOT_IDS = {"app", "root", "__nuxt", "__next", "q-app", "svelte", "app-root"}
+
+HTML_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+HTML_BODY_RE = re.compile(r"<body\b[^>]*>(.*?)</body>", re.IGNORECASE | re.DOTALL)
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+NON_VISIBLE_BLOCK_RE = re.compile(
+    r"<(script|style|noscript|template|svg)\b[^>]*>.*?</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+PASSIVE_CF_JSD_RE = re.compile(
+    r"cdn-cgi/challenge-platform/(?:h/[a-z0-9_-]+/)?scripts/jsd(?:/[^\s\"'<>]*)?",
+    re.IGNORECASE,
+)
+SPA_ROOT_ATTR_RE = re.compile(
+    r"\bid\s*=\s*[\"'](?:app|root|__nuxt|__next|q-app|svelte|app-root)[\"']",
+    re.IGNORECASE,
+)
 
 CUSTOM_KEYWORD_SPLIT_RE = re.compile(r"[,，;；\n\r]+")
 PRICE_RE = re.compile(
@@ -1299,6 +1335,27 @@ class DomNode:
     ) -> List["DomNode"]:
         return [el for el in self.iter_elements(exclude_pred=exclude_pred) if pred(el)]
 
+    def iter_all_elements(self) -> List["DomNode"]:
+        out: List[DomNode] = []
+
+        def walk(node: DomNode) -> None:
+            if node.tag == "#text":
+                return
+            if node.tag != "#document":
+                out.append(node)
+            for child in node.children:
+                walk(child)
+
+        walk(self)
+        return out
+
+    def raw_data(self) -> str:
+        parts: List[str] = []
+        for child in self.children:
+            if child.tag == "#text" and child.text_value:
+                parts.append(child.text_value)
+        return "".join(parts)
+
     def collect_visible_text_with_input_values(
         self,
         exclude_pred: Optional[Callable[["DomNode"], bool]] = None,
@@ -1393,45 +1450,114 @@ def has_ancestor(node: DomNode, pred: Callable[[DomNode], bool]) -> bool:
     return False
 
 
+def extract_normalized_html_title(lower_html: str) -> str:
+    m = HTML_TITLE_RE.search(lower_html or "")
+    if m is None:
+        return ""
+    return re.sub(r"\s+", " ", m.group(1)).strip()
+
+
+def extract_visible_body_text_for_challenge_check(lower_html: str) -> str:
+    m = HTML_BODY_RE.search(lower_html or "")
+    body_slice = m.group(1) if m is not None else (lower_html or "")
+    no_comments = HTML_COMMENT_RE.sub(" ", body_slice)
+    no_scripts = NON_VISIBLE_BLOCK_RE.sub(" ", no_comments)
+    no_tags = HTML_TAG_RE.sub(" ", no_scripts)
+    return re.sub(r"\s+", " ", no_tags).strip()
+
+
 def is_cloudflare_challenge(status_code: int, cf_mitigated: str, body: str) -> bool:
     if (cf_mitigated or "").strip().lower() == "challenge":
         return True
     lower = (body or "").lower()
+    title_text = extract_normalized_html_title(lower)
+
+    has_platform_orchestration = "cdn-cgi/challenge-platform" in lower and (
+        "orchestrate/chl_page" in lower
+        or "orchestrate/managed" in lower
+        or "orchestrate/jsch" in lower
+        or "/turnstile/if/" in lower
+    )
     has_strong_marker = (
-        "cdn-cgi/challenge-platform" in lower
+        has_platform_orchestration
         or "attention required! | cloudflare" in lower
         or "<title>just a moment...</title>" in lower
         or "<title>请稍候…</title>" in lower
         or "<title>请稍候...</title>" in lower
+        or title_text == "just a moment..."
+        or title_text == "请稍候…"
+        or title_text == "请稍候..."
         or "_cf_chl_opt" in lower
         or 'id="challenge-running"' in lower
         or "id='challenge-running'" in lower
+        or 'id="cf-challenge-running"' in lower
+        or "id='cf-challenge-running'" in lower
+        or 'id="challenge-error-title"' in lower
+        or "id='challenge-error-title'" in lower
         or "checking if the site connection is secure" in lower
         or "enable javascript and cookies to continue" in lower
         or ("ddos-guard" in lower and ("checking your browser" in lower or "check.ddos-guard.net" in lower))
     )
-    has_standalone_turnstile = (
-        ("cf-turnstile" in lower or "challenges.cloudflare.com/turnstile" in lower)
-        and "frmconfigureproduct" not in lower
-        and 'name="billingcycle"' not in lower
-        and "name='billingcycle'" not in lower
-        and "btn-order-now" not in lower
-        and (
-            "verify you are human" in lower
-            or "just a moment" in lower
-            or "请稍候" in lower
-            or "security check" in lower
-            or "安全验证" in lower
-            or "ray id" in lower
-        )
+
+    has_turnstile_marker = ("cf-turnstile" in lower) or ("challenges.cloudflare.com/turnstile" in lower)
+    has_order_form_markers = (
+        "frmconfigureproduct" in lower
+        or 'name="billingcycle"' in lower
+        or "name='billingcycle'" in lower
+        or "btn-order-now" in lower
     )
+    has_challenge_title = (
+        "just a moment" in title_text
+        or "请稍候" in title_text
+        or "attention required" in title_text
+        or "security check" in title_text
+        or "安全验证" in title_text
+        or "verify you are human" in title_text
+        or "cloudflare" in title_text
+    )
+    has_turnstile_phrase = (
+        "verify you are human" in lower
+        or "just a moment" in lower
+        or "请稍候" in lower
+        or "security check" in lower
+        or "安全验证" in lower
+        or "ray id" in lower
+    )
+    has_standalone_turnstile = False
+    if has_turnstile_marker and not has_order_form_markers:
+        if has_challenge_title and has_turnstile_phrase:
+            has_standalone_turnstile = True
+        elif "cf-turnstile" in lower:
+            has_normal_app_chrome = (
+                "<nav" in lower
+                or 'type="password"' in lower
+                or "type='password'" in lower
+                or bool(SPA_ROOT_ATTR_RE.search(lower))
+            )
+            if not has_normal_app_chrome:
+                visible_body = extract_visible_body_text_for_challenge_check(lower)
+                if visible_body and len(visible_body) <= 400 and (
+                    "verify you are human" in visible_body
+                    or "just a moment" in visible_body
+                    or "请稍候" in visible_body
+                    or "checking if the site connection is secure" in visible_body
+                    or "performing security verification" in visible_body
+                    or "verify that you are not a robot" in visible_body
+                ):
+                    has_standalone_turnstile = True
+
     if status_code == 200:
         return has_strong_marker or has_standalone_turnstile
     if status_code not in (403, 503, 429):
         return False
+    has_non_passive_platform = (
+        "cdn-cgi/challenge-platform" in lower
+        and "cdn-cgi/challenge-platform" in PASSIVE_CF_JSD_RE.sub("", lower)
+    )
     return (
         has_strong_marker
         or has_standalone_turnstile
+        or has_non_passive_platform
         or "just a moment..." in lower
         or "请稍候" in lower
         or "cf-turnstile" in lower
@@ -1970,6 +2096,65 @@ def has_active_order_form(
     return False
 
 
+def is_passive_telemetry_or_cf_script(lower_text: str) -> bool:
+    return (
+        "cdn-cgi/challenge-platform" in lower_text
+        or "cloudflareinsights.com" in lower_text
+        or "challenges.cloudflare.com/turnstile" in lower_text
+        or "googletagmanager.com" in lower_text
+        or "google-analytics.com" in lower_text
+    )
+
+
+def is_spa_bundle_script_src(lower_src: str) -> bool:
+    clean_path = lower_src.split("?", 1)[0].split("#", 1)[0]
+    return (
+        clean_path.endswith(".js")
+        or clean_path.endswith(".mjs")
+        or clean_path.endswith(".ts")
+        or clean_path.endswith(".tsx")
+        or "/assets/" in clean_path
+        or "/_nuxt/" in clean_path
+        or "/_next/" in clean_path
+        or "/static/js/" in clean_path
+        or "/dist/" in clean_path
+    )
+
+
+def is_unrendered_spa_shell(doc: DomNode, full_visible_text: str) -> bool:
+    if len((full_visible_text or "").strip()) >= SPA_MAX_VISIBLE_TEXT_CHARS:
+        return False
+    if doc.find_first(lambda n: n.tag == "form") is not None:
+        return False
+    has_spa_root = doc.find_first(
+        lambda n: n.elem_id().lower() in SPA_ROOT_IDS or n.tag == "app-root"
+    ) is not None
+    if not has_spa_root:
+        return False
+    for el in doc.iter_all_elements():
+        if el.tag != "script":
+            continue
+        stype = el.attr("type").strip().lower()
+        src = el.attr("src").strip().lower()
+        if src and is_passive_telemetry_or_cf_script(src):
+            continue
+        if stype == "module":
+            return True
+        if src and is_spa_bundle_script_src(src):
+            return True
+        inline = el.raw_data()
+        if inline:
+            inline_low = inline.lower()
+            if not is_passive_telemetry_or_cf_script(inline_low) and (
+                "__nuxt__" in inline_low
+                or "__next_data__" in inline_low
+                or "webpackchunk" in inline_low
+                or "vite" in inline_low
+            ):
+                return True
+    return False
+
+
 def evaluate_stock_status(
     panel_type: str,
     resolved_url: str,
@@ -1977,6 +2162,7 @@ def evaluate_stock_status(
     doc: DomNode,
     custom_in_kw: str,
     custom_out_kw: str,
+    http_status: int = 200,
 ) -> Dict[str, Any]:
     body = get_doc_body(doc)
     full_visible = body.collect_visible_text_with_input_values()
@@ -2086,6 +2272,9 @@ def evaluate_stock_status(
     if broader_oos is not None:
         return {"status": "OUT_OF_STOCK", "signal": "页面提示缺货：" + broader_oos, "errorMessage": None, "isTransient": False}
 
+    if http_status == 200 and is_unrendered_spa_shell(doc, full_visible):
+        return {"status": "UNKNOWN", "signal": SPA_DYNAMIC_SHELL_SIGNAL, "errorMessage": None, "isTransient": False}
+
     return {"status": "UNKNOWN", "signal": "未识别到明确库存标识，建议配置自定义关键词", "errorMessage": None, "isTransient": False}
 
 
@@ -2121,7 +2310,7 @@ def analyze_html(
     panel_type = detect_panel_type(resolved_order_url, final_url, doc, raw_html)
     title = extract_product_title(doc, final_url or resolved_order_url)
     price_hint = extract_price_hint(doc)
-    ev = evaluate_stock_status(panel_type, resolved_order_url, final_url, doc, custom_in_kw, custom_out_kw)
+    ev = evaluate_stock_status(panel_type, resolved_order_url, final_url, doc, custom_in_kw, custom_out_kw, http_status)
     return {
         "rawUrl": raw_url,
         "resolvedOrderUrl": resolved_order_url,

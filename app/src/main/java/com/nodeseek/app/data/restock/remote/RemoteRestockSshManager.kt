@@ -361,6 +361,7 @@ class RemoteRestockSshManager(
                 state = parsedState,
                 events = parsedEvents,
                 localFlareSolverrReachable = pullStatus.localFlareSolverrReachable,
+                installedScriptVersion = pullStatus.installedScriptVersion,
             )
         }
     }
@@ -391,10 +392,60 @@ class RemoteRestockSshManager(
         }
 
         withRemoteSession(serverId = serverId) { session ->
-            val exec = session.exec(
-                command = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(b64Payload),
-                timeoutMillis = effectiveTimeout,
+            val prepResult = session.exec(
+                command = RemoteRestockDaemonScriptBuilder.buildPrepareDirectoryScript(),
+                timeoutMillis = commandTimeoutMillis,
             )
+            if (prepResult.exitCode != 0) {
+                throw IllegalStateException(
+                    "准备远端探测环境失败（exit=${prepResult.exitCode}）：${prepResult.cleanTail}",
+                )
+            }
+            val detectedVersion = RemoteRestockDaemonScriptBuilder.parsePrepareScriptVersion(prepResult.output)
+            val needsScriptUpgrade =
+                detectedVersion != RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION
+
+            val exec = if (needsScriptUpgrade) {
+                val scriptBytes = RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript()
+                    .toByteArray(StandardCharsets.UTF_8)
+                val filesToStage = listOf(
+                    RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
+                        fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
+                        payloadBytes = scriptBytes,
+                        modeOctal = "600",
+                    ),
+                )
+                if (session.supportsSftp) {
+                    stageRemoteFiles(session, filesToStage)
+                    session.exec(
+                        command = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(
+                            base64Payload = b64Payload,
+                            promoteScriptTmp = true,
+                        ),
+                        timeoutMillis = effectiveTimeout,
+                    )
+                } else {
+                    // Non-SFTP / PANEL_TERMINAL: stage + atomically promote (0600) + run --probe-url
+                    // in ONE terminal session so outdated v1 hosts upgrade seamlessly before probing.
+                    val stageScript = RemoteRestockDaemonScriptBuilder.buildStageFilesViaPythonScript(filesToStage)
+                    val probeScript = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(
+                        base64Payload = b64Payload,
+                        promoteScriptTmp = true,
+                    )
+                    session.exec(
+                        command = "$stageScript\nset +e\n$probeScript",
+                        timeoutMillis = maxOf(stageTimeoutMillis, effectiveTimeout),
+                    )
+                }
+            } else {
+                session.exec(
+                    command = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(
+                        base64Payload = b64Payload,
+                        promoteScriptTmp = false,
+                    ),
+                    timeoutMillis = effectiveTimeout,
+                )
+            }
             if (exec.exitCode != 0) {
                 throw IllegalStateException(
                     "远端商品探测失败（exit=${exec.exitCode}）：${exec.cleanTail}",

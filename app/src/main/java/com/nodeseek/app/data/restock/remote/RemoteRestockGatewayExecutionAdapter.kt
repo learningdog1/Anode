@@ -308,10 +308,18 @@ class RemoteRestockGatewayExecutionAdapter(
             val mappedWatchStatuses = daemonState?.watches.orEmpty().mapValues { (key, dto) ->
                 dto.toDomainWatchStatus(fallbackWatchId = key)
             }
+            val stateVersion = daemonState?.scriptVersion?.takeIf { it > 0 }
+            val diskVersion = installedScriptVersion?.takeIf { it > 0 }
+            val resolvedScriptVersion = when {
+                stateVersion != null && diskVersion != null -> minOf(stateVersion, diskVersion)
+                stateVersion != null -> stateVersion
+                diskVersion != null -> diskVersion
+                else -> 0
+            }
             return RemotePulledSnapshot(
                 daemonRunning = daemonRunning,
                 keepAliveModeLabel = keepAliveMode.toKeepAliveBadgeLabel(),
-                scriptVersion = daemonState?.scriptVersion ?: 0,
+                scriptVersion = resolvedScriptVersion,
                 daemonPid = daemonState?.daemonPid,
                 startedAtEpochMillis = daemonState?.startedAtEpochMillis ?: 0L,
                 lastHeartbeatEpochMillis = daemonState?.lastHeartbeatEpochMillis ?: 0L,

@@ -704,4 +704,181 @@ class StockPageAnalyzerTest {
         )
         assertEquals(RestockStockStatus.UNKNOWN, hiddenBtn.stockStatus)
     }
+
+    @Test
+    fun `HTTP 200 passive Cloudflare JSD scripts and login Turnstile are NOT misclassified as CF challenges, and SPA shells report honest UNKNOWN diagnostics`() = runTest {
+        val flareServer = MockWebServer()
+        flareServer.start()
+        try {
+            val fsAnalyzer = flareSolverrAnalyzer(flareServer)
+
+            // 1. Direct HTTP 200 WHMCS storefront with passive Cloudflare JSD beacon scripts -> IN_STOCK (no FlareSolverr hit!)
+            val whmcsWithPassiveJsd = """
+                <!doctype html>
+                <html>
+                <head><title>Shopping Cart - ZGOCloud</title></head>
+                <body>
+                  <div id="order-standard_cart">
+                    <form id="frmConfigureProduct" action="cart.php?a=confproduct" method="post">
+                      <div class="product-info"><p class="product-title">ZGO LAX 9929 Special</p></div>
+                      <select name="billingcycle" id="inputBillingcycle">
+                        <option value="annually" selected>${'$'}39.90 USD Annually</option>
+                      </select>
+                      <button type="submit" id="btnCompleteProductConfig">Continue</button>
+                    </form>
+                  </div>
+                  <script defer src="https://static.cloudflareinsights.com/beacon.min.js/vcd15cbe7772f49c399c6a5babf22c1241717689176015"></script>
+                  <script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>
+                  <script src="/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js"></script>
+                </body>
+                </html>
+            """.trimIndent()
+            server.enqueue(MockResponse().setResponseCode(200).setBody(whmcsWithPassiveJsd))
+            val whmcsRes = fsAnalyzer.analyzeUrl(server.url("/cart.php?a=add&pid=21").toString())
+            assertEquals(RestockStockStatus.IN_STOCK, whmcsRes.stockStatus)
+            assertFalse(whmcsRes.usedFlareSolverr)
+            assertEquals("ZGO LAX 9929 Special", whmcsRes.detectedTitle)
+            assertEquals(0, flareServer.requestCount)
+
+            // 2. Direct HTTP 200 Vue SPA shell (e.g. akile.io/shop/server?...&productId=21&planId=236&cycle=1)
+            //    with passive Cloudflare JSD script & Turnstile script for login modal -> UNKNOWN with honest SPA signal!
+            val vueSpaWithPassiveJsd = """
+                <!doctype html>
+                <html lang="zh-CN">
+                <head>
+                  <meta charset="UTF-8" />
+                  <title>AkileCloud</title>
+                  <script type="module" crossorigin src="/assets/index-C7x81k2.js"></script>
+                  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+                </head>
+                <body>
+                  <div id="app"></div>
+                  <script>
+                    window.__CF${'$'}cv${'$'}params={r:'9123456',t:'MTc2MDAw'};
+                    var s=document.createElement('script');
+                    s.src='/cdn-cgi/challenge-platform/h/g/scripts/jsd/main.js';
+                    // login modal labels: 安全验证 Ray ID
+                  </script>
+                </body>
+                </html>
+            """.trimIndent()
+            val spaUrl = server.url("/shop/server?areaId=1&nodeId=2&productId=21&planId=236&cycle=1").toString()
+            server.enqueue(MockResponse().setResponseCode(200).setBody(vueSpaWithPassiveJsd))
+            val directSpaRes = fsAnalyzer.analyzeUrl(spaUrl)
+            assertEquals(RestockStockStatus.UNKNOWN, directSpaRes.stockStatus)
+            assertFalse(directSpaRes.usedFlareSolverr)
+            assertEquals(null, directSpaRes.errorMessage)
+            assertTrue(
+                "Expected honest SPA signal, got: ${directSpaRes.matchedSignal}",
+                directSpaRes.matchedSignal.contains("SPA"),
+            )
+            assertEquals(0, flareServer.requestCount)
+
+            // 3. After real CF 403 -> FlareSolverr returns HTTP 200 page that STILL carries passive JSD script
+            //    (must NOT fail with "解盾后页面仍停留在 Cloudflare 安全验证 (HTTP 200)"!)
+            val cfBlockedSpaUrl = server.url("/cf-spa/shop/server?productId=21&planId=236&cycle=1").toString()
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(403)
+                    .addHeader("cf-mitigated", "challenge")
+                    .setBody("<html><head><title>Just a moment...</title></head><body><div id=\"challenge-running\"></div></body></html>"),
+            )
+            val solvedSpaHtmlEscaped = vueSpaWithPassiveJsd
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\n", "\\n")
+            flareServer.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    flareSolverrOkBody(solvedSpaHtmlEscaped, cfBlockedSpaUrl),
+                ),
+            )
+            val solvedSpaRes = fsAnalyzer.analyzeUrl(cfBlockedSpaUrl)
+            assertEquals(RestockStockStatus.UNKNOWN, solvedSpaRes.stockStatus)
+            assertTrue(solvedSpaRes.usedFlareSolverr)
+            assertEquals(null, solvedSpaRes.errorMessage)
+            assertTrue(solvedSpaRes.matchedSignal.contains("SPA"))
+            assertEquals(1, flareServer.requestCount)
+
+            // 4. Non-WHMCS HTTP 200 storefront with real title + login/footer Turnstile script + "安全验证"/"Ray ID"
+            val nonWhmcsWithLoginTurnstile = """
+                <!doctype html>
+                <html>
+                <head>
+                  <title>极光云 - 日本 BGP KVM</title>
+                  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+                </head>
+                <body>
+                  <nav><a href="/login">登录</a></nav>
+                  <main>
+                    <h1>日本东京 BGP 1G</h1>
+                    <p>库存充足 · 现货</p>
+                    <button type="button">立即购买</button>
+                  </main>
+                  <div class="login-modal">
+                    <div class="cf-turnstile" data-sitekey="0x4AAA"></div>
+                    <span>登录需完成安全验证</span>
+                  </div>
+                  <footer>Ray ID: 8a9b0c1d2e</footer>
+                </body>
+                </html>
+            """.trimIndent()
+            val storefrontRes = analyzer.analyzeHtml(
+                rawUrl = "https://jpcloud.example/product/tokyo-1g",
+                html = nonWhmcsWithLoginTurnstile,
+                httpStatusCode = 200,
+            )
+            assertEquals(RestockStockStatus.IN_STOCK, storefrontRes.stockStatus)
+            assertEquals(null, storefrontRes.errorMessage)
+
+            // 5. React/Nuxt/Next unrendered shells also emit SPA UNKNOWN diagnostics
+            val nuxtShell = """
+                <html><head><title>CloudShop</title><script type="module" src="/_nuxt/entry.abc123.js"></script></head>
+                <body><div id="__nuxt"></div></body></html>
+            """.trimIndent()
+            val nuxtRes = analyzer.analyzeHtml(rawUrl = "https://nuxt.example/plan/9", html = nuxtShell)
+            assertEquals(RestockStockStatus.UNKNOWN, nuxtRes.stockStatus)
+            assertTrue(nuxtRes.matchedSignal.contains("SPA"))
+        } finally {
+            flareServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `real Cloudflare 403 503 and HTTP 200 challenge interstitials remain accurately detected`() {
+        val cfOpt200 = analyzer.analyzeHtml(
+            rawUrl = "https://merchant.example/cart.php?a=add&pid=1",
+            html = """<html><head><title>Store</title></head><body><script>window._cf_chl_opt={cvId:'3'};</script></body></html>""",
+            httpStatusCode = 200,
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, cfOpt200.stockStatus)
+        assertTrue(cfOpt200.matchedSignal.contains("Cloudflare"))
+
+        val orchestrate200 = analyzer.analyzeHtml(
+            rawUrl = "https://merchant.example/cart.php?a=add&pid=2",
+            html = """<html><head><title>Checking...</title></head><body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>""",
+            httpStatusCode = 200,
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, orchestrate200.stockStatus)
+
+        val cfChallengeRunning200 = analyzer.analyzeHtml(
+            rawUrl = "https://merchant.example/cart.php?a=add&pid=3",
+            html = """<html><head><title>Please wait</title></head><body><div id="cf-challenge-running">Checking</div></body></html>""",
+            httpStatusCode = 200,
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, cfChallengeRunning200.stockStatus)
+
+        val cf403 = analyzer.analyzeHtml(
+            rawUrl = "https://merchant.example/cart.php?a=add&pid=4",
+            html = """<html><head><title>Just a moment...</title></head><body><div id="challenge-error-title">Blocked</div></body></html>""",
+            httpStatusCode = 403,
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, cf403.stockStatus)
+
+        val cf503 = analyzer.analyzeHtml(
+            rawUrl = "https://merchant.example/cart.php?a=add&pid=5",
+            html = """<html><head><title>请稍候…</title></head><body>正在检查您的浏览器</body></html>""",
+            httpStatusCode = 503,
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, cf503.stockStatus)
+    }
 }
