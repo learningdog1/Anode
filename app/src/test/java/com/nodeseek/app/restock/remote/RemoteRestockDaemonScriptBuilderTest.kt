@@ -1,0 +1,569 @@
+package com.nodeseek.app.restock.remote
+
+import com.nodeseek.app.data.restock.remote.RemoteRestockDaemonScriptBuilder
+import com.nodeseek.app.domain.alerts.WebhookFormatter
+import com.nodeseek.app.domain.restock.MerchantPanelType
+import com.nodeseek.app.domain.restock.RestockStockStatus
+import com.nodeseek.app.domain.restock.remote.RemoteBarkPushDto
+import com.nodeseek.app.domain.restock.remote.RemoteDaemonConfigDto
+import com.nodeseek.app.domain.restock.remote.RemoteDaemonStateDto
+import com.nodeseek.app.domain.restock.remote.RemoteFlareSolverrDto
+import com.nodeseek.app.domain.restock.remote.RemotePushChannelsDto
+import com.nodeseek.app.domain.restock.remote.RemoteRestockWaveEventDto
+import com.nodeseek.app.domain.restock.remote.RemoteTelegramPushDto
+import com.nodeseek.app.domain.restock.remote.RemoteWatchRuleDto
+import com.nodeseek.app.domain.restock.remote.RemoteWebhookPushDto
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+class RemoteRestockDaemonScriptBuilderTest {
+
+    private val json = Json {
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+    }
+
+    private lateinit var tempDir: File
+    private lateinit var scriptFile: File
+    private lateinit var server: HttpServer
+    private var baseUrl: String = ""
+
+    @Before
+    fun setUp() {
+        tempDir = Files.createTempDirectory("anode-restockd-test").toFile()
+        scriptFile = File(tempDir, "anode_restockd.py").apply {
+            writeText(RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript(), StandardCharsets.UTF_8)
+        }
+        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.start()
+        baseUrl = "http://127.0.0.1:${server.address.port}"
+    }
+
+    @After
+    fun tearDown() {
+        runCatching { server.stop(0) }
+        runCatching { tempDir.deleteRecursively() }
+    }
+
+    private fun assumePython3Available() {
+        val available = runCatching {
+            val proc = ProcessBuilder("python3", "--version").start()
+            proc.waitFor(5, TimeUnit.SECONDS) && proc.exitValue() == 0
+        }.getOrDefault(false)
+        Assume.assumeTrue("python3 binary is required to run live daemon script tests", available)
+    }
+
+    private fun runPythonDaemon(vararg args: String): Pair<Int, String> {
+        val cmd = listOf("python3", scriptFile.absolutePath, "--dir", tempDir.absolutePath) + args.toList()
+        val proc = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+        val output = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+        assertTrue("Python process timed out: $output", proc.waitFor(20, TimeUnit.SECONDS))
+        return proc.exitValue() to output
+    }
+
+    @Test
+    fun `generated python script compiles cleanly with zero external deps and zero inbound sockets`() {
+        assumePython3Available()
+        val source = RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript()
+        assertFalse(source.contains("HTTPServer"))
+        assertFalse(source.contains(".bind("))
+        assertFalse(source.contains(".listen("))
+        assertFalse(source.contains("import requests"))
+        assertFalse(source.contains("from bs4"))
+
+        val compileProc = ProcessBuilder("python3", "-m", "py_compile", scriptFile.absolutePath)
+            .redirectErrorStream(true)
+            .start()
+        val compileOut = compileProc.inputStream.bufferedReader().readText()
+        assertTrue(compileProc.waitFor(10, TimeUnit.SECONDS))
+        assertEquals("py_compile failed: $compileOut", 0, compileProc.exitValue())
+
+        val (verExit, verOut) = runPythonDaemon("--version")
+        assertEquals(0, verExit)
+        assertEquals(RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION.toString(), verOut.trim())
+    }
+
+    @Test
+    fun `whmcs out-of-stock to in-stock triggers TG Bark Webhook push once and deduplicates repeat polls`() {
+        assumePython3Available()
+
+        val whmcsOosHtml = """
+            <!doctype html>
+            <html>
+            <head><title>DMIT LAX.Pro.WEE - Shopping Cart</title></head>
+            <body>
+              <header><nav><a class="btn" href="/order">Order Now</a></nav></header>
+              <div id="order-standard_cart">
+                <h1>Out of Stock</h1>
+                <div class="alert alert-danger">We are currently out of stock on this item.</div>
+                <a href="cart.php" class="btn btn-default">Continue Shopping</a>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val whmcsInStockHtml = """
+            <!doctype html>
+            <html>
+            <head><title>Shopping Cart - DMIT</title></head>
+            <body>
+              <div id="order-standard_cart">
+                <form id="frmConfigureProduct" action="cart.php?a=confproduct&i=0" method="post">
+                  <div class="product-info">
+                    <p class="product-title">DMIT LAX.Pro.WEE</p>
+                  </div>
+                  <select name="billingcycle" id="inputBillingcycle">
+                    <option value="annually" selected="selected">${'$'}36.90 USD Annually</option>
+                  </select>
+                  <button type="submit" id="btnCompleteProductConfig" class="btn btn-primary">Continue</button>
+                </form>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val currentStatus = AtomicInteger(200)
+        val currentHtml = AtomicReference(whmcsOosHtml)
+        val tgBodies = CopyOnWriteArrayList<String>()
+        val barkBodies = CopyOnWriteArrayList<String>()
+        val webhookRecords = CopyOnWriteArrayList<Pair<String, Map<String, String>>>()
+
+        server.createContext("/cart.php") { ex ->
+            respondText(ex, currentStatus.get(), currentHtml.get(), "text/html; charset=utf-8")
+        }
+        server.createContext("/tg/bot123456:TOKEN/sendMessage") { ex ->
+            tgBodies += ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            respondText(ex, 200, """{"ok":true,"result":{"message_id":1}}""", "application/json")
+        }
+        server.createContext("/bark/push") { ex ->
+            barkBodies += ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            respondText(ex, 200, """{"code":200,"message":"success"}""", "application/json")
+        }
+        server.createContext("/hook") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            val hdrs = ex.requestHeaders.entries.associate { (k, v) -> k.lowercase() to v.firstOrNull().orEmpty() }
+            webhookRecords += body to hdrs
+            respondText(ex, 200, """{"received":true}""", "application/json")
+        }
+
+        val orderUrl = "$baseUrl/cart.php?a=add&pid=183"
+        val config = RemoteDaemonConfigDto(
+            serverAlias = "Tokyo-Node",
+            pushChannels = RemotePushChannelsDto(
+                telegram = RemoteTelegramPushDto(
+                    enabled = true,
+                    botToken = "123456:TOKEN",
+                    chatId = "-100999",
+                    messageThreadId = 42L,
+                    apiBaseUrl = "$baseUrl/tg",
+                ),
+                bark = RemoteBarkPushDto(
+                    enabled = true,
+                    serverUrl = "$baseUrl/bark",
+                    deviceKey = "my-device-key",
+                    sound = "alarm",
+                    group = "AnodeRestock",
+                ),
+                webhook = RemoteWebhookPushDto(
+                    enabled = true,
+                    url = "$baseUrl/hook",
+                    secretHeaderName = "X-Anode-Secret",
+                    secretValue = "super-secret-42",
+                    customHeaders = mapOf("X-Custom-Tag" to "vps-hunter"),
+                ),
+            ),
+            watches = listOf(
+                RemoteWatchRuleDto(
+                    id = "watch-dmit",
+                    title = "DMIT LAX.Pro.WEE",
+                    rawUrl = orderUrl,
+                    resolvedOrderUrl = orderUrl,
+                    panelType = MerchantPanelType.WHMCS,
+                    pollIntervalSeconds = 30,
+                    isEnabled = true,
+                    sourceTopicId = 777L,
+                ),
+            ),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(config), StandardCharsets.UTF_8)
+
+        // Pass 1: OUT_OF_STOCK -> arms wave, zero pushes
+        val (rc1, out1) = runPythonDaemon("--once")
+        assertEquals("Pass 1 failed: $out1", 0, rc1)
+        val state1 = json.decodeFromString<RemoteDaemonStateDto>(File(tempDir, "state.json").readText())
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, state1.watches["watch-dmit"]?.stockStatus)
+        assertEquals(true, state1.watches["watch-dmit"]?.alertWaveArmed)
+        assertTrue(tgBodies.isEmpty())
+        assertTrue(barkBodies.isEmpty())
+        assertTrue(webhookRecords.isEmpty())
+        assertFalse(File(tempDir, "events.jsonl").exists())
+
+        // Verify strict 0600 permissions on state.json on POSIX filesystems
+        runCatching {
+            val perms = Files.getPosixFilePermissions(File(tempDir, "state.json").toPath())
+            assertEquals("rw-------", PosixFilePermissions.toString(perms))
+        }
+
+        // Pass 2: Transition OUT_OF_STOCK -> IN_STOCK triggers wave push & events.jsonl!
+        currentHtml.set(whmcsInStockHtml)
+        val (rc2, out2) = runPythonDaemon("--once")
+        assertEquals("Pass 2 failed: $out2", 0, rc2)
+        val state2 = json.decodeFromString<RemoteDaemonStateDto>(File(tempDir, "state.json").readText())
+        assertEquals(RestockStockStatus.IN_STOCK, state2.watches["watch-dmit"]?.stockStatus)
+        assertEquals(false, state2.watches["watch-dmit"]?.alertWaveArmed)
+        assertTrue((state2.watches["watch-dmit"]?.lastRestockedEpochMillis ?: 0L) > 0L)
+
+        // Verify events.jsonl content
+        val eventLines = File(tempDir, "events.jsonl").readLines().filter { it.isNotBlank() }
+        assertEquals(1, eventLines.size)
+        val waveEvent = json.decodeFromString<RemoteRestockWaveEventDto>(eventLines.single())
+        assertEquals("watch-dmit", waveEvent.watchItemId)
+        assertEquals(MerchantPanelType.WHMCS, waveEvent.panelType)
+        assertEquals("$36.90/年", waveEvent.priceHint)
+        assertEquals(777L, waveEvent.sourceTopicId)
+
+        // Verify Telegram inline checkout button & message_thread_id
+        assertEquals(1, tgBodies.size)
+        val tgJson = json.parseToJsonElement(tgBodies.single()).jsonObject
+        assertEquals("-100999", tgJson["chat_id"]?.jsonPrimitive?.content)
+        assertEquals(42, tgJson["message_thread_id"]?.jsonPrimitive?.content?.toInt())
+        val inlineBtnUrl = tgJson["reply_markup"]?.jsonObject
+            ?.get("inline_keyboard")?.jsonArray?.get(0)?.jsonArray?.get(0)?.jsonObject
+            ?.get("url")?.jsonPrimitive?.content
+        assertEquals(orderUrl, inlineBtnUrl)
+
+        // Verify Bark click-to-checkout URL
+        assertEquals(1, barkBodies.size)
+        val barkJson = json.parseToJsonElement(barkBodies.single()).jsonObject
+        assertEquals("my-device-key", barkJson["device_key"]?.jsonPrimitive?.content)
+        assertEquals(orderUrl, barkJson["url"]?.jsonPrimitive?.content)
+        assertEquals("alarm", barkJson["sound"]?.jsonPrimitive?.content)
+
+        // Verify Webhook custom headers + HMAC-SHA256 signature parity with WebhookFormatter
+        assertEquals(1, webhookRecords.size)
+        val (whBody, whHeaders) = webhookRecords.single()
+        assertEquals("super-secret-42", whHeaders["x-anode-secret"])
+        assertEquals("vps-hunter", whHeaders["x-custom-tag"])
+        val expectedSig = "sha256=${WebhookFormatter.hmacSha256Hex("super-secret-42", whBody)}"
+        assertEquals(expectedSig, whHeaders["x-anode-signature"])
+
+        // Pass 3: Still IN_STOCK -> MUST deduplicate (no duplicate event or push!)
+        val (rc3, out3) = runPythonDaemon("--once")
+        assertEquals("Pass 3 failed: $out3", 0, rc3)
+        assertEquals(1, tgBodies.size)
+        assertEquals(1, barkBodies.size)
+        assertEquals(1, webhookRecords.size)
+        assertEquals(1, File(tempDir, "events.jsonl").readLines().count { it.isNotBlank() })
+
+        // Pass 4 (HTTP 500) + Pass 5 (IN_STOCK): IN_STOCK -> CHECK_ERROR -> IN_STOCK stays disarmed!
+        currentStatus.set(503)
+        currentHtml.set("Service Unavailable")
+        assertEquals(0, runPythonDaemon("--once").first)
+        currentStatus.set(200)
+        currentHtml.set(whmcsInStockHtml)
+        assertEquals(0, runPythonDaemon("--once").first)
+        assertEquals(1, tgBodies.size)
+    }
+
+    @Test
+    fun `cloudflare challenge routes to FlareSolverr v1 and caches CF-protected host`() {
+        assumePython3Available()
+
+        val directHits = AtomicInteger(0)
+        val flareHits = AtomicInteger(0)
+        val flarePayloads = CopyOnWriteArrayList<String>()
+
+        val cfChallengeHtml = """
+            <html><head><title>Just a moment...</title></head>
+            <body><div id="challenge-running">Checking if the site connection is secure</div>
+            <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>
+        """.trimIndent()
+        val solvedWhmcsHtml = """
+            <html><body>
+              <div id="order-boxes">
+                <div class="product">
+                  <span class="product-title">BWH THE PLAN</span>
+                  <span class="qty">5 Available</span>
+                  <div class="price">${'$'}92.00 USD Annually</div>
+                  <a href="cart.php?a=add&pid=131" class="btn btn-order-now">Order Now</a>
+                </div>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        server.createContext("/cf-shop/cart.php") { ex ->
+            directHits.incrementAndGet()
+            ex.responseHeaders.add("cf-mitigated", "challenge")
+            respondText(ex, 403, cfChallengeHtml, "text/html; charset=utf-8")
+        }
+        server.createContext("/v1") { ex ->
+            flareHits.incrementAndGet()
+            val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            flarePayloads += reqBody
+            val solvedResp = buildString {
+                append("""{"status":"ok","message":"Challenge solved!","solution":{""")
+                append(""""url":"$baseUrl/cf-shop/cart.php?a=add&pid=131","status":200,"userAgent":"Mozilla/5.0","response":""")
+                append(json.encodeToString(solvedWhmcsHtml))
+                append("}}")
+            }
+            respondText(ex, 200, solvedResp, "application/json")
+        }
+
+        val url = "$baseUrl/cf-shop/cart.php?a=add&pid=131"
+        val config = RemoteDaemonConfigDto(
+            serverAlias = "CF-Host",
+            flareSolverr = RemoteFlareSolverrDto(
+                enabled = true,
+                baseUrl = baseUrl,
+                maxTimeoutMillis = 30_000,
+            ),
+            watches = listOf(
+                RemoteWatchRuleDto(
+                    id = "w-cf",
+                    title = "BWH THE PLAN",
+                    rawUrl = url,
+                    resolvedOrderUrl = url,
+                    panelType = MerchantPanelType.WHMCS,
+                    pollIntervalSeconds = 60,
+                    isEnabled = true,
+                ),
+            ),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(config), StandardCharsets.UTF_8)
+
+        // First run: 1 direct fetch -> hits CF -> 1 FlareSolverr /v1 solve
+        val (rc1, out1) = runPythonDaemon("--once")
+        assertEquals("CF pass 1 failed: $out1", 0, rc1)
+        assertEquals(1, directHits.get())
+        assertEquals(1, flareHits.get())
+        val reqJson = json.parseToJsonElement(flarePayloads.single()).jsonObject
+        assertEquals("request.get", reqJson["cmd"]?.jsonPrimitive?.content)
+        assertEquals(url, reqJson["url"]?.jsonPrimitive?.content)
+
+        val state1 = json.decodeFromString<RemoteDaemonStateDto>(File(tempDir, "state.json").readText())
+        assertEquals(RestockStockStatus.IN_STOCK, state1.watches["w-cf"]?.stockStatus)
+        assertTrue(state1.watches["w-cf"]?.lastEvidenceSummary.orEmpty().contains("FlareSolverr"))
+
+        // Second run: host cached in _cfProtectedHosts -> skips direct fetch and goes straight to FlareSolverr!
+        val (rc2, out2) = runPythonDaemon("--once")
+        assertEquals("CF pass 2 failed: $out2", 0, rc2)
+        assertEquals(1, directHits.get())
+        assertEquals(2, flareHits.get())
+    }
+
+    @Test
+    fun `http 429 triggers exponential backoff up to maxBackoffMultiplier and deduplicated block alert`() {
+        assumePython3Available()
+
+        val statusCode = AtomicInteger(429)
+        val webhookAlerts = CopyOnWriteArrayList<String>()
+
+        server.createContext("/limited") { ex ->
+            if (statusCode.get() == 429) {
+                respondText(ex, 429, "Too Many Requests", "text/plain")
+            } else {
+                respondText(ex, 200, "<html><body><div class='out-of-stock'>Sold Out</div></body></html>", "text/html")
+            }
+        }
+        server.createContext("/alert-hook") { ex ->
+            webhookAlerts += ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            respondText(ex, 200, """{"ok":true}""", "application/json")
+        }
+
+        val url = "$baseUrl/limited"
+        val config = RemoteDaemonConfigDto(
+            serverAlias = "Backoff-VPS",
+            maxBackoffMultiplier = 16,
+            consecutiveBlockAlertThreshold = 3,
+            pushChannels = RemotePushChannelsDto(
+                webhook = RemoteWebhookPushDto(enabled = true, url = "$baseUrl/alert-hook"),
+            ),
+            watches = listOf(
+                RemoteWatchRuleDto(
+                    id = "w-429",
+                    title = "RateLimited Plan",
+                    rawUrl = url,
+                    resolvedOrderUrl = url,
+                    pollIntervalSeconds = 60,
+                    isEnabled = true,
+                ),
+            ),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(config), StandardCharsets.UTF_8)
+
+        val expectedMultipliers = listOf(2, 4, 8, 16, 16)
+        expectedMultipliers.forEachIndexed { idx, expectedMult ->
+            val (rc, out) = runPythonDaemon("--once")
+            assertEquals("Run ${idx + 1} failed: $out", 0, rc)
+            val st = json.decodeFromString<RemoteDaemonStateDto>(File(tempDir, "state.json").readText())
+            val w = st.watches["w-429"]!!
+            assertEquals(RestockStockStatus.CHECK_ERROR, w.stockStatus)
+            assertEquals(idx + 1, w.consecutiveBlocks)
+            assertEquals(expectedMult, w.currentBackoffMultiplier)
+            if (idx < 2) {
+                assertEquals(0, webhookAlerts.size)
+            } else {
+                // Fired once at consecutiveBlocks == 3 and deduplicated for 4 & 5
+                assertEquals(1, webhookAlerts.size)
+            }
+        }
+        assertTrue(webhookAlerts.single().contains("restock_block_alert"))
+
+        // Recovery resets consecutiveBlocks & backoff multiplier back to 1
+        statusCode.set(200)
+        assertEquals(0, runPythonDaemon("--once").first)
+        val recovered = json.decodeFromString<RemoteDaemonStateDto>(File(tempDir, "state.json").readText())
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, recovered.watches["w-429"]?.stockStatus)
+        assertEquals(0, recovered.watches["w-429"]?.consecutiveBlocks)
+        assertEquals(1, recovered.watches["w-429"]?.currentBackoffMultiplier)
+    }
+
+    @Test
+    fun `probe-url mode returns structured StockAnalysisResult JSON including FlareSolverr and custom keywords`() {
+        assumePython3Available()
+
+        val customHtml = """
+            <html>
+            <head><title>VirtFusion Tokyo KVM</title></head>
+            <body>
+              <main class="vf-order">
+                <div class="package-name">JP-NVMe-4G</div>
+                <div class="price">€12.50 EUR Monthly</div>
+                <span>MAGIC_AVAILABLE_TOKEN</span>
+              </main>
+            </body>
+            </html>
+        """.trimIndent()
+        server.createContext("/order/package/jp-4g") { ex ->
+            respondText(ex, 200, customHtml, "text/html; charset=utf-8")
+        }
+
+        val payloadJson = """
+            {
+              "rawUrl": "$baseUrl/order/package/jp-4g",
+              "customInStockKeyword": "MAGIC_AVAILABLE_TOKEN",
+              "customOutOfStockKeyword": "",
+              "flareSolverr": {"enabled": false, "baseUrl": "", "maxTimeoutMillis": 30000}
+            }
+        """.trimIndent()
+        val b64 = Base64.getEncoder().encodeToString(payloadJson.toByteArray(StandardCharsets.UTF_8))
+
+        val (rc, out) = runPythonDaemon("--probe-url", b64)
+        assertEquals("--probe-url failed: $out", 0, rc)
+
+        val parsed = json.parseToJsonElement(out.trim()).jsonObject
+        assertEquals("VIRTFUSION", parsed["panelType"]?.jsonPrimitive?.content)
+        assertEquals("IN_STOCK", parsed["stockStatus"]?.jsonPrimitive?.content)
+        assertEquals("JP-NVMe-4G", parsed["detectedTitle"]?.jsonPrimitive?.content)
+        assertEquals("€12.50/月", parsed["detectedPriceHint"]?.jsonPrimitive?.content)
+        assertTrue(parsed["matchedSignal"]?.jsonPrimitive?.content.orEmpty().contains("MAGIC_AVAILABLE_TOKEN"))
+        assertEquals(false, parsed["usedFlareSolverr"]?.jsonPrimitive?.content?.toBoolean())
+    }
+
+    @Test
+    fun `test-push succeeds when enabled channels return 200 and watchdog starts single daemon instance`() {
+        assumePython3Available()
+
+        val testHits = AtomicInteger(0)
+        server.createContext("/test-hook") { ex ->
+            testHits.incrementAndGet()
+            respondText(ex, 200, """{"ok":true}""", "application/json")
+        }
+        val config = RemoteDaemonConfigDto(
+            serverAlias = "Watchdog-Test",
+            pushChannels = RemotePushChannelsDto(
+                webhook = RemoteWebhookPushDto(enabled = true, url = "$baseUrl/test-hook"),
+            ),
+            watches = emptyList(),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(config), StandardCharsets.UTF_8)
+
+        // 1. Test push succeeds
+        val (pushRc, pushOut) = runPythonDaemon("--test-push")
+        assertEquals("test-push failed: $pushOut", 0, pushRc)
+        assertEquals(1, testHits.get())
+
+        // 2. Watchdog starts detached daemon, writes PID + heartbeat, and is idempotent on 2nd call
+        val (wd1Rc, wd1Out) = runPythonDaemon("--watchdog")
+        assertEquals("watchdog 1 failed: $wd1Out", 0, wd1Rc)
+
+        val pidFile = File(tempDir, "daemon.pid")
+        var pid: Long? = null
+        repeat(20) {
+            if (pidFile.isFile) {
+                pid = pidFile.readText().trim().toLongOrNull()
+                if (pid != null) return@repeat
+            }
+            Thread.sleep(100)
+        }
+        assertNotNull("Expected daemon.pid to be created by --watchdog", pid)
+
+        try {
+            // 2nd watchdog invocation must keep the exact same PID (no duplicate daemon)
+            val (wd2Rc, wd2Out) = runPythonDaemon("--watchdog")
+            assertEquals("watchdog 2 failed: $wd2Out", 0, wd2Rc)
+            assertEquals(pid, pidFile.readText().trim().toLongOrNull())
+
+            val state = json.decodeFromString<RemoteDaemonStateDto>(File(tempDir, "state.json").readText())
+            assertEquals(pid, state.daemonPid)
+            assertTrue(state.lastHeartbeatEpochMillis > 0L)
+        } finally {
+            pid?.let { targetPid ->
+                runCatching {
+                    ProcessBuilder("kill", "-TERM", targetPid.toString()).start().waitFor(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `shell script builders enforce loopback Docker binding and safe marker parsing`() {
+        val dockerScript = RemoteRestockDaemonScriptBuilder.buildDeployLoopbackFlareSolverrScript()
+        assertTrue(dockerScript.contains("-p 127.0.0.1:8191:8191"))
+        assertTrue(dockerScript.contains("ghcr.io/flaresolverr/flaresolverr:latest"))
+        assertFalse(dockerScript.contains("0.0.0.0:8191"))
+        assertFalse(dockerScript.contains("-p 8191:8191"))
+
+        val uninstallScript = RemoteRestockDaemonScriptBuilder.buildUninstallAndWipeScript()
+        assertTrue(uninstallScript.contains("grep -v 'anode-restock-watchdog'"))
+        assertTrue(uninstallScript.contains("*anode_restockd.py*"))
+        assertTrue(uninstallScript.contains("rm -rf"))
+
+        val extracted = RemoteRestockDaemonScriptBuilder.extractMarkedJsonPayload(
+            "\u001B[1;32mBanner\u001B[0m\n__ANODE_RESTOCK_JSON_BEGIN__\n{\"ok\":true}\n__ANODE_RESTOCK_JSON_END__\n",
+        )
+        assertEquals("""{"ok":true}""", extracted)
+    }
+
+    private fun respondText(exchange: HttpExchange, code: Int, body: String, contentType: String) {
+        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+        exchange.responseHeaders.set("Content-Type", contentType)
+        exchange.sendResponseHeaders(code, bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+    }
+}
