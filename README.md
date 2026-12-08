@@ -32,7 +32,7 @@
 > 前往 [**GitHub Releases (`v3.1.0`)**](https://github.com/learningdog1/Anode/releases/latest) 下载已签名正式版 `Anode-v3.1.0-release.apk` 直接安装，后续支持在应用内检查与更新。
 
 - **包名与版本**：`com.nodeseek.app` · 当前正式版 `v3.1.0`（`versionCode = 33`）
-- **最新测试版**：[`v3.2.0-rc.1`](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.1)（`versionCode = 34`，Pre-release）— 抢先体验 **VPS 补货监控云端 7×24 秒级托管**，可前往 [GitHub Releases](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.1) 下载或在应用内开启「接收测试版更新」自动获取
+- **最新测试版**：[`v3.2.0-rc.2`](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.2)（`versionCode = 35`，Pre-release）— 抢先体验 **VPS 补货监控云端 7×24 秒级托管（支持直连 SSH 与哪吒 v1 / Komari 探针终端免密一键部署）**，可前往 [GitHub Releases](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.2) 下载或在应用内开启「接收测试版更新」自动获取
 - **系统要求**：Android 8.0+（`minSdk = 26`，`targetSdk = 36`），适配手机、平板与折叠屏双栏浏览
 
 ---
@@ -45,7 +45,7 @@
 | **交易、拼车与风控** | 15 币种 VPS 剩余价值双向折算（总价 / 溢价）、同款市场溢价参考与高清估值参考卡片一键图卡回帖、卖家交易信誉卡（曝光初筛 + 官方交易平台成交明细）、已出结帖脱敏与交割清单、拼车分摊计算器与车位状态管理 |
 | **主机监控与域名资产** | 哪吒 v0/v1 与 Komari（含 RPC2）2s 实时探针、流量耗尽预测与闲置识别、票根式多币种 VPS 资产账本与一键出机发帖、独立域名 RDAP 到期与 HTTPS TLS 证书巡检 |
 | **手机端测机与轻量 SSH** | 物理网卡绑定 ICMP Ping / TCPing、原生并发 `iperf3`、去程与一键 VPS 反向回程 Traceroute、原生 IP 鉴定、自动出图测评报告、购入基线 `Before vs After` 对比、加密 SSH 主机保险库、探针 WebSocket 终端、SFTP 文件抽屉与 NodeQuality 官方四栏导出 |
-| **邮箱、活动与雷达** | 会话隔离 Seek 邮箱（`seek.li`）、OTP 验证码守望与通知栏一键复制、VPS/域名账单邮件自动入库、社区活动聚合与 drand 链上验奖、LET 海外促销聚合、VPS 补货监控（本机巡检 + 自有 VPS 云端 7×24 秒级托管、回环 FlareSolverr 解盾与失联兜底）、关键词/正则脉搏雷达、Telegram Bot 独立通知中心（三步引导自动发现与 14 类全站通知分项订阅）及 Bark / Webhook 外部告警转发 |
+| **邮箱、活动与雷达** | 会话隔离 Seek 邮箱（`seek.li`）、OTP 验证码守望与通知栏一键复制、VPS/域名账单邮件自动入库、社区活动聚合与 drand 链上验奖、LET 海外促销聚合、VPS 补货监控（本机巡检 + 自有 VPS 云端 7×24 秒级托管，支持直连 SSH 与哪吒 v1 / Komari 探针终端免密一键部署、回环 FlareSolverr 解盾与失联兜底）、关键词/正则脉搏雷达、Telegram Bot 独立通知中心（三步引导自动发现与 14 类全站通知分项订阅）及 Bark / Webhook 外部告警转发 |
 | **账号、桌面与数据安全** | 多账号加密分槽隔离切换、一行签到与手气榜、鸡腿/星尘账簿、邀请码与小黑屋公示、Jetpack Glance 桌面小组件与 App Shortcuts、内容过滤屏蔽、v1 明文 JSON 与 v2 口令加密全量备份恢复 |
 
 ---
@@ -166,7 +166,7 @@
 
 - **Telegram Bot 独立通知中心与 14 类全站通知分项订阅**：提供**功能栏与设置双入口**，内置三步式引导接入——支持 `getMe` 机器人校验、`t.me/<bot>?start=anode` 一键唤起、`getUpdates` 自动发现私聊 / 群组 / 频道与超级群话题 `Thread ID`（免手查 Chat ID）、自定义 Bot API 反代地址及 **14 类通知模板实时测试推送**；支持一键预设、按组全选与逐项开关订阅**全站 14 类通知**（帖子回复、`@提及`、社区私信、关键词雷达命中、关注帖追更、探针掉线/恢复、流量预警、VPS 账本与域名 RDAP / TLS 证书临期提醒、VPS 补货有货、LET 海外促销、社区新活动、Seek 邮箱验证码（默认关闭按需开启）与 SSH 测机完成）；网络通道无 Cookie、禁重定向并启用 DNS SSRF 防护，`Bot Token` 与自定义反代地址经 `AES-256-GCM` 加密落盘，排除明文 v1 备份并纳入 v2 口令加密完整备份。
 - **脉搏雷达与多通道告警转发**：支持按版块配置关键词 / 正则表达式与排除词规则、任意帖子一键追更、可调前后台轮询与免打扰时段；除 Telegram Bot 外，亦可按需联动 **Bark / Webhook** 外部告警转发。
-- **VPS 补货监控与云端 7×24 秒级托管**：自动识别 WHMCS / SolusVM / HostBill / VirtFusion 商品链接，支持手机本机后台 `缺货 → 有货` 波次去重巡检，并支持通过内置 SSH 保险库在自有 VPS 上**一键部署零依赖 Python 3 守护进程**（`systemd` / `cron` 双栈保活、**零公网入站端口**）实现云端 7×24 秒级托管；内置 `30s` 秒级随机抖动与 `429/403` 指数退避防封，支持本地回环 `127.0.0.1:8191` 一键 Docker 部署 **FlareSolverr** 解盾与借道实测；支持为灵车小鸡配置 Android Keystore 加密隔离的独立推送凭据（Telegram / Bark / Webhook 云端直推），并联动探针状态与心跳检测，托管机失联时自动切换本机 `WorkManager` 兜底巡检，点击提醒直跳下单或一键录入资产账本。
+- **VPS 补货监控与云端 7×24 秒级托管**：自动识别 WHMCS / SolusVM / HostBill / VirtFusion 商品链接，支持手机本机后台 `缺货 → 有货` 波次去重巡检，并支持通过内置主机保险库（兼容**直连 SSH 与哪吒 v1 / Komari 探针终端免密一键部署托管**）在自有 VPS 上**一键部署零依赖 Python 3 守护进程**（`systemd` / `cron` 双栈保活、**零公网入站端口**）实现云端 7×24 秒级托管；内置 `30s` 秒级随机抖动与 `429/403` 指数退避防封，支持本地回环 `127.0.0.1:8191` 一键 Docker 部署 **FlareSolverr** 解盾与借道实测；支持为灵车小鸡配置 Android Keystore 加密隔离的独立推送凭据（Telegram / Bark / Webhook 云端直推），并联动探针状态与心跳检测，托管机失联时自动切换本机 `WorkManager` 兜底巡检，点击提醒直跳下单或一键录入资产账本。
 - **社区活动与 drand 公平抽奖**：聚合社区抽奖与福利活动（二级状态筛选与可选新活动通知），内置 **drand 链上随机信标开奖与验奖工具**，支持一键生成抽奖链接与核验中奖结果。
 - **海外情报聚合**：接入 LowEndTalk 实时促销监控，内置可配置质量去噪过滤（屏蔽低质推广与非 VPS 帖）、后台新促销通知与一键中文搬运发帖。
 
@@ -230,6 +230,6 @@
 ## 隐私安全与免责声明
 
 - **非官方开源客户端**：Anode 为面向 NodeSeek 社区的第三方开源 Android 客户端，与 NodeSeek 官方无从属或背书关系，基于 [MIT License](LICENSE) 开源。
-- **本地加密、会话隔离与自有 VPS 托管边界**：已禁用 Android 系统云备份（`allowBackup="false"`）；论坛会话 Cookie、雷达规则与卖家备注均保存在本机沙盒，SSH 凭据、探针 Token、Telegram Bot Token / 自定义反代地址、VPS 托管独立推送凭据及各类 API Key 均优先经 **Android Keystore `AES-256-GCM`** 加密保存（不支持 Keystore 的环境将降级为本地无备份软件加密并明确提示），绝不上传第三方中转服务器；外站邮箱、图床、情报、测机与外部告警转发均执行严格无 Cookie 隔离（外部告警转发同时禁用重定向并启用 DNS SSRF 防护）与本机 IP 脱敏，敏感凭据排除于明文 v1 备份之外；启用 VPS 云端托管补货监控时，仅在用户明示确认后通过内置 SSH 保险库向自有 VPS 写入 `0700` / `0600` 权限配置文件（零公网入站端口、FlareSolverr 仅绑定 `127.0.0.1:8191` 回环，支持灵车小鸡独立推送凭据隔离，且解绑或热迁移时自动停止守护进程并清除远端配置）。
+- **本地加密、会话隔离与自有 VPS 托管边界**：已禁用 Android 系统云备份（`allowBackup="false"`）；论坛会话 Cookie、雷达规则与卖家备注均保存在本机沙盒，SSH 凭据、探针 Token、Telegram Bot Token / 自定义反代地址、VPS 托管独立推送凭据及各类 API Key 均优先经 **Android Keystore `AES-256-GCM`** 加密保存（不支持 Keystore 的环境将降级为本地无备份软件加密并明确提示），绝不上传第三方中转服务器；外站邮箱、图床、情报、测机与外部告警转发均执行严格无 Cookie 隔离（外部告警转发同时禁用重定向并启用 DNS SSRF 防护）与本机 IP 脱敏，敏感凭据排除于明文 v1 备份之外；启用 VPS 云端托管补货监控时，仅在用户明示确认后通过内置直连 SSH 或哪吒 v1 / Komari 探针终端向自有 VPS 写入 `0700` / `0600` 权限配置文件（零公网入站端口、FlareSolverr 仅绑定 `127.0.0.1:8191` 回环，支持灵车小鸡独立推送凭据隔离，且解绑或热迁移时自动停止守护进程并清除远端配置）。
 - **口令加密备份**：使用「加密完整备份 (v2)」时，敏感凭据仅存于用户自设口令派生的 `AES-256-GCM` 密文包内，导入后立即由目标设备重新加密落盘。
 - **合规验证**：登录、两步验证（2FA）及站点安全校验均在内置官方 WebView 中由用户手动完成，不以任何自动化脚本规避站点校验。
