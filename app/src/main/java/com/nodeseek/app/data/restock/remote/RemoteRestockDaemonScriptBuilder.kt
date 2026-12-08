@@ -428,11 +428,13 @@ EOF
 
     /**
      * Runs `anode_restockd.py --probe-url <base64Payload>` wrapped in deterministic JSON markers,
-     * optionally atomically promoting a staged `.anode_restockd.py.tmp` upgrade (`0600`) first.
+     * optionally atomically promoting a staged script temp file (`0600`) first with an `EXIT`
+     * cleanup trap so orphaned temp files never linger or collide across concurrent callers.
      */
     fun buildProbeUrlCommand(
         base64Payload: String,
         promoteScriptTmp: Boolean = false,
+        stagedScriptTmpName: String = ".$REMOTE_SCRIPT_NAME.tmp",
     ): String {
         val clean = base64Payload.trim()
         require(clean.isNotEmpty() && SAFE_BASE64_REGEX.matches(clean)) {
@@ -443,8 +445,16 @@ EOF
             """BASE="${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
         )
         if (promoteScriptTmp) {
+            val cleanTmpName = stagedScriptTmpName.trim()
+            require(
+                cleanTmpName.isNotEmpty() &&
+                    cleanTmpName != "." &&
+                    !cleanTmpName.contains("..") &&
+                    SAFE_STAGED_FILENAME_REGEX.matches(cleanTmpName),
+            ) { "Unsafe staged script temp filename: $cleanTmpName" }
+            parts += """trap 'rm -f "${'$'}BASE/$cleanTmpName" 2>/dev/null || true' EXIT HUP INT TERM"""
             parts += """mkdir -p "${'$'}HOME/.anode" "${'$'}BASE" && chmod 700 "${'$'}HOME/.anode" "${'$'}BASE""""
-            parts += """if [ -f "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" ]; then chmod 600 "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" && mv -f "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" "${'$'}BASE/$REMOTE_SCRIPT_NAME" || exit 5; fi"""
+            parts += """[ -f "${'$'}BASE/$cleanTmpName" ] && chmod 600 "${'$'}BASE/$cleanTmpName" && mv -f "${'$'}BASE/$cleanTmpName" "${'$'}BASE/$REMOTE_SCRIPT_NAME" || exit 5"""
         }
         parts += """[ -f "${'$'}BASE/$REMOTE_SCRIPT_NAME" ] || { echo "远端守护脚本尚未部署，请先完成云端部署" >&2; exit 4; }"""
         parts += """printf '%s%s\n' '__ANODE_RESTOCK_' 'JSON_BEGIN__'"""

@@ -46,6 +46,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.UUID
 
 /**
  * Production [RemoteRestockGateway] implementation orchestrating the cloud-hosted Python 3 restock
@@ -408,9 +409,11 @@ class RemoteRestockSshManager(
             val exec = if (needsScriptUpgrade) {
                 val scriptBytes = RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript()
                     .toByteArray(StandardCharsets.UTF_8)
+                val probeTmpName =
+                    ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.probe.${UUID.randomUUID().toString().replace("-", "").take(12)}.tmp"
                 val filesToStage = listOf(
                     RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
-                        fileName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
+                        fileName = probeTmpName,
                         payloadBytes = scriptBytes,
                         modeOctal = "600",
                     ),
@@ -421,19 +424,24 @@ class RemoteRestockSshManager(
                         command = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(
                             base64Payload = b64Payload,
                             promoteScriptTmp = true,
+                            stagedScriptTmpName = probeTmpName,
                         ),
                         timeoutMillis = effectiveTimeout,
                     )
                 } else {
-                    // Non-SFTP / PANEL_TERMINAL: stage + atomically promote (0600) + run --probe-url
-                    // in ONE terminal session so outdated v1 hosts upgrade seamlessly before probing.
+                    // Non-SFTP / PANEL_TERMINAL: install EXIT cleanup trap + stage to a per-call
+                    // unique tmp filename + atomically promote (0600) + run --probe-url in ONE
+                    // terminal session so concurrent pushConfigAndReload never collides.
+                    val cleanupTrap =
+                        """trap 'rm -f "${'$'}HOME/${RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/$probeTmpName" 2>/dev/null || true' EXIT HUP INT TERM"""
                     val stageScript = RemoteRestockDaemonScriptBuilder.buildStageFilesViaPythonScript(filesToStage)
                     val probeScript = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(
                         base64Payload = b64Payload,
                         promoteScriptTmp = true,
+                        stagedScriptTmpName = probeTmpName,
                     )
                     session.exec(
-                        command = "$stageScript\nset +e\n$probeScript",
+                        command = "$cleanupTrap\n$stageScript\nset +e\n$probeScript",
                         timeoutMillis = maxOf(stageTimeoutMillis, effectiveTimeout),
                     )
                 }

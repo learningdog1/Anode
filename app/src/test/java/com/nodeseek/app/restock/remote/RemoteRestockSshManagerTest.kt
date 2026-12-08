@@ -584,15 +584,20 @@ class RemoteRestockSshManagerTest {
         assertEquals(1, muxTransport.openSessionCount)
         assertEquals(1, muxTransport.closedSessionCount)
         assertEquals(1, muxTransport.muxSftpCallCount)
-        val uploadedScript = sftpClient.uploadedFiles["/root/.anode/restock/.anode_restockd.py.tmp"]
-            ?.toString(StandardCharsets.UTF_8)
+        // Must stage to a unique per-call probe tmp filename (never colliding with .anode_restockd.py.tmp!)
+        assertFalse(sftpClient.uploadedFiles.containsKey("/root/.anode/restock/.anode_restockd.py.tmp"))
+        val uploadedPath = sftpClient.uploadedFiles.keys.single()
+        val uniqueTmpRegex = Regex("""^/root/\.anode/restock/(\.anode_restockd\.py\.probe\.[0-9a-f]{12}\.tmp)$""")
+        val tmpName = uniqueTmpRegex.matchEntire(uploadedPath)?.groupValues?.get(1)
+        assertTrue("Expected unique probe tmp path, got: $uploadedPath", tmpName != null)
+        val uploadedScript = sftpClient.uploadedFiles[uploadedPath]?.toString(StandardCharsets.UTF_8)
         assertTrue(
             "Expected latest v${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION} script to be staged",
             uploadedScript.orEmpty().contains("SCRIPT_VERSION = ${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}"),
         )
         val probeCmd = muxTransport.muxExecCommands.last().second
-        assertTrue(probeCmd.contains("chmod 600 \"\${'$'}BASE/.anode_restockd.py.tmp\"".replace("\${'$'}", "$")))
-        assertTrue(probeCmd.contains("mv -f \"\${'$'}BASE/.anode_restockd.py.tmp\"".replace("\${'$'}", "$")))
+        assertTrue(probeCmd.contains("""trap 'rm -f "${'$'}BASE/$tmpName" 2>/dev/null || true' EXIT HUP INT TERM"""))
+        assertTrue(probeCmd.contains("""[ -f "${'$'}BASE/$tmpName" ] && chmod 600 "${'$'}BASE/$tmpName" && mv -f "${'$'}BASE/$tmpName" "${'$'}BASE/anode_restockd.py" || exit 5"""))
         assertTrue(probeCmd.contains("--probe-url"))
 
         val analysis = res.getOrThrow()
@@ -945,9 +950,18 @@ class RemoteRestockSshManagerTest {
                             )
                         }
                         cmd.contains("<<'__ANODE_PAYLOAD__'") && cmd.contains("--probe-url") -> {
-                            // Combined PANEL_TERMINAL probe-url auto-upgrade: run staging + promote locally
-                            // and verify v2 anode_restockd.py is installed with 0600 before mocking HTTP result
+                            // Combined PANEL_TERMINAL probe-url auto-upgrade: verify EXIT cleanup trap &
+                            // per-call unique tmp filename, then run staging + promote locally
+                            assertTrue("Expected EXIT cleanup trap before staging", cmd.startsWith("trap 'rm -f "))
+                            assertTrue("Expected unique probe tmp filename", cmd.contains(".anode_restockd.py.probe."))
+                            assertFalse(
+                                "PANEL_TERMINAL probe upgrade must not touch shared .anode_restockd.py.tmp",
+                                cmd.contains(".anode_restockd.py.tmp"),
+                            )
                             val stageOnly = cmd.substringBefore("\nset +e\n")
+                                .lineSequence()
+                                .filterNot { it.startsWith("trap ") }
+                                .joinToString("\n")
                             val stageOutcome = runLocalSh(stageOnly, fakeHome)
                             assertEquals("Combined probe-url stage failed: ${stageOutcome.output}", 0, stageOutcome.exitCode)
                             val promoteLines = cmd.substringAfter("\nset +e\n")

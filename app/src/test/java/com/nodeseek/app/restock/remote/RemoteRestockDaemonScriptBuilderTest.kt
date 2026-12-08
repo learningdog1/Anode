@@ -909,13 +909,24 @@ class RemoteRestockDaemonScriptBuilderTest {
             val liveScript = File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME)
             liveScript.writeText("#!/usr/bin/env python3\nSCRIPT_VERSION = 1\n", StandardCharsets.UTF_8)
 
-            val stagedScript = File(restockDir, ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp")
+            val uniqueTmpName = ".${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.probe.abcdef123456.tmp"
+            val stagedScript = File(restockDir, uniqueTmpName)
             val latestSource = RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript()
             stagedScript.writeText(latestSource, StandardCharsets.UTF_8)
 
             // Verify version is bumped to 2
             assertEquals(2, RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION)
             assertTrue(latestSource.contains("SCRIPT_VERSION = 2"))
+
+            // Unsafe stagedScriptTmpName must be rejected
+            val badNameRejected = runCatching {
+                RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(
+                    base64Payload = "e30=",
+                    promoteScriptTmp = true,
+                    stagedScriptTmpName = "../evil.tmp",
+                )
+            }.isFailure
+            assertTrue("Expected path traversal stagedScriptTmpName to be rejected", badNameRejected)
 
             val probeUrl = "$baseUrl/probe-promote-check"
             server.createContext("/probe-promote-check") { ex ->
@@ -927,7 +938,9 @@ class RemoteRestockDaemonScriptBuilderTest {
             val cmd = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand(
                 base64Payload = payloadB64,
                 promoteScriptTmp = true,
+                stagedScriptTmpName = uniqueTmpName,
             )
+            assertTrue(cmd.contains("""trap 'rm -f "${'$'}BASE/$uniqueTmpName" 2>/dev/null || true' EXIT HUP INT TERM"""))
             val proc = ProcessBuilder("/bin/sh", "-c", cmd).apply {
                 environment()["HOME"] = fakeHome.absolutePath
                 redirectErrorStream(true)
@@ -942,6 +955,14 @@ class RemoteRestockDaemonScriptBuilderTest {
                 val perms = Files.getPosixFilePermissions(liveScript.toPath())
                 assertEquals("rw-------", PosixFilePermissions.toString(perms))
             }
+
+            // Missing staged tmp file must fail fast with exit 5 rather than running stale script
+            val missingProc = ProcessBuilder("/bin/sh", "-c", cmd).apply {
+                environment()["HOME"] = fakeHome.absolutePath
+                redirectErrorStream(true)
+            }.start()
+            assertTrue(missingProc.waitFor(10, TimeUnit.SECONDS))
+            assertEquals("Expected missing staged tmp file to exit 5", 5, missingProc.exitValue())
 
             val jsonOut = RemoteRestockDaemonScriptBuilder.extractMarkedJsonPayload(out)
             assertNotNull(jsonOut)
