@@ -6,6 +6,8 @@ import com.nodeseek.app.data.fleet.FleetWorkScheduler
 import com.nodeseek.app.data.fleet.JvmTlsCertificateInspector
 import com.nodeseek.app.data.netbench.NetBenchHistoryStore
 import com.nodeseek.app.data.restock.FlareSolverrClient
+import com.nodeseek.app.data.restock.RemotePushOverrideStore
+import com.nodeseek.app.data.restock.RemoteRestockCoordinator
 import com.nodeseek.app.data.restock.RestockNotificationHelper
 import com.nodeseek.app.data.valuation.ExchangeRateRepository
 import com.nodeseek.app.domain.activity.ActivityMonitorController
@@ -48,6 +50,8 @@ import com.nodeseek.app.domain.repository.PollAndStardustRepository
 import com.nodeseek.app.domain.repository.SessionRepository
 import com.nodeseek.app.domain.repository.SettingsRepository
 import com.nodeseek.app.domain.repository.UserRepository
+import com.nodeseek.app.domain.restock.NoOpRemoteRestockExecutionPort
+import com.nodeseek.app.domain.restock.RemoteRestockExecutionPort
 import com.nodeseek.app.domain.restock.RestockMonitorController
 import com.nodeseek.app.domain.restock.RestockRepository
 import com.nodeseek.app.domain.ssh.SshVaultRepository
@@ -91,6 +95,10 @@ interface AppContainer {
     val restockMonitorController: RestockMonitorController
     val restockNotificationHelper: RestockNotificationHelper
     val flareSolverrClient: FlareSolverrClient
+    val remoteRestockExecutionPort: RemoteRestockExecutionPort
+        get() = NoOpRemoteRestockExecutionPort
+    val remoteRestockHosting: RemoteRestockHostingDependencies
+        get() = NoOpRemoteRestockHostingDependencies
     val activityRepository: ActivityRepository
     val activityMonitorController: ActivityMonitorController
         get() = NoOpActivityMonitorController
@@ -139,6 +147,21 @@ private object DefaultCoilOkHttpHolder {
 
 private object DefaultTlsInspectorHolder {
     val instance: TlsCertificateInspector by lazy { JvmTlsCertificateInspector() }
+}
+
+/**
+ * Non-null wrapper exposed on [AppContainer] for optional VPS cloud-hosted restock coordinator
+ * and encrypted isolated push-override storage, keeping all fake/preview [AppContainer]
+ * implementations source-compatible while ensuring default interface getters never return `null`.
+ */
+interface RemoteRestockHostingDependencies {
+    val coordinator: RemoteRestockCoordinator?
+    val pushOverrideStore: RemotePushOverrideStore?
+}
+
+object NoOpRemoteRestockHostingDependencies : RemoteRestockHostingDependencies {
+    override val coordinator: RemoteRestockCoordinator? = null
+    override val pushOverrideStore: RemotePushOverrideStore? = null
 }
 
 val LocalAppContainer = staticCompositionLocalOf<AppContainer> {

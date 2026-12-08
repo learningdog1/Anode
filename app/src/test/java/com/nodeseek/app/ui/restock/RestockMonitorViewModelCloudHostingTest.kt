@@ -1,0 +1,636 @@
+package com.nodeseek.app.ui.restock
+
+import android.content.Context
+import android.content.ContextWrapper
+import com.nodeseek.app.data.local.SoftwareSettingsSecretCipher
+import com.nodeseek.app.data.restock.FlareSolverrClient
+import com.nodeseek.app.data.restock.RemotePushOverrideStore
+import com.nodeseek.app.data.restock.RemoteRestockCoordinator
+import com.nodeseek.app.data.restock.RestockNotificationHelper
+import com.nodeseek.app.data.restock.RestockRepositoryImpl
+import com.nodeseek.app.data.restock.remote.RemoteRestockGatewayExecutionAdapter
+import com.nodeseek.app.domain.alerts.AlertForwarder
+import com.nodeseek.app.domain.alerts.AlertForwardingConfig
+import com.nodeseek.app.domain.alerts.ChannelDeliveryResult
+import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
+import com.nodeseek.app.domain.alerts.TelegramForwardConfig
+import com.nodeseek.app.domain.restock.CloudFlareSolverrMode
+import com.nodeseek.app.domain.restock.CloudHeartbeatDigestMode
+import com.nodeseek.app.domain.restock.CloudHostHealthState
+import com.nodeseek.app.domain.restock.MerchantPanelType
+import com.nodeseek.app.domain.restock.RestockBackgroundPollOutcome
+import com.nodeseek.app.domain.restock.RestockMonitorController
+import com.nodeseek.app.domain.restock.RestockRuntimeStatus
+import com.nodeseek.app.domain.restock.RestockStockStatus
+import com.nodeseek.app.domain.restock.RestockWatchDraft
+import com.nodeseek.app.domain.restock.StockAnalysisResult
+import com.nodeseek.app.domain.restock.remote.RemoteDaemonConfigDto
+import com.nodeseek.app.domain.restock.remote.RemoteDaemonStateDto
+import com.nodeseek.app.domain.restock.remote.RemoteEnvProbeResult
+import com.nodeseek.app.domain.restock.remote.RemoteFlareSolverrDto
+import com.nodeseek.app.domain.restock.remote.RemoteHeartbeatDigestMode
+import com.nodeseek.app.domain.restock.remote.RemoteKeepAliveMode
+import com.nodeseek.app.domain.restock.remote.RemotePullResult
+import com.nodeseek.app.domain.restock.remote.RemoteRestockGateway
+import com.nodeseek.app.domain.restock.remote.RemoteRestockWaveEventDto
+import com.nodeseek.app.domain.restock.remote.RemoteWatchRuntimeStateDto
+import com.nodeseek.app.domain.ssh.CustomSshPreset
+import com.nodeseek.app.domain.ssh.DecryptedSshCredentials
+import com.nodeseek.app.domain.ssh.SshAuthMethod
+import com.nodeseek.app.domain.ssh.SshExecutionRecord
+import com.nodeseek.app.domain.ssh.SshServerDraft
+import com.nodeseek.app.domain.ssh.SshServerProfile
+import com.nodeseek.app.domain.ssh.SshVaultRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class RestockMonitorViewModelCloudHostingTest {
+
+    private val testDispatcher = StandardTestDispatcher()
+    private lateinit var tempDir: File
+    private var fakeNowMillis: Long = 1_760_100_000_000L
+
+    private class FakeAppContext : ContextWrapper(null) {
+        override fun getApplicationContext(): Context = this
+    }
+
+    private class StubNotificationHelper : RestockNotificationHelper(FakeAppContext()) {
+        override fun ensureChannel() = Unit
+        override fun hasPostNotificationsPermission(): Boolean = true
+        override fun postCloudHostOfflineFallbackNotification(serverAlias: String, reason: String) = Unit
+        override fun cancelCloudHostOfflineFallbackNotification() = Unit
+    }
+
+    private class FakeMonitorController : RestockMonitorController {
+        private val _runtimeStatus = MutableStateFlow(RestockRuntimeStatus())
+        override val runtimeStatus: StateFlow<RestockRuntimeStatus> = _runtimeStatus.asStateFlow()
+        override fun start() = Unit
+        override fun stop() = Unit
+        override fun onForegroundChanged(inForeground: Boolean) = Unit
+        override fun triggerImmediateCheckAll() = Unit
+        override fun triggerCheckSingle(watchId: String) = Unit
+        override suspend fun probeUrl(
+            rawUrl: String,
+            customInStockKeyword: String,
+            customOutOfStockKeyword: String,
+        ): StockAnalysisResult = StockAnalysisResult(
+            rawUrl = rawUrl,
+            resolvedOrderUrl = rawUrl,
+            finalUrl = rawUrl,
+            stockStatus = RestockStockStatus.OUT_OF_STOCK,
+        )
+
+        override suspend fun checkWatchNow(watchId: String): StockAnalysisResult? = null
+        override suspend fun checkAllNow(onlyEnabled: Boolean): List<StockAnalysisResult> = emptyList()
+        override suspend fun runBackgroundPollPass(): RestockBackgroundPollOutcome =
+            RestockBackgroundPollOutcome.Completed()
+    }
+
+    private class FakeAlertForwarder(
+        initial: AlertForwardingConfig = AlertForwardingConfig(),
+    ) : AlertForwarder {
+        private val _configFlow = MutableStateFlow(initial)
+        override val configFlow: StateFlow<AlertForwardingConfig> = _configFlow.asStateFlow()
+        override suspend fun updateConfig(transform: (AlertForwardingConfig) -> AlertForwardingConfig) {
+            _configFlow.update(transform)
+        }
+
+        override suspend fun forward(event: ForwardableAlertEvent): List<ChannelDeliveryResult> = emptyList()
+        override suspend fun sendTestAlert(): List<ChannelDeliveryResult> = emptyList()
+    }
+
+    private class FakeSshVaultRepository(
+        initialServers: List<SshServerProfile>,
+    ) : SshVaultRepository {
+        private val _serversFlow = MutableStateFlow(initialServers)
+        override val serversFlow: StateFlow<List<SshServerProfile>> = _serversFlow.asStateFlow()
+        override val customPresetsFlow: StateFlow<List<CustomSshPreset>> =
+            MutableStateFlow<List<CustomSshPreset>>(emptyList()).asStateFlow()
+        override val recentRunsFlow: StateFlow<List<SshExecutionRecord>> =
+            MutableStateFlow<List<SshExecutionRecord>>(emptyList()).asStateFlow()
+
+        override suspend fun ensureLoaded() = Unit
+        override suspend fun saveServer(draft: SshServerDraft): SshServerProfile = error("unused")
+        override suspend fun deleteServer(serverId: String) = Unit
+        override suspend fun decryptCredentials(profile: SshServerProfile): DecryptedSshCredentials =
+            DecryptedSshCredentials(secret = "secret")
+
+        override suspend fun updateHostKeyFingerprint(
+            serverId: String,
+            fingerprintSha256: String,
+            algorithm: String?,
+        ) = Unit
+
+        override suspend fun markServerConnected(serverId: String, timestampMillis: Long) = Unit
+        override suspend fun saveCustomPreset(preset: CustomSshPreset): CustomSshPreset = preset
+        override suspend fun deleteCustomPreset(presetId: String) = Unit
+        override suspend fun saveRunRecord(record: SshExecutionRecord) = Unit
+        override suspend fun deleteRunRecord(runId: String) = Unit
+        override suspend fun clearRunRecords() = Unit
+    }
+
+    private class FakeRemoteRestockGateway : RemoteRestockGateway {
+        val deployCalls = mutableListOf<Pair<String, RemoteDaemonConfigDto>>()
+        val pushCalls = mutableListOf<Pair<String, RemoteDaemonConfigDto>>()
+        val testPushCalls = mutableListOf<Pair<String, RemoteDaemonConfigDto>>()
+        val loopbackDeployCalls = mutableListOf<String>()
+        val migrateCalls = mutableListOf<Triple<String?, String, RemoteDaemonConfigDto>>()
+        val uninstallCalls = mutableListOf<String>()
+        var pullCount: Int = 0
+
+        var envProbeResult: Result<RemoteEnvProbeResult> = Result.success(
+            RemoteEnvProbeResult(
+                python3Available = true,
+                pythonVersion = "3.11.4",
+                isRoot = true,
+                hasSystemd = true,
+                hasCrontab = true,
+                hasDocker = true,
+                dockerDaemonReady = true,
+                totalMemoryMb = 2048L,
+                availableMemoryMb = 1400L,
+                localFlareSolverrReachable = false,
+                isDaemonRunning = true,
+                keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+            ),
+        )
+        var pullResult: Result<RemotePullResult> = Result.success(
+            RemotePullResult(
+                daemonRunning = true,
+                keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                state = RemoteDaemonStateDto(
+                    scriptVersion = 1,
+                    daemonPid = 9001L,
+                    lastHeartbeatEpochMillis = 1_760_100_050_000L,
+                    watches = emptyMap(),
+                ),
+                events = emptyList(),
+                localFlareSolverrReachable = true,
+            ),
+        )
+        var uninstallResult: Result<Unit> = Result.success(Unit)
+        var pushResult: Result<Unit> = Result.success(Unit)
+
+        override suspend fun probeEnvironment(serverId: String): Result<RemoteEnvProbeResult> =
+            envProbeResult
+
+        override suspend fun deployOrUpgradeDaemon(
+            serverId: String,
+            config: RemoteDaemonConfigDto,
+            initialState: RemoteDaemonStateDto?,
+        ): Result<RemoteEnvProbeResult> {
+            deployCalls += serverId to config
+            return envProbeResult
+        }
+
+        override suspend fun deployLoopbackFlareSolverr(serverId: String): Result<Unit> {
+            loopbackDeployCalls += serverId
+            return Result.success(Unit)
+        }
+
+        override suspend fun pushConfigAndReload(
+            serverId: String,
+            config: RemoteDaemonConfigDto,
+        ): Result<Unit> {
+            pushCalls += serverId to config
+            return pushResult
+        }
+
+        override suspend fun pullStateAndEvents(
+            serverId: String,
+            afterEpochMillis: Long,
+        ): Result<RemotePullResult> {
+            pullCount++
+            return pullResult
+        }
+
+        override suspend fun probeUrlViaRemote(
+            serverId: String,
+            rawUrl: String,
+            customInStockKeyword: String,
+            customOutOfStockKeyword: String,
+            flareSolverr: RemoteFlareSolverrDto,
+        ): Result<StockAnalysisResult> = Result.success(
+            StockAnalysisResult(
+                rawUrl = rawUrl,
+                resolvedOrderUrl = rawUrl,
+                finalUrl = rawUrl,
+                stockStatus = RestockStockStatus.OUT_OF_STOCK,
+            ),
+        )
+
+        override suspend fun sendRemoteTestPush(
+            serverId: String,
+            config: RemoteDaemonConfigDto,
+        ): Result<Unit> {
+            testPushCalls += serverId to config
+            return Result.success(Unit)
+        }
+
+        override suspend fun uninstallAndWipe(serverId: String): Result<Unit> {
+            uninstallCalls += serverId
+            return uninstallResult
+        }
+
+        override suspend fun migrateHost(
+            fromServerId: String?,
+            toServerId: String,
+            config: RemoteDaemonConfigDto,
+        ): Result<RemoteEnvProbeResult> {
+            migrateCalls += Triple(fromServerId, toServerId, config)
+            return envProbeResult
+        }
+    }
+
+    private data class Harness(
+        val repository: RestockRepositoryImpl,
+        val overrideStore: RemotePushOverrideStore,
+        val alertForwarder: FakeAlertForwarder,
+        val gateway: FakeRemoteRestockGateway,
+        val coordinator: RemoteRestockCoordinator,
+        val viewModel: RestockMonitorViewModel,
+    )
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+        tempDir = Files.createTempDirectory("restock-vm-cloud-test").toFile()
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+        tempDir.deleteRecursively()
+    }
+
+    private fun createHarness(
+        testScope: TestScope,
+        globalAlertConfig: AlertForwardingConfig = AlertForwardingConfig(
+            enabled = true,
+            telegram = TelegramForwardConfig(
+                enabled = true,
+                botToken = "10000:AA_GLOBAL_BOT",
+                chatId = "777000",
+            ),
+        ),
+    ): Harness {
+        val cipher = SoftwareSettingsSecretCipher(ByteArray(32) { (it * 7 + 13).toByte() })
+        val overrideStore = RemotePushOverrideStore(
+            storeFile = File(tempDir, "restock_remote_push_override.json"),
+            secretCipher = cipher,
+            ioDispatcher = testDispatcher,
+        )
+        val repository = RestockRepositoryImpl(
+            storeFile = File(tempDir, "restock_monitor_store.json"),
+            clockMillis = { fakeNowMillis },
+            remotePushOverrideStore = overrideStore,
+            ioDispatcher = testDispatcher,
+        )
+        val alertForwarder = FakeAlertForwarder(globalAlertConfig)
+        val sshVault = FakeSshVaultRepository(
+            listOf(
+                SshServerProfile(
+                    id = "srv-hk",
+                    alias = "HK-Edge",
+                    host = "198.51.100.10",
+                    port = 22,
+                    username = "root",
+                    authMethod = SshAuthMethod.PRIVATE_KEY,
+                    encryptedSecret = "enc-key-1",
+                ),
+                SshServerProfile(
+                    id = "srv-jp",
+                    alias = "JP-Backup",
+                    host = "198.51.100.20",
+                    port = 2222,
+                    username = "ubuntu",
+                    authMethod = SshAuthMethod.PASSWORD,
+                    encryptedSecret = "enc-pass-2",
+                ),
+            ),
+        )
+        val gateway = FakeRemoteRestockGateway()
+        val executionPort = RemoteRestockGatewayExecutionAdapter(gateway)
+        val coordinator = RemoteRestockCoordinator(
+            restockRepository = repository,
+            remotePushOverrideStore = overrideStore,
+            alertForwarder = alertForwarder,
+            sshVaultRepository = sshVault,
+            executionPort = executionPort,
+            notificationHelper = StubNotificationHelper(),
+            scope = testScope.backgroundScope,
+            clockMillis = { fakeNowMillis },
+            syncDebounceMillis = 200L,
+        )
+        coordinator.start()
+
+        val viewModel = RestockMonitorViewModel(
+            repository = repository,
+            monitorController = FakeMonitorController(),
+            notificationHelper = StubNotificationHelper(),
+            flareSolverrClient = FlareSolverrClient(),
+            remoteCoordinator = coordinator,
+            remotePushOverrideStore = overrideStore,
+            sshVaultRepository = sshVault,
+            alertForwarder = alertForwarder,
+            clockMillis = { fakeNowMillis },
+        )
+        return Harness(
+            repository = repository,
+            overrideStore = overrideStore,
+            alertForwarder = alertForwarder,
+            gateway = gateway,
+            coordinator = coordinator,
+            viewModel = viewModel,
+        )
+    }
+
+    @Test
+    fun `full cloud wizard deploy with isolated override unlocks 30s intervals and syncs to VPS`() =
+        runTest(testDispatcher) {
+            val h = createHarness(this)
+            val uiJob = backgroundScope.launch { h.viewModel.uiState.collect {} }
+            val bannerJob = backgroundScope.launch { h.viewModel.cloudBannerUiModel.collect {} }
+            val wizardJob = backgroundScope.launch { h.viewModel.wizardUiState.collect {} }
+            advanceUntilIdle()
+
+            // Initially LOCAL_ONLY -> 30s draft clamps to 60s
+            assertEquals(RemoteRestockBannerMode.LOCAL_ONLY, h.viewModel.cloudBannerUiModel.value.mode)
+            h.viewModel.saveWatchDraft(
+                RestockWatchDraft(
+                    rawUrl = "https://merchant.example/cart.php?a=add&pid=1",
+                    title = "Local Clamp Test",
+                    pollIntervalSeconds = 30,
+                    initialStockStatus = RestockStockStatus.OUT_OF_STOCK,
+                ),
+            )
+            advanceUntilIdle()
+            val localItem = h.repository.getWatchItemsSnapshot().single()
+            assertEquals(60, localItem.effectivePollIntervalSeconds)
+
+            // Open cloud hosting wizard, probe selected host, deploy loopback FlareSolverr,
+            // configure isolated Telegram override, test push, and deploy!
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            assertTrue(h.viewModel.isWizardOpen.value)
+            assertEquals("srv-hk", h.viewModel.wizardUiState.value.selectedServerId)
+            assertTrue(h.viewModel.wizardUiState.value.hasGlobalTelegram)
+
+            h.viewModel.probeSelectedCloudServer()
+            advanceUntilIdle()
+            val probe = requireNotNull(h.viewModel.wizardUiState.value.envProbe)
+            assertTrue(probe.python3Available)
+            assertTrue(probe.systemdAvailable)
+            assertTrue(probe.dockerAvailable)
+            assertFalse(probe.loopbackFlareSolverrRunning)
+
+            h.viewModel.deployLoopbackFlareSolverrFromWizard()
+            advanceUntilIdle()
+            assertEquals(listOf("srv-hk"), h.gateway.loopbackDeployCalls)
+            assertTrue(h.viewModel.wizardUiState.value.envProbe?.loopbackFlareSolverrRunning == true)
+
+            h.viewModel.setWizardUseIsolatedPushOverride(true)
+            h.viewModel.updateWizardIsolatedPushDraft(
+                RemotePushOverrideDraft(
+                    telegramEnabled = true,
+                    telegramBotToken = "99999:AA_ISOLATED_VPS_BOT",
+                    telegramChatId = "-100888777",
+                    telegramThreadId = "12",
+                ),
+            )
+            h.viewModel.setWizardFlareSolverrMode(RemoteFlareSolverrMode.LOOPBACK_LOCAL)
+            h.viewModel.setWizardHeartbeatSchedule(RemoteHeartbeatSchedule.DAILY)
+            h.viewModel.setWizardCredentialUploadConsent(true)
+            advanceUntilIdle()
+
+            // Remote test push uses isolated bot token and never modifies global AlertForwarder
+            h.viewModel.sendRemoteTestPushFromWizard()
+            advanceUntilIdle()
+            assertEquals(1, h.gateway.testPushCalls.size)
+            assertEquals(
+                "99999:AA_ISOLATED_VPS_BOT",
+                h.gateway.testPushCalls.single().second.pushChannels.telegram.botToken,
+            )
+            assertEquals("10000:AA_GLOBAL_BOT", h.alertForwarder.configFlow.value.telegram.botToken)
+            assertEquals(true, h.viewModel.wizardUiState.value.remoteTestPushSuccess)
+
+            // Deploy & enable cloud hosting
+            h.viewModel.confirmDeployOrUpdateCloudHost()
+            advanceUntilIdle()
+
+            assertFalse(h.viewModel.isWizardOpen.value)
+            assertEquals(1, h.gateway.deployCalls.size)
+            val deployedCfg = h.gateway.deployCalls.single().second
+            assertEquals("http://127.0.0.1:8191", deployedCfg.flareSolverr.baseUrl)
+            assertEquals(RemoteHeartbeatDigestMode.DAILY, deployedCfg.heartbeatMode)
+            assertEquals("99999:AA_ISOLATED_VPS_BOT", deployedCfg.pushChannels.telegram.botToken)
+
+            // Isolated push override was persisted encrypted in RemotePushOverrideStore
+            assertEquals(
+                "99999:AA_ISOLATED_VPS_BOT",
+                h.overrideStore.ensureLoaded().telegram.botToken,
+            )
+
+            // Banner reflects CLOUD_HEALTHY with HK-Edge & systemd
+            val banner = h.viewModel.cloudBannerUiModel.value
+            assertEquals(RemoteRestockBannerMode.CLOUD_HEALTHY, banner.mode)
+            assertEquals("HK-Edge", banner.serverAlias)
+            assertEquals("systemd", banner.keepAliveBadge)
+            assertTrue(banner.pushSummaryLabel.contains("独立推送"))
+
+            // Now 30s sub-minute interval is UNLOCKED and auto-synced to remote VPS!
+            h.viewModel.updateWatchPollIntervalSeconds(localItem.id, 30)
+            advanceTimeBy(500L)
+            advanceUntilIdle()
+
+            val updatedItem = h.repository.getWatchItemsSnapshot().single()
+            assertEquals(30, updatedItem.pollIntervalSeconds)
+            assertEquals(30, updatedItem.effectivePollIntervalSeconds)
+            assertEquals(1, updatedItem.pollIntervalMinutes)
+            assertTrue(h.gateway.pushCalls.isNotEmpty())
+            assertEquals(30, h.gateway.pushCalls.last().second.watches.single().pollIntervalSeconds)
+
+            uiJob.cancel()
+            bannerJob.cancel()
+            wizardJob.cancel()
+        }
+
+    @Test
+    fun `onScreenEntered pulls missed cloud wave events and updates watch statuses automatically`() =
+        runTest(testDispatcher) {
+            val h = createHarness(this)
+            val uiJob = backgroundScope.launch { h.viewModel.uiState.collect {} }
+            val bannerJob = backgroundScope.launch { h.viewModel.cloudBannerUiModel.collect {} }
+            advanceUntilIdle()
+
+            // When not hosted, onScreenEntered does NOT touch SSH gateway
+            h.viewModel.onScreenEntered()
+            advanceUntilIdle()
+            assertEquals(0, h.gateway.pullCount)
+
+            // Enable cloud hosting & add a watch
+            h.viewModel.saveWatchDraft(
+                RestockWatchDraft(
+                    rawUrl = "https://merchant.example/cart.php?pid=77",
+                    title = "BandwagonHost DC6",
+                    pollIntervalSeconds = 60,
+                    initialStockStatus = RestockStockStatus.OUT_OF_STOCK,
+                ),
+            )
+            advanceUntilIdle()
+            val watchId = h.repository.getWatchItemsSnapshot().single().id
+
+            h.coordinator.deployAndEnable(
+                serverId = "srv-hk",
+                flareSolverrMode = CloudFlareSolverrMode.DISABLED,
+                pushCredentialUploadConsented = true,
+            ).getOrThrow()
+            advanceUntilIdle()
+
+            // Remote VPS observed a restock wave while the app was closed
+            fakeNowMillis += 60_000L
+            h.gateway.pullResult = Result.success(
+                RemotePullResult(
+                    daemonRunning = true,
+                    keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                    state = RemoteDaemonStateDto(
+                        scriptVersion = 1,
+                        lastHeartbeatEpochMillis = fakeNowMillis,
+                        watches = mapOf(
+                            watchId to RemoteWatchRuntimeStateDto(
+                                watchId = watchId,
+                                stockStatus = RestockStockStatus.IN_STOCK,
+                                alertWaveArmed = false,
+                                lastCheckedEpochMillis = fakeNowMillis,
+                                lastRestockedEpochMillis = fakeNowMillis,
+                                lastEvidenceSummary = "Order Now",
+                            ),
+                        ),
+                    ),
+                    events = listOf(
+                        RemoteRestockWaveEventDto(
+                            id = "evt-missed-1",
+                            watchItemId = watchId,
+                            watchTitle = "BandwagonHost DC6",
+                            resolvedOrderUrl = "https://merchant.example/cart.php?pid=77",
+                            panelType = MerchantPanelType.WHMCS,
+                            evidenceSummary = "Order Now",
+                            detectedAtEpochMillis = fakeNowMillis,
+                        ),
+                    ),
+                ),
+            )
+
+            h.viewModel.onScreenEntered()
+            advanceUntilIdle()
+
+            assertEquals(1, h.gateway.pullCount)
+            val uiState = h.viewModel.uiState.value
+            assertEquals(RestockStockStatus.IN_STOCK, uiState.watchItems.single().stockStatus)
+            assertEquals(1, uiState.eventHistory.size)
+            assertEquals("evt-missed-1", uiState.eventHistory.single().id)
+            assertEquals(1, uiState.unreadEventCount)
+
+            uiJob.cancel()
+            bannerJob.cancel()
+        }
+
+    @Test
+    fun `hot migration, offline reconnect probe, and two-step force unbind on dead VPS work cleanly`() =
+        runTest(testDispatcher) {
+            val h = createHarness(this)
+            val bannerJob = backgroundScope.launch { h.viewModel.cloudBannerUiModel.collect {} }
+            val wizardJob = backgroundScope.launch { h.viewModel.wizardUiState.collect {} }
+            advanceUntilIdle()
+
+            // Deploy on srv-hk
+            h.coordinator.deployAndEnable(
+                serverId = "srv-hk",
+                flareSolverrMode = CloudFlareSolverrMode.DISABLED,
+                heartbeatDigestMode = CloudHeartbeatDigestMode.OFF,
+                pushCredentialUploadConsented = true,
+            ).getOrThrow()
+            advanceUntilIdle()
+            assertEquals("HK-Edge", h.viewModel.cloudBannerUiModel.value.serverAlias)
+
+            // Hot migrate srv-hk -> srv-jp via ViewModel
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            h.viewModel.migrateCloudHost("srv-jp")
+            advanceUntilIdle()
+            assertEquals(1, h.gateway.migrateCalls.size)
+            assertEquals("srv-hk", h.gateway.migrateCalls.single().first)
+            assertEquals("srv-jp", h.gateway.migrateCalls.single().second)
+            assertEquals("srv-jp", h.repository.getSettingsSnapshot().cloudHost.hostedServerId)
+            assertEquals("JP-Backup", h.viewModel.cloudBannerUiModel.value.serverAlias)
+
+            // Simulate host offline -> banner transitions to CLOUD_OFFLINE_FALLBACK
+            h.gateway.pullResult = Result.failure(IOException("Host unreachable"))
+            h.viewModel.reconnectAndProbeCloudHost()
+            advanceUntilIdle()
+            assertEquals(
+                RemoteRestockBannerMode.CLOUD_OFFLINE_FALLBACK,
+                h.viewModel.cloudBannerUiModel.value.mode,
+            )
+
+            // Host comes back -> reconnectAndProbeCloudHost restores CLOUD_HEALTHY
+            h.gateway.pullResult = Result.success(
+                RemotePullResult(
+                    daemonRunning = true,
+                    keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                    state = RemoteDaemonStateDto(lastHeartbeatEpochMillis = fakeNowMillis + 5_000L),
+                ),
+            )
+            h.viewModel.reconnectAndProbeCloudHost()
+            advanceUntilIdle()
+            assertEquals(
+                RemoteRestockBannerMode.CLOUD_HEALTHY,
+                h.viewModel.cloudBannerUiModel.value.mode,
+            )
+            assertEquals(
+                CloudHostHealthState.HEALTHY,
+                h.repository.getSettingsSnapshot().cloudHost.healthState,
+            )
+
+            // Destroyed VPS unbind: 1st call fails safely & warns; 2nd call forces local unbind
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            h.gateway.uninstallResult = Result.failure(IOException("VPS destroyed"))
+            h.viewModel.unbindAndWipeCloudHost()
+            advanceUntilIdle()
+            assertTrue(h.repository.getSettingsSnapshot().cloudHost.enabled)
+            assertNotNull(h.viewModel.wizardUiState.value.operationError)
+
+            h.viewModel.unbindAndWipeCloudHost()
+            advanceUntilIdle()
+            assertFalse(h.repository.getSettingsSnapshot().cloudHost.enabled)
+            assertEquals(RemoteRestockBannerMode.LOCAL_ONLY, h.viewModel.cloudBannerUiModel.value.mode)
+            assertFalse(h.viewModel.isWizardOpen.value)
+
+            bannerJob.cancel()
+            wizardJob.cancel()
+        }
+}

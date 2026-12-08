@@ -65,12 +65,17 @@ import com.nodeseek.app.data.repository.SessionRepositoryImpl
 import com.nodeseek.app.data.repository.SharedPreferencesSessionSnapshotStore
 import com.nodeseek.app.data.repository.UserRepositoryImpl
 import com.nodeseek.app.data.restock.FlareSolverrClient
+import com.nodeseek.app.data.restock.RemotePushOverrideStore
+import com.nodeseek.app.data.restock.RemoteRestockCoordinator
 import com.nodeseek.app.data.restock.RestockCheckWorker
 import com.nodeseek.app.data.restock.RestockMonitorControllerImpl
 import com.nodeseek.app.data.restock.RestockNotificationHelper
 import com.nodeseek.app.data.restock.RestockRepositoryImpl
 import com.nodeseek.app.data.restock.RestockWorkScheduler
 import com.nodeseek.app.data.restock.StockPageAnalyzer
+import com.nodeseek.app.data.restock.remote.RemoteRestockGatewayExecutionAdapter
+import com.nodeseek.app.data.restock.remote.RemoteRestockSshManager
+import com.nodeseek.app.data.ssh.JSchSshTransport
 import com.nodeseek.app.data.ssh.SshServerVault
 import com.nodeseek.app.data.trust.OfficialTradeRepositoryImpl
 import com.nodeseek.app.data.trust.SellerTrustRepositoryImpl
@@ -112,8 +117,10 @@ import com.nodeseek.app.domain.repository.AccountCookieVault
 import com.nodeseek.app.domain.repository.SessionRepository
 import com.nodeseek.app.domain.repository.SettingsRepository
 import com.nodeseek.app.domain.repository.UserRepository
+import com.nodeseek.app.domain.restock.RemoteRestockExecutionPort
 import com.nodeseek.app.domain.restock.RestockMonitorController
 import com.nodeseek.app.domain.restock.RestockRepository
+import com.nodeseek.app.domain.restock.remote.RemoteRestockGateway
 import com.nodeseek.app.domain.ssh.SshExecutionRecord
 import com.nodeseek.app.domain.ssh.SshRunStatus
 import com.nodeseek.app.domain.ssh.SshVaultRepository
@@ -580,6 +587,7 @@ class DefaultAppContainer(
                 benchmarkBaselineRepository = benchmarkBaselineRepository,
                 alertForwardingStore = alertForwardingStore,
             ),
+            remotePushOverrideStore = remotePushOverrideStore,
         )
     }
 
@@ -613,12 +621,54 @@ class DefaultAppContainer(
         RestockNotificationHelper(appContext)
     }
 
+    val remotePushOverrideStore: RemotePushOverrideStore by lazy {
+        RemotePushOverrideStore.forContext(appContext)
+    }
+
     override val restockRepository: RestockRepository by lazy {
-        RestockRepositoryImpl(appContext)
+        RestockRepositoryImpl(
+            context = appContext,
+            remotePushOverrideStore = remotePushOverrideStore,
+        )
     }
 
     override val flareSolverrClient: FlareSolverrClient by lazy {
         FlareSolverrClient()
+    }
+
+    val remoteRestockGateway: RemoteRestockGateway by lazy {
+        val sshTransport = JSchSshTransport(vaultRepository = sshVaultRepository)
+        RemoteRestockSshManager(
+            vaultRepository = sshVaultRepository,
+            sshTransport = sshTransport,
+            sftpTransport = sshTransport,
+        )
+    }
+
+    override val remoteRestockExecutionPort: RemoteRestockExecutionPort by lazy {
+        RemoteRestockGatewayExecutionAdapter(gateway = remoteRestockGateway)
+    }
+
+    val remoteRestockCoordinator: RemoteRestockCoordinator by lazy {
+        RemoteRestockCoordinator(
+            restockRepository = restockRepository,
+            remotePushOverrideStore = remotePushOverrideStore,
+            alertForwarder = alertForwarder,
+            sshVaultRepository = sshVaultRepository,
+            fleetRepository = fleetRepository,
+            executionPort = remoteRestockExecutionPort,
+            notificationHelper = restockNotificationHelper,
+            scope = applicationScope,
+        )
+    }
+
+    override val remoteRestockHosting: RemoteRestockHostingDependencies by lazy {
+        object : RemoteRestockHostingDependencies {
+            override val coordinator: RemoteRestockCoordinator
+                get() = remoteRestockCoordinator
+            override val pushOverrideStore: RemotePushOverrideStore
+                get() = remotePushOverrideStore
+        }
     }
 
     val stockPageAnalyzer: StockPageAnalyzer by lazy {
@@ -636,6 +686,8 @@ class DefaultAppContainer(
             notificationHelper = restockNotificationHelper,
             scope = applicationScope,
             alertForwarder = alertForwarder,
+            remoteExecutionPort = remoteRestockExecutionPort,
+            onCloudManualRefresh = remoteRestockCoordinator::refreshFromCloudForManualCheck,
         )
     }
 
@@ -827,6 +879,7 @@ class DefaultAppContainer(
             runCatching { notificationDispatcher.ensureChannels() }
             runCatching { otpWatchNotificationHelper.ensureChannel() }
             runCatching { alertForwardingStore.ensureLoaded() }
+            runCatching { remotePushOverrideStore.ensureLoaded() }
             runCatching { userAgentProvider.initFromContext(appContext) }
             runCatching { startBackgroundRadarScheduling() }
             runCatching { startBackgroundFeatureSchedulers() }
@@ -835,6 +888,14 @@ class DefaultAppContainer(
             runCatching {
                 radarMonitorController.onForegroundChanged(inForeground)
                 radarMonitorController.start()
+            }
+            runCatching {
+                remoteRestockCoordinator.start()
+                if (inForeground) {
+                    applicationScope.launch {
+                        runCatching { remoteRestockCoordinator.onAppLaunchOrForegroundCheck(force = false) }
+                    }
+                }
             }
             runCatching {
                 restockMonitorController.onForegroundChanged(inForeground)
@@ -857,6 +918,9 @@ class DefaultAppContainer(
                 onAppEnteredForeground()
                 radarMonitorController.onForegroundChanged(true)
                 restockMonitorController.onForegroundChanged(true)
+                applicationScope.launch {
+                    runCatching { remoteRestockCoordinator.onAppLaunchOrForegroundCheck(force = false) }
+                }
                 overseasPromoMonitorController.onForegroundChanged(true)
                 activityMonitorController.onForegroundChanged(true)
             } else {

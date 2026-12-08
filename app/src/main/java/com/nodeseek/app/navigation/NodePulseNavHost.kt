@@ -1744,6 +1744,12 @@ fun NodePulseNavHost(
                             item.resolvedOrderUrl.ifBlank { item.rawUrl },
                         )
                     },
+                    remoteCoordinator = container.remoteRestockHosting.coordinator,
+                    remotePushOverrideStore = container.remoteRestockHosting.pushOverrideStore,
+                    sshVaultRepository = container.sshVaultRepository,
+                    alertForwarder = container.alertForwarder,
+                    onOpenLiteSshVault = { _ -> openLiteSsh() },
+                    onOpenNotificationCenter = openTelegramBot,
                 )
             }
 

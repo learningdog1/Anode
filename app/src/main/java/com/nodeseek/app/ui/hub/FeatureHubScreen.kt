@@ -57,6 +57,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.model.AppSettings
+import com.nodeseek.app.domain.restock.CloudHostHealthState
 import com.nodeseek.app.ui.components.CompactCountBadge
 import com.nodeseek.app.ui.telegram.resolveEffectiveTelegramNotificationTypes
 import com.nodeseek.app.ui.theme.NodePulseTheme
@@ -78,6 +79,8 @@ data class FeatureHubTelemetry(
     val totalActivityCount: Int = 0,
     val activeRestockWatchCount: Int = 0,
     val restockUnreadCount: Int = 0,
+    val restockCloudHosted: Boolean = false,
+    val restockCloudOfflineFallback: Boolean = false,
     val fleetServerCount: Int = 0,
     val domainAssetCount: Int = 0,
     val sshServerCount: Int = 0,
@@ -131,6 +134,7 @@ fun FeatureHubScreen(
         val activitySnapshot by appContainer.activityRepository.snapshot.collectAsStateWithLifecycle()
         val restockWatches by appContainer.restockRepository.watchItemsFlow.collectAsStateWithLifecycle()
         val restockEvents by appContainer.restockRepository.eventHistoryFlow.collectAsStateWithLifecycle()
+        val restockSettings by appContainer.restockRepository.settingsFlow.collectAsStateWithLifecycle()
         val fleetAssets by appContainer.fleetRepository.assetsFlow.collectAsStateWithLifecycle()
         val fleetSnapshots by appContainer.fleetRepository.snapshotsFlow.collectAsStateWithLifecycle()
         val sshServers by appContainer.sshVaultRepository.serversFlow.collectAsStateWithLifecycle()
@@ -143,6 +147,7 @@ fun FeatureHubScreen(
             activitySnapshot,
             restockWatches,
             restockEvents,
+            restockSettings.cloudHost,
             fleetAssets,
             fleetSnapshots,
             sshServers,
@@ -155,12 +160,16 @@ fun FeatureHubScreen(
             val tgEnabled = alertForwardingConfig.enabled && tgConfig.enabled
             val tgConfigured = tgConfig.botToken.isNotBlank() && tgConfig.chatId.isNotBlank()
             val tgSubscribedCount = resolveEffectiveTelegramNotificationTypes(alertForwardingConfig).size
+            val restockCloud = restockSettings.cloudHost
             FeatureHubTelemetry(
                 seekMailConfigured = settings.seekMailApiKey.isNotBlank(),
                 ongoingActivityCount = liveCounts.ongoing,
                 totalActivityCount = liveCounts.all,
                 activeRestockWatchCount = restockWatches.count { it.isEnabled },
                 restockUnreadCount = restockEvents.count { !it.isRead },
+                restockCloudHosted = restockCloud.enabled,
+                restockCloudOfflineFallback = restockCloud.enabled &&
+                    restockCloud.healthState == CloudHostHealthState.OFFLINE_FALLBACK,
                 fleetServerCount = maxOf(vpsAssetCount, fleetSnapshots.size),
                 domainAssetCount = domainCount,
                 sshServerCount = sshServers.size,
@@ -225,14 +234,26 @@ fun FeatureHubScreen(
         ),
         FeatureTileItem(
             title = "补货监控",
-            subtitle = "商家库存巡检与到货提醒",
-            icon = Icons.Rounded.NotificationsActive,
-            statusText = if (resolvedTelemetry.activeRestockWatchCount > 0) {
-                "${resolvedTelemetry.activeRestockWatchCount} 项监控"
+            subtitle = if (resolvedTelemetry.restockCloudHosted) {
+                "VPS 云端 7×24 托管 · 断网自动兜底"
             } else {
-                "库存巡检"
+                "商家库存巡检与到货提醒"
             },
-            isStatusHighlighted = resolvedTelemetry.activeRestockWatchCount > 0,
+            icon = Icons.Rounded.NotificationsActive,
+            statusText = when {
+                resolvedTelemetry.restockCloudOfflineFallback -> "托管失联 · 兜底中"
+                resolvedTelemetry.restockCloudHosted ->
+                    if (resolvedTelemetry.activeRestockWatchCount > 0) {
+                        "云端蹲守 · ${resolvedTelemetry.activeRestockWatchCount} 项"
+                    } else {
+                        "云端托管中"
+                    }
+                resolvedTelemetry.activeRestockWatchCount > 0 ->
+                    "${resolvedTelemetry.activeRestockWatchCount} 项监控"
+                else -> "库存巡检"
+            },
+            isStatusHighlighted = resolvedTelemetry.restockCloudHosted ||
+                resolvedTelemetry.activeRestockWatchCount > 0,
             badgeCount = resolvedTelemetry.restockUnreadCount,
             accentColor = tertiary,
             onClick = onOpenRestockMonitor,

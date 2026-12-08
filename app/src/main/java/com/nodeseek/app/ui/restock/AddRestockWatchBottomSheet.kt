@@ -108,6 +108,8 @@ fun AddRestockWatchBottomSheet(
     editingItem: RestockWatchItem? = null,
     defaultPollIntervalMinutes: Int = RestockWatchItem.DEFAULT_POLL_INTERVAL_MINUTES,
     onProbeUrl: (suspend (url: String, customInStockKeyword: String, customOutOfStockKeyword: String) -> StockAnalysisResult)? = null,
+    isCloudHosted: Boolean = false,
+    defaultPollIntervalSeconds: Int = RestockWatchItem.clampPollInterval(defaultPollIntervalMinutes) * 60,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val coroutineScope = rememberCoroutineScope()
@@ -128,10 +130,11 @@ fun AddRestockWatchBottomSheet(
     var selectedPanel by rememberSaveable(editingItem?.id) {
         mutableStateOf<MerchantPanelType?>(editingItem?.panelType)
     }
-    var pollIntervalMinutes by rememberSaveable(editingItem?.id, defaultPollIntervalMinutes) {
+    var pollIntervalSeconds by rememberSaveable(editingItem?.id, defaultPollIntervalSeconds, isCloudHosted) {
         mutableIntStateOf(
-            RestockWatchItem.clampPollInterval(
-                editingItem?.pollIntervalMinutes ?: defaultPollIntervalMinutes,
+            RestockWatchItem.clampPollIntervalSeconds(
+                seconds = editingItem?.effectivePollIntervalSeconds ?: defaultPollIntervalSeconds,
+                allowSubMinute = isCloudHosted,
             ),
         )
     }
@@ -415,7 +418,7 @@ fun AddRestockWatchBottomSheet(
                 }
             }
 
-            // Poll interval chips
+            // Poll interval chips (unlocks 30s when VPS cloud-hosted)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -428,23 +431,20 @@ fun AddRestockWatchBottomSheet(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = "前台轮询间隔（每 $pollIntervalMinutes 分钟）",
+                        text = if (isCloudHosted) {
+                            "云端巡检间隔（${formatRestockIntervalChinese(pollIntervalSeconds)}）"
+                        } else {
+                            "前台轮询间隔（${formatRestockIntervalChinese(pollIntervalSeconds)}）"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    RESTOCK_POLL_INTERVAL_OPTIONS.forEach { minutes ->
-                        FilterChip(
-                            selected = pollIntervalMinutes == minutes,
-                            onClick = { pollIntervalMinutes = minutes },
-                            label = { Text("${minutes}m") },
-                        )
-                    }
-                }
+                RestockIntervalSecondsSelector(
+                    selectedSeconds = pollIntervalSeconds,
+                    isCloudHosted = isCloudHosted,
+                    onSelectSeconds = { pollIntervalSeconds = it },
+                )
             }
 
             PulseGradientDivider()
@@ -532,6 +532,10 @@ fun AddRestockWatchBottomSheet(
                             customInStockKeyword.trim() != editingItem.customInStockKeyword ||
                             customOutOfStockKeyword.trim() != editingItem.customOutOfStockKeyword
                         )
+                    val clampedSeconds = RestockWatchItem.clampPollIntervalSeconds(
+                        seconds = pollIntervalSeconds,
+                        allowSubMinute = isCloudHosted,
+                    )
                     onSave(
                         RestockWatchDraft(
                             rawUrl = trimmed,
@@ -540,7 +544,7 @@ fun AddRestockWatchBottomSheet(
                             priceHint = priceHintText.trim().ifBlank { probeResult?.detectedPriceHint.orEmpty() },
                             customInStockKeyword = customInStockKeyword.trim(),
                             customOutOfStockKeyword = customOutOfStockKeyword.trim(),
-                            pollIntervalMinutes = pollIntervalMinutes,
+                            pollIntervalMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds),
                             isEnabled = editingItem?.isEnabled ?: true,
                             sourceTopicId = sourceTopicId ?: editingItem?.sourceTopicId,
                             initialStockStatus = when {
@@ -554,6 +558,7 @@ fun AddRestockWatchBottomSheet(
                                 else -> editingItem?.lastEvidenceSummary.orEmpty()
                             },
                             editingId = editingItem?.id,
+                            pollIntervalSeconds = clampedSeconds,
                         ),
                     )
                 },
@@ -599,6 +604,8 @@ fun AddRestockWatchBottomSheet(
     onWatchSaved: (RestockWatchItem) -> Unit = {},
 ) {
     val settings by repository.settingsFlow.collectAsStateWithLifecycle()
+    val isCloudHosted = settings.cloudHost.enabled
+    val defaultSeconds = RestockWatchItem.clampPollInterval(settings.defaultPollIntervalMinutes) * 60
     val coroutineScope = rememberCoroutineScope()
     AddRestockWatchBottomSheet(
         onDismiss = onDismiss,
@@ -607,6 +614,8 @@ fun AddRestockWatchBottomSheet(
         initialPriceHint = initialPriceHint,
         sourceTopicId = sourceTopicId,
         defaultPollIntervalMinutes = settings.defaultPollIntervalMinutes,
+        isCloudHosted = isCloudHosted,
+        defaultPollIntervalSeconds = defaultSeconds,
         onProbeUrl = { url, inKw, outKw ->
             controller.probeUrl(
                 rawUrl = url,
@@ -618,6 +627,10 @@ fun AddRestockWatchBottomSheet(
             coroutineScope.launch {
                 val now = System.currentTimeMillis()
                 val resolved = MerchantLinkDetector.resolveOrderUrl(draft.rawUrl)
+                val clampedSeconds = RestockWatchItem.clampPollIntervalSeconds(
+                    seconds = draft.effectivePollIntervalSeconds,
+                    allowSubMinute = isCloudHosted,
+                )
                 val item = RestockWatchItem(
                     id = UUID.randomUUID().toString(),
                     title = draft.title,
@@ -627,7 +640,7 @@ fun AddRestockWatchBottomSheet(
                     priceHint = draft.priceHint,
                     customInStockKeyword = draft.customInStockKeyword,
                     customOutOfStockKeyword = draft.customOutOfStockKeyword,
-                    pollIntervalMinutes = RestockWatchItem.clampPollInterval(draft.pollIntervalMinutes),
+                    pollIntervalMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds),
                     isEnabled = true,
                     stockStatus = draft.initialStockStatus,
                     lastCheckedEpochMillis = if (draft.initialStockStatus != RestockStockStatus.UNKNOWN) now else 0L,
@@ -635,6 +648,8 @@ fun AddRestockWatchBottomSheet(
                     sourceTopicId = draft.sourceTopicId,
                     createdAtEpochMillis = now,
                     alertWaveArmed = draft.initialStockStatus == RestockStockStatus.OUT_OF_STOCK,
+                    pollIntervalSeconds = clampedSeconds,
+                    targetModifiedAtEpochMillis = now,
                 )
                 val saved = repository.addOrUpdateWatch(item)
                 if (draft.initialStockStatus == RestockStockStatus.UNKNOWN) {

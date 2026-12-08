@@ -121,7 +121,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nodeseek.app.data.restock.FlareSolverrClient
 import com.nodeseek.app.data.restock.MerchantLinkDetector
+import com.nodeseek.app.data.restock.RemotePushOverrideStore
+import com.nodeseek.app.data.restock.RemoteRestockCoordinator
 import com.nodeseek.app.data.restock.RestockNotificationHelper
+import com.nodeseek.app.domain.alerts.AlertForwarder
+import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
+import com.nodeseek.app.domain.restock.CloudHostHealthState
 import com.nodeseek.app.domain.restock.RestockEventRecord
 import com.nodeseek.app.domain.restock.RestockMonitorController
 import com.nodeseek.app.domain.restock.RestockMonitorSettings
@@ -129,6 +134,7 @@ import com.nodeseek.app.domain.restock.RestockRepository
 import com.nodeseek.app.domain.restock.RestockRuntimeStatus
 import com.nodeseek.app.domain.restock.RestockStockStatus
 import com.nodeseek.app.domain.restock.RestockWatchItem
+import com.nodeseek.app.domain.ssh.SshVaultRepository
 import com.nodeseek.app.ui.components.CompactCountBadge
 import com.nodeseek.app.ui.components.PulseConfirmDialog
 import com.nodeseek.app.ui.components.PulseDialogTone
@@ -174,6 +180,12 @@ fun RestockMonitorScreen(
     onOpenTopic: ((Long) -> Unit)? = null,
     onImportToServerLedger: ((RestockWatchItem) -> Unit)? = null,
     previewUiState: RestockMonitorUiState? = null,
+    remoteCoordinator: RemoteRestockCoordinator? = null,
+    remotePushOverrideStore: RemotePushOverrideStore? = null,
+    sshVaultRepository: SshVaultRepository? = null,
+    alertForwarder: AlertForwarder = NoOpAlertForwarder,
+    onOpenLiteSshVault: ((serverIdToEdit: String?) -> Unit)? = null,
+    onOpenNotificationCenter: (() -> Unit)? = null,
 ) {
     val viewModel: RestockMonitorViewModel = viewModel(
         factory = RestockMonitorViewModel.factory(
@@ -181,10 +193,24 @@ fun RestockMonitorScreen(
             monitorController = monitorController,
             notificationHelper = notificationHelper,
             flareSolverrClient = flareSolverrClient,
+            remoteCoordinator = remoteCoordinator,
+            remotePushOverrideStore = remotePushOverrideStore,
+            sshVaultRepository = sshVaultRepository,
+            alertForwarder = alertForwarder,
         ),
     )
     val observedUiState by viewModel.uiState.collectAsStateWithLifecycle()
     val uiState = previewUiState ?: observedUiState
+    val observedCloudBanner by viewModel.cloudBannerUiModel.collectAsStateWithLifecycle()
+    val cloudBannerModel = remember(previewUiState, observedCloudBanner) {
+        if (previewUiState != null) {
+            buildRemoteRestockBannerUiModel(cloud = previewUiState.settings.cloudHost)
+        } else {
+            observedCloudBanner
+        }
+    }
+    val isWizardOpen by viewModel.isWizardOpen.collectAsStateWithLifecycle()
+    val wizardUiState by viewModel.wizardUiState.collectAsStateWithLifecycle()
     val isTestingFlareSolverr by viewModel.isTestingFlareSolverr.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
@@ -237,6 +263,12 @@ fun RestockMonitorScreen(
     LaunchedEffect(viewModel) {
         viewModel.snackbarMessages.collect { msg ->
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(viewModel, previewUiState == null) {
+        if (previewUiState == null) {
+            viewModel.onScreenEntered()
         }
     }
 
@@ -351,6 +383,10 @@ fun RestockMonitorScreen(
                 when (page) {
                     0 -> RestockWatchesTabContent(
                         uiState = uiState,
+                        cloudBannerModel = cloudBannerModel,
+                        onOpenCloudWizard = viewModel::openCloudWizard,
+                        onSyncCloudNow = viewModel::syncCloudConfigNow,
+                        onReconnectCloudProbe = viewModel::reconnectAndProbeCloudHost,
                         onQuickUrlChange = viewModel::onQuickUrlChange,
                         onPasteClipboard = {
                             val pasted = readClipboardText(context)
@@ -432,6 +468,10 @@ fun RestockMonitorScreen(
             sourceTopicId = editingItem?.sourceTopicId,
             editingItem = editingItem,
             defaultPollIntervalMinutes = uiState.settings.defaultPollIntervalMinutes,
+            isCloudHosted = uiState.settings.cloudHost.enabled,
+            defaultPollIntervalSeconds = RestockWatchItem.clampPollInterval(
+                uiState.settings.defaultPollIntervalMinutes,
+            ) * 60,
             onProbeUrl = { url, inKw, outKw ->
                 viewModel.probeUrl(
                     rawUrl = url,
@@ -462,12 +502,42 @@ fun RestockMonitorScreen(
         )
     }
 
+    if (isWizardOpen) {
+        RemoteRestockWizardBottomSheet(
+            state = wizardUiState,
+            onDismiss = viewModel::dismissCloudWizard,
+            onSelectServer = viewModel::selectCloudServer,
+            onProbeSelectedServer = viewModel::probeSelectedCloudServer,
+            onOpenLiteSshVault = { serverIdToEdit ->
+                viewModel.dismissCloudWizard()
+                onOpenLiteSshVault?.invoke(serverIdToEdit)
+            },
+            onOpenNotificationCenter = {
+                viewModel.dismissCloudWizard()
+                onOpenNotificationCenter?.invoke()
+            },
+            onToggleIsolatedPushOverride = viewModel::setWizardUseIsolatedPushOverride,
+            onIsolatedPushDraftChange = viewModel::updateWizardIsolatedPushDraft,
+            onToggleCredentialUploadConsent = viewModel::setWizardCredentialUploadConsent,
+            onSendRemoteTestPush = viewModel::sendRemoteTestPushFromWizard,
+            onSelectFlareSolverrMode = viewModel::setWizardFlareSolverrMode,
+            onExternalFlareSolverrUrlChange = viewModel::setWizardExternalFlareSolverrUrl,
+            onSelectFlareSolverrTimeoutSeconds = viewModel::setWizardFlareSolverrTimeoutSeconds,
+            onDeployLoopbackFlareSolverr = viewModel::deployLoopbackFlareSolverrFromWizard,
+            onSelectHeartbeatSchedule = viewModel::setWizardHeartbeatSchedule,
+            onConfirmDeployOrUpdate = viewModel::confirmDeployOrUpdateCloudHost,
+            onMigrateToServer = viewModel::migrateCloudHost,
+            onUnbindAndWipeRemote = viewModel::unbindAndWipeCloudHost,
+        )
+    }
+
     if (intervalPickerItem != null) {
         WatchIntervalPickerDialog(
             item = intervalPickerItem,
+            isCloudHosted = uiState.settings.cloudHost.enabled,
             onDismiss = { intervalPickerWatchId = null },
-            onSelectInterval = { minutes ->
-                viewModel.updateWatchPollInterval(intervalPickerItem.id, minutes)
+            onSelectIntervalSeconds = { seconds ->
+                viewModel.updateWatchPollIntervalSeconds(intervalPickerItem.id, seconds)
                 intervalPickerWatchId = null
             },
         )
@@ -565,7 +635,24 @@ private fun RestockMonitorTopBar(
                 )
             }
             val subtitle = when {
-                runtimeStatus.isCheckingNow -> "正在巡检商品库存状态…"
+                runtimeStatus.isCheckingNow -> if (settings.cloudHost.shouldPauseLocalPolling) {
+                    "正在同步云端 VPS 状态…"
+                } else {
+                    "正在巡检商品库存状态…"
+                }
+                settings.cloudHost.enabled &&
+                    settings.cloudHost.healthState == CloudHostHealthState.OFFLINE_FALLBACK ->
+                    "云端主机失联 · 本机已自动接管兜底"
+                settings.cloudHost.shouldPauseLocalPolling -> {
+                    val hostName = settings.cloudHost.hostedServerAliasSnapshot.ifBlank { "云端 VPS" }
+                    if (settings.cloudHost.pendingRemoteSync ||
+                        settings.cloudHost.healthState == CloudHostHealthState.SYNC_PENDING
+                    ) {
+                        "$hostName 托管中 · 规则待同步"
+                    } else {
+                        "$hostName 7×24 云端托管中"
+                    }
+                }
                 !settings.isMonitorEnabled -> "监控总开关已暂停"
                 runtimeStatus.lastCheckEpochMillis > 0L ->
                     "上次巡检：${formatRelativeTimeChinese(runtimeStatus.lastCheckEpochMillis.toString())}"
@@ -633,6 +720,10 @@ private fun RestockTabSwitcher(
 @Composable
 private fun RestockWatchesTabContent(
     uiState: RestockMonitorUiState,
+    cloudBannerModel: RemoteRestockBannerUiModel,
+    onOpenCloudWizard: () -> Unit,
+    onSyncCloudNow: () -> Unit,
+    onReconnectCloudProbe: () -> Unit,
     onQuickUrlChange: (String) -> Unit,
     onPasteClipboard: () -> Unit,
     onClearQuickUrl: () -> Unit,
@@ -666,6 +757,17 @@ private fun RestockWatchesTabContent(
             item(key = "notif_warning") {
                 NotificationPermissionBanner(onGrantClick = onRequestNotificationPermission)
             }
+        }
+
+        // VPS Cloud-Hosted Monitor status & 1-click setup banner
+        item(key = "cloud_host_status_banner") {
+            RemoteRestockStatusCard(
+                model = cloudBannerModel,
+                onOpenCloudWizard = onOpenCloudWizard,
+                onSyncNow = onSyncCloudNow,
+                onReconnectProbe = onReconnectCloudProbe,
+                onSwitchHost = onOpenCloudWizard,
+            )
         }
 
         // Hero telemetry overview + 1-click "立即巡检全部"
@@ -846,7 +948,7 @@ private fun RestockHeroSummaryCard(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "立即巡检",
+                        text = if (uiState.settings.cloudHost.shouldPauseLocalPolling) "刷新云端" else "立即巡检",
                         maxLines = 1,
                         softWrap = false,
                     )
@@ -1156,6 +1258,7 @@ private fun RestockWatchCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            val itemIntervalSeconds = item.effectivePollIntervalSeconds
             Row(
                 modifier = Modifier
                     .clip(PulseArchitecturalShapes.SmallChip)
@@ -1166,14 +1269,14 @@ private fun RestockWatchCard(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Schedule,
+                    imageVector = if (itemIntervalSeconds < 60) Icons.Rounded.Bolt else Icons.Rounded.Schedule,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(13.dp),
                 )
                 Text(
-                    text = "每 ${item.pollIntervalMinutes} 分钟",
-                    style = MaterialTheme.typography.labelSmall,
+                    text = formatRestockIntervalChinese(itemIntervalSeconds),
+                    style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
@@ -1723,7 +1826,7 @@ private fun RestockMonitorSettingsBottomSheet(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "新增监控默认前台轮询间隔（每 ${settings.defaultPollIntervalMinutes} 分钟）",
+                    text = "新增监控默认巡检间隔（${formatRestockIntervalChinese(settings.defaultPollIntervalMinutes * 60)}）",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
@@ -1735,7 +1838,7 @@ private fun RestockMonitorSettingsBottomSheet(
                         FilterChip(
                             selected = settings.defaultPollIntervalMinutes == minutes,
                             onClick = { onSelectDefaultPollInterval(minutes) },
-                            label = { Text("${minutes}m") },
+                            label = { Text(formatRestockIntervalCompact(minutes * 60)) },
                         )
                     }
                 }
@@ -1743,12 +1846,16 @@ private fun RestockMonitorSettingsBottomSheet(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "后台 WorkManager 巡检周期（每 ${settings.backgroundIntervalMinutes} 分钟）",
+                    text = "本机后台 WorkManager 兜底周期（${formatRestockIntervalChinese(settings.backgroundIntervalMinutes * 60)}）",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "受 Android 系统限制，后台周期任务最小间隔为 15 分钟",
+                    text = if (settings.cloudHost.shouldPauseLocalPolling) {
+                        "当前已由 VPS 云端接管 7×24 巡检，本机后台任务已自动休眠省电；主机失联时按此周期兜底"
+                    } else {
+                        "受 Android 系统限制，后台周期任务最小间隔为 15 分钟；开启 VPS 云端托管可解锁 30s 秒级蹲守"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1760,7 +1867,7 @@ private fun RestockMonitorSettingsBottomSheet(
                         FilterChip(
                             selected = settings.backgroundIntervalMinutes == minutes,
                             onClick = { onSelectBackgroundInterval(minutes) },
-                            label = { Text("${minutes}m") },
+                            label = { Text(formatRestockIntervalCompact(minutes * 60)) },
                         )
                     }
                 }
@@ -1892,30 +1999,28 @@ private fun SettingSwitchRow(
 @Composable
 private fun WatchIntervalPickerDialog(
     item: RestockWatchItem,
+    isCloudHosted: Boolean,
     onDismiss: () -> Unit,
-    onSelectInterval: (Int) -> Unit,
+    onSelectIntervalSeconds: (Int) -> Unit,
 ) {
     PulseConfirmDialog(
         onDismissRequest = onDismiss,
         title = "调整巡检间隔",
-        message = "为「${item.title}」选择前台自动检测周期：",
+        message = if (isCloudHosted) {
+            "为「${item.title}」选择云端守护进程巡检周期（支持 30s 高频蹲守）："
+        } else {
+            "为「${item.title}」选择前台自动检测周期："
+        },
         confirmText = "关闭",
         dismissText = null,
         onConfirm = onDismiss,
         extraContent = {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            RestockIntervalSecondsSelector(
+                selectedSeconds = item.effectivePollIntervalSeconds,
+                isCloudHosted = isCloudHosted,
+                onSelectSeconds = onSelectIntervalSeconds,
                 modifier = Modifier.padding(top = 8.dp),
-            ) {
-                RESTOCK_POLL_INTERVAL_OPTIONS.forEach { minutes ->
-                    FilterChip(
-                        selected = item.pollIntervalMinutes == minutes,
-                        onClick = { onSelectInterval(minutes) },
-                        label = { Text("每 ${minutes} 分钟") },
-                    )
-                }
-            }
+            )
         },
     )
 }
