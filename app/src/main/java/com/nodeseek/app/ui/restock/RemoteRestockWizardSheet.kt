@@ -89,6 +89,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodeseek.app.domain.ssh.SshAuthMethod
+import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshServerProfile
 import com.nodeseek.app.ui.components.PulseAlertDialog
 import com.nodeseek.app.ui.components.PulseConfirmDialog
@@ -246,8 +247,8 @@ data class RemoteRestockWizardUiState(
  * Blocking validation issue preventing VPS daemon deployment or hot-update.
  */
 enum class RemoteDeployBlockingIssue(val message: String) {
-    MISSING_SSH_HOST("请先选择一台可用于直连 SSH 的托管 VPS"),
-    SELECTED_HOST_MISSING_CREDENTIALS("所选主机缺少直连 SSH 地址或密码/密钥，请先前往轻量 SSH 补全"),
+    MISSING_SSH_HOST("请先选择一台可用于云端托管的 VPS（支持直连 SSH 或哪吒 v1 / Komari 探针终端）"),
+    SELECTED_HOST_MISSING_CREDENTIALS("所选主机不支持探针免密终端且缺少直连 SSH 密码/密钥，请先前往轻量 SSH 补全"),
     PYTHON3_MISSING("远端主机未检测到 Python 3，请先安装 python3 后重试"),
     NO_KEEP_ALIVE_BACKEND("远端主机未检测到 systemd 或 cron 保活环境"),
     MISSING_PUSH_CHANNEL("请至少配置一个可用推送通道（全局 TG Bot / Bark / Webhook，或独立凭据覆盖）"),
@@ -303,11 +304,11 @@ fun validateRemoteDeployReadiness(
     val blocking = mutableListOf<RemoteDeployBlockingIssue>()
     val warnings = mutableListOf<RemoteDeployWarning>()
 
-    // 1. Selected VPS host & direct SSH readiness
+    // 1. Selected VPS host & remote execution readiness (Direct SSH or Nezha v1 / Komari panel terminal)
     val selectedServer = state.selectedServer
     if (selectedServer == null) {
         blocking += RemoteDeployBlockingIssue.MISSING_SSH_HOST
-    } else if (!selectedServer.canDirectSsh) {
+    } else if (!selectedServer.canRemoteExecute) {
         blocking += RemoteDeployBlockingIssue.SELECTED_HOST_MISSING_CREDENTIALS
     }
 
@@ -420,7 +421,7 @@ fun RemoteRestockWizardBottomSheet(
 
     val migrationCandidates = remember(state.availableServers, state.hostedServerId) {
         state.availableServers.filter { server ->
-            server.canDirectSsh && server.id != state.hostedServerId
+            server.canRemoteExecute && server.id != state.hostedServerId
         }
     }
 
@@ -589,7 +590,7 @@ private fun HostSelectionAndProbeSection(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         PulseSectionHeader(
             title = "1. 选择托管 VPS 与环境预检",
-            subtitle = "直接复用轻量 SSH 保险库主机，按需检测 Python 3、保活与内存",
+            subtitle = "支持直连 SSH 与哪吒 v1 / Komari 探针终端免密，按需检测 Python 3、保活与内存",
             icon = Icons.Rounded.Dns,
             accentColor = MaterialTheme.colorScheme.primary,
             trailing = if (state.availableServers.isNotEmpty()) {
@@ -628,7 +629,7 @@ private fun HostSelectionAndProbeSection(
         }
 
         val selected = state.selectedServer
-        if (selected != null && selected.canDirectSsh) {
+        if (selected != null && selected.canRemoteExecute) {
             RemoteEnvironmentProbeCard(
                 server = selected,
                 isProbing = state.isProbingServer,
@@ -664,7 +665,7 @@ private fun EmptySshVaultCard(
             color = MaterialTheme.colorScheme.onSurface,
         )
         Text(
-            text = "请先在轻量 SSH 保险库中添加至少一台配置了密码或私钥的 Linux VPS，再回来一键托管。",
+            text = "请先在轻量 SSH 保险库中添加配置了密码或私钥的 Linux VPS，或同步哪吒 v1 / Komari 探针主机，再回来一键托管。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -700,14 +701,15 @@ private fun VpsHostSelectionRow(
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val shape = PulseArchitecturalShapes.EditorialCard
-    val canDirect = server.canDirectSsh
+    val canExec = server.canRemoteExecute
+    val execMode = server.resolvedRemoteExecutionMode
     val borderColor = when {
-        isSelected && canDirect -> MaterialTheme.colorScheme.primary
+        isSelected && canExec -> MaterialTheme.colorScheme.primary
         else -> ext.cardBorder
     }
     val containerColor = when {
-        isSelected && canDirect -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
-        !canDirect -> MaterialTheme.colorScheme.surfaceContainerLow
+        isSelected && canExec -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        !canExec -> MaterialTheme.colorScheme.surfaceContainerLow
         else -> ext.cardSurface
     }
 
@@ -717,12 +719,12 @@ private fun VpsHostSelectionRow(
             .clip(shape)
             .background(containerColor)
             .border(
-                width = if (isSelected && canDirect) 1.25.dp else 0.85.dp,
+                width = if (isSelected && canExec) 1.25.dp else 0.85.dp,
                 color = borderColor,
                 shape = shape,
             )
             .then(
-                if (canDirect) {
+                if (canExec) {
                     Modifier.clickable(role = Role.RadioButton, onClick = onSelect)
                 } else {
                     Modifier
@@ -732,7 +734,7 @@ private fun VpsHostSelectionRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (canDirect) {
+        if (canExec) {
             RadioButton(
                 selected = isSelected,
                 onClick = onSelect,
@@ -759,7 +761,7 @@ private fun VpsHostSelectionRow(
                     text = server.displayName,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
-                    color = if (canDirect) {
+                    color = if (canExec) {
                         MaterialTheme.colorScheme.onSurface
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -776,11 +778,19 @@ private fun VpsHostSelectionRow(
                     )
                 }
                 val probeLabel = server.probePanelShortLabel
-                if (probeLabel != null && !canDirect) {
+                if (probeLabel != null && (execMode == SshConnectionMode.PANEL_TERMINAL || !canExec)) {
                     PulseAccentPill(
                         text = probeLabel,
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        containerColor = if (canExec) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (canExec) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     )
                 }
             }
@@ -797,25 +807,41 @@ private fun VpsHostSelectionRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (canDirect) {
+                val modeSuffix = when {
+                    !canExec -> null
+                    execMode == SshConnectionMode.PANEL_TERMINAL ->
+                        if (server.canDirectSsh) "· 探针终端" else "· 探针终端免密"
+                    server.canDirectSsh ->
+                        if (server.authMethod == SshAuthMethod.PRIVATE_KEY) "· 私钥" else "· 密码"
+                    else -> null
+                }
+                if (modeSuffix != null) {
                     Text(
-                        text = if (server.authMethod == SshAuthMethod.PRIVATE_KEY) "· 私钥" else "· 密码",
+                        text = modeSuffix,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (execMode == SshConnectionMode.PANEL_TERMINAL) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     )
                 }
             }
 
-            if (!canDirect) {
+            if (!canExec) {
                 Text(
-                    text = "探针同步主机缺少直连 SSH 凭据，补全后方可用于托管",
+                    text = if (server.isProbeSynced) {
+                        "该探针协议（如哪吒 v0）不支持免密终端，需补全直连 SSH 密码/密钥"
+                    } else {
+                        "缺少直连 SSH 凭据，补全后方可用于托管"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = ext.onDrumstickContainer,
                 )
             }
         }
 
-        if (!canDirect) {
+        if (!canExec) {
             FilledTonalButton(
                 onClick = onCompleteCredentials,
                 shape = PulseArchitecturalShapes.SmallChip,
@@ -1449,7 +1475,7 @@ private fun PushChannelAndIsolationSection(
         // Remote test push action
         FilledTonalButton(
             onClick = onSendRemoteTestPush,
-            enabled = !state.isSendingRemoteTestPush && state.selectedServer?.canDirectSsh == true,
+            enabled = !state.isSendingRemoteTestPush && state.selectedServer?.canRemoteExecute == true,
             shape = PulseArchitecturalShapes.MediumBadge,
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             modifier = Modifier.fillMaxWidth(),
@@ -1704,7 +1730,7 @@ private fun FlareSolverrSection(
                         FilledTonalButton(
                             onClick = onDeployLoopback,
                             enabled = !state.isDeployingFlareSolverr &&
-                                state.selectedServer?.canDirectSsh == true &&
+                                state.selectedServer?.canRemoteExecute == true &&
                                 !dockerMissing,
                             shape = PulseArchitecturalShapes.MediumBadge,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
@@ -2073,7 +2099,7 @@ private fun MigrateHostPickerDialog(
         onDismissRequest = onDismiss,
         title = "一键热迁移到另一台 VPS",
         message = if (candidates.isEmpty()) {
-            "轻量 SSH 保险库中暂无其他配置了直连凭据的备用 VPS，请先添加一台新主机。"
+            "轻量 SSH 保险库中暂无其他可用于托管的备用 VPS（直连 SSH 或哪吒 v1 / Komari 探针终端），请先添加或同步一台新主机。"
         } else {
             "将在目标主机上部署新守护进程并验证心跳后，自动停止并擦除旧主机上的监控脚本与 0600 凭据："
         },
@@ -2141,8 +2167,14 @@ private fun MigrateHostPickerDialog(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                val candidateAddr = if (server.resolvedRemoteExecutionMode == SshConnectionMode.PANEL_TERMINAL) {
+                                    val tag = if (server.canDirectSsh) "探针终端" else "探针终端免密"
+                                    "${server.displayAddress} · $tag"
+                                } else {
+                                    server.displayAddress
+                                }
                                 Text(
-                                    text = server.displayAddress,
+                                    text = candidateAddr,
                                     style = MaterialTheme.typography.bodySmall.withTabularNumbers(),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,

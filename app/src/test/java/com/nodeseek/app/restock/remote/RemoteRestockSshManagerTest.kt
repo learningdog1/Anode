@@ -19,6 +19,7 @@ import com.nodeseek.app.domain.ssh.DecryptedSshCredentials
 import com.nodeseek.app.domain.ssh.HostKeyInfo
 import com.nodeseek.app.domain.ssh.HostKeyVerificationResult
 import com.nodeseek.app.domain.ssh.SshAuthMethod
+import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshConnectionRequest
 import com.nodeseek.app.domain.ssh.SshExecutionRecord
 import com.nodeseek.app.domain.ssh.SshServerDraft
@@ -45,9 +46,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume
 import org.junit.Test
+import java.io.File
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.TimeUnit
 
 class RemoteRestockSshManagerTest {
 
@@ -70,6 +76,47 @@ class RemoteRestockSshManagerTest {
         authMethod = SshAuthMethod.PASSWORD,
         encryptedSecret = encryptedSecret,
     )
+
+    private fun panelTerminalProfile(
+        id: String = "komari-1",
+        alias: String = "Komari-HK",
+        panelType: String = "KOMARI",
+        panelId: String = "panel-km",
+        probeServerId: String = "node-uuid-1",
+        host: String = "",
+        connectionMode: SshConnectionMode = SshConnectionMode.DIRECT_SSH,
+    ): SshServerProfile = SshServerProfile(
+        id = id,
+        alias = alias,
+        host = host,
+        port = 22,
+        username = "root",
+        authMethod = SshAuthMethod.PASSWORD,
+        encryptedSecret = "",
+        probePanelId = panelId,
+        probePanelName = if (panelType == "KOMARI") "MyKomari" else "MyNezha",
+        probePanelType = panelType,
+        probeServerId = probeServerId,
+        connectionMode = connectionMode,
+    )
+
+    private fun assumePython3Available() {
+        val available = runCatching {
+            val proc = ProcessBuilder("python3", "--version").start()
+            proc.waitFor(5, TimeUnit.SECONDS) && proc.exitValue() == 0
+        }.getOrDefault(false)
+        Assume.assumeTrue("python3 binary is required to run live script staging tests", available)
+    }
+
+    private fun runLocalSh(script: String, fakeHome: File): FakeExecResponse {
+        val proc = ProcessBuilder("/bin/sh", "-c", script).apply {
+            environment()["HOME"] = fakeHome.absolutePath
+            redirectErrorStream(true)
+        }.start()
+        val output = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+        assertTrue("Local sh command timed out: $output", proc.waitFor(20, TimeUnit.SECONDS))
+        return FakeExecResponse(output = output, exitCode = proc.exitValue())
+    }
 
     private fun sampleConfig(alias: String = "JP-VPS"): RemoteDaemonConfigDto =
         RemoteDaemonConfigDto(
@@ -630,6 +677,485 @@ class RemoteRestockSshManagerTest {
         assertTrue(cmd.contains("rm -rf \"\${'$'}HOME/.anode/restock\"".replace("\${'$'}", "$")))
     }
 
+    @Test
+    fun `live python3 GZIP Base64 SHA256 staging and single-trip pull reader work accurately without SFTP`() {
+        assumePython3Available()
+        val fakeHome = Files.createTempDirectory("anode-panel-stage-test").toFile()
+        try {
+            val secretToken = "999888:SUPER_SECRET_BOT_TOKEN_DO_NOT_LEAK_ON_ARGV"
+            val configPayload = json.encodeToString(
+                sampleConfig(alias = "Komari 'Quotes' & \$Vars 中文").copy(
+                    pushChannels = RemotePushChannelsDto(
+                        telegram = RemoteTelegramPushDto(
+                            enabled = true,
+                            botToken = secretToken,
+                            chatId = "-100123456",
+                        ),
+                    ),
+                ),
+            ).toByteArray(StandardCharsets.UTF_8)
+            val scriptPayload = RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript()
+                .toByteArray(StandardCharsets.UTF_8)
+
+            val stageScript = RemoteRestockDaemonScriptBuilder.buildStageFilesViaPythonScript(
+                listOf(
+                    RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
+                        fileName = ".anode_restockd.py.tmp",
+                        payloadBytes = scriptPayload,
+                        modeOctal = "600",
+                    ),
+                    RemoteRestockDaemonScriptBuilder.StagedRemoteFile(
+                        fileName = ".config.json.tmp",
+                        payloadBytes = configPayload,
+                        modeOctal = "600",
+                    ),
+                ),
+            )
+
+            // Raw secret must NEVER appear in plaintext anywhere in the shell script
+            assertFalse(stageScript.contains(secretToken))
+            assertTrue(stageScript.contains("<<'__ANODE_PAYLOAD__'"))
+            // Every payload line inside the heredoc must be <= 76 Base64 chars (PTY-safe)
+            val heredocBodies = Regex("""<<'__ANODE_PAYLOAD__'\n([\s\S]*?)\n__ANODE_PAYLOAD__""")
+                .findAll(stageScript)
+                .map { it.groupValues[1] }
+                .toList()
+            assertEquals(2, heredocBodies.size)
+            heredocBodies.forEach { body ->
+                body.lineSequence().forEach { line ->
+                    assertTrue("Base64 line too long (${line.length}): $line", line.length <= 76)
+                    assertTrue("Unexpected char in Base64 line: $line", line.matches(Regex("""^[A-Za-z0-9+/=]+$""")))
+                }
+            }
+
+            // Execute live on /bin/sh + python3
+            val stageOutcome = runLocalSh(stageScript, fakeHome)
+            assertEquals("Stage script failed: ${stageOutcome.output}", 0, stageOutcome.exitCode)
+
+            val restockDir = File(fakeHome, RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL)
+            val stagedScript = File(restockDir, ".anode_restockd.py.tmp")
+            val stagedConfig = File(restockDir, ".config.json.tmp")
+            assertTrue(stagedScript.isFile)
+            assertTrue(stagedConfig.isFile)
+            assertEquals(scriptPayload.toList(), stagedScript.readBytes().toList())
+            assertEquals(configPayload.toList(), stagedConfig.readBytes().toList())
+            runCatching {
+                assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(restockDir.toPath())))
+                assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(stagedConfig.toPath())))
+            }
+
+            // Tampering with expected SHA-256 must fail non-zero and NOT overwrite the file
+            val tamperedScript = stageScript.replace(
+                RemoteRestockDaemonScriptBuilder.sha256Hex(configPayload),
+                "0".repeat(64),
+            )
+            val tamperedOutcome = runLocalSh(tamperedScript, fakeHome)
+            assertTrue("Expected SHA-256 mismatch to exit non-zero", tamperedOutcome.exitCode != 0)
+            assertTrue(tamperedOutcome.output.contains("sha256 mismatch"))
+
+            // Now test single-trip pull status + GZIP/Base64 payload reader
+            val stateDto = RemoteDaemonStateDto(
+                scriptVersion = 1,
+                daemonPid = 7788L,
+                startedAtEpochMillis = 1_760_000_000_000L,
+                lastHeartbeatEpochMillis = 1_760_000_060_000L,
+                totalChecksCount = 42L,
+            )
+            File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_STATE_NAME)
+                .writeText(json.encodeToString(stateDto), StandardCharsets.UTF_8)
+            val evOld = RemoteRestockWaveEventDto(
+                id = "ev-old",
+                watchItemId = "w-1",
+                watchTitle = "Old",
+                resolvedOrderUrl = "https://shop.example/old",
+                panelType = MerchantPanelType.WHMCS,
+                detectedAtEpochMillis = 1_000L,
+            )
+            val evNew = evOld.copy(id = "ev-new", watchTitle = "New 中文", detectedAtEpochMillis = 2_500L)
+            File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_EVENTS_NAME).writeText(
+                listOf(json.encodeToString(evOld), "{corrupt-json-line", json.encodeToString(evNew)).joinToString("\n"),
+                StandardCharsets.UTF_8,
+            )
+
+            val pullScript = RemoteRestockDaemonScriptBuilder.buildPullStatusScript(
+                includePayloads = true,
+                afterEpochMillis = 1_500L,
+            )
+            val pullOutcome = runLocalSh(pullScript, fakeHome)
+            assertEquals("Pull script failed: ${pullOutcome.output}", 0, pullOutcome.exitCode)
+
+            val status = RemoteRestockDaemonScriptBuilder.parsePullStatusOutput(pullOutcome.output)
+            assertTrue("Expected pull status marker", status != null)
+
+            val decodedStateJson = RemoteRestockDaemonScriptBuilder.extractMarkedGzipBase64Text(
+                rawOutput = pullOutcome.output,
+                beginMarker = RemoteRestockDaemonScriptBuilder.STATE_B64_BEGIN_MARKER,
+                endMarker = RemoteRestockDaemonScriptBuilder.STATE_B64_END_MARKER,
+            )
+            val decodedState = json.decodeFromString<RemoteDaemonStateDto>(requireNotNull(decodedStateJson))
+            assertEquals(7788L, decodedState.daemonPid)
+            assertEquals(42L, decodedState.totalChecksCount)
+
+            val decodedEventsText = RemoteRestockDaemonScriptBuilder.extractMarkedGzipBase64Text(
+                rawOutput = pullOutcome.output,
+                beginMarker = RemoteRestockDaemonScriptBuilder.EVENTS_B64_BEGIN_MARKER,
+                endMarker = RemoteRestockDaemonScriptBuilder.EVENTS_B64_END_MARKER,
+            )
+            val decodedEvents = requireNotNull(decodedEventsText).lineSequence()
+                .filter { it.isNotBlank() }
+                .map { json.decodeFromString<RemoteRestockWaveEventDto>(it) }
+                .toList()
+            assertEquals(listOf("ev-new"), decodedEvents.map { it.id })
+            assertEquals("New 中文", decodedEvents.single().watchTitle)
+        } finally {
+            fakeHome.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `passwordless Komari PANEL_TERMINAL host runs full lifecycle without SFTP or SSH credentials`() = runTest {
+        assumePython3Available()
+        val fakeHome = Files.createTempDirectory("anode-komari-lifecycle").toFile()
+        try {
+            val komariHost = panelTerminalProfile(
+                id = "komari-hk",
+                alias = "Komari-HK",
+                panelType = "KOMARI",
+                host = "",
+                connectionMode = SshConnectionMode.DIRECT_SSH, // auto-resolves to PANEL_TERMINAL!
+            )
+            assertFalse(komariHost.canDirectSsh)
+            assertTrue(komariHost.canRemoteExecute)
+            assertEquals(SshConnectionMode.PANEL_TERMINAL, komariHost.resolvedRemoteExecutionMode)
+
+            val vault = FakeSshVaultRepository(
+                initialServers = listOf(komariHost),
+                failOnDecrypt = true,
+            )
+            val directTransport = FakeSshAndSftpTransport()
+            val panelTransport = FakeSshAndSftpTransport(
+                hostKeyEvent = HostKeyVerificationResult.FirstUseTrust(
+                    HostKeyInfo("ignored", 22, "ssh-ed25519", "SHA256:shouldNotBeStored"),
+                ),
+                commandHandler = { req, cmd ->
+                    assertEquals(SshConnectionMode.PANEL_TERMINAL, req.connectionMode)
+                    assertEquals("panel-km", req.probePanelId)
+                    assertEquals("node-uuid-1", req.probeServerId)
+                    when {
+                        cmd.contains("<<'__ANODE_PAYLOAD__'") -> runLocalSh(cmd, fakeHome)
+                        cmd.contains("__ANODE_RESTOCK_PULL__|") -> runLocalSh(cmd, fakeHome)
+                        cmd.contains("__ANODE_RESTOCK_PREP__|") -> runLocalSh(cmd, fakeHome)
+                        cmd.contains("systemctl enable") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.6|is_root=1|sudo_np=0|" +
+                                "systemd=1|user_systemd=0|crontab=1|docker=1|docker_ready=1|mem_total=2048|" +
+                                "mem_avail=1500|fs_local=0|script_ver=1|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                            exitCode = 0,
+                        )
+                        cmd.contains("__ANODE_RESTOCK_PROBE__|") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.6|is_root=1|sudo_np=0|" +
+                                "systemd=1|user_systemd=0|crontab=1|docker=1|docker_ready=1|mem_total=2048|" +
+                                "mem_avail=1500|fs_local=0|script_ver=|running=0|keep_alive=NONE\n",
+                            exitCode = 0,
+                        )
+                        cmd.contains("--test-push") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_TEST_PUSH__|ok=1|detail=OK\n",
+                            exitCode = 0,
+                        )
+                        cmd.contains("--probe-url") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_JSON_BEGIN__\n" +
+                                """{"rawUrl":"https://dmit.io/cart","resolvedOrderUrl":"https://dmit.io/cart","finalUrl":"https://dmit.io/cart","httpStatusCode":200,"panelType":"WHMCS","stockStatus":"IN_STOCK","detectedTitle":"DMIT","detectedPriceHint":"$36.90/年","matchedSignal":"Order Now","usedFlareSolverr":false,"checkedAtEpochMillis":1760000010000}""" +
+                                "\n__ANODE_RESTOCK_JSON_END__\n",
+                            exitCode = 0,
+                        )
+                        else -> FakeExecResponse(exitCode = 0)
+                    }
+                },
+            )
+            val manager = RemoteRestockSshManager(
+                vaultRepository = vault,
+                sshTransport = directTransport,
+                sftpTransport = null,
+                panelTerminalTransport = panelTransport,
+                clockMillis = { 1_760_200_000_000L },
+            )
+
+            // 1. deployOrUpgradeDaemon -> stages script + config via python3 heredoc
+            val deployRes = manager.deployOrUpgradeDaemon("komari-hk", sampleConfig("Komari-HK"))
+            assertTrue("deploy failed: ${deployRes.exceptionOrNull()}", deployRes.isSuccess)
+            val restockDir = File(fakeHome, RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL)
+            assertTrue(File(restockDir, ".anode_restockd.py.tmp").isFile)
+            val stagedCfg = json.decodeFromString<RemoteDaemonConfigDto>(
+                File(restockDir, ".config.json.tmp").readText(StandardCharsets.UTF_8),
+            )
+            assertEquals("Komari-HK", stagedCfg.serverAlias)
+            assertEquals(30, stagedCfg.watches.single().pollIntervalSeconds)
+
+            // 2. pushConfigAndReload -> stages updated config via python3 heredoc
+            val updatedCfg = sampleConfig("Komari-HK-Reloaded")
+            val pushRes = manager.pushConfigAndReload("komari-hk", updatedCfg)
+            assertTrue("pushConfigAndReload failed: ${pushRes.exceptionOrNull()}", pushRes.isSuccess)
+            val reloadedCfg = json.decodeFromString<RemoteDaemonConfigDto>(
+                File(restockDir, ".config.json.tmp").readText(StandardCharsets.UTF_8),
+            )
+            assertEquals("Komari-HK-Reloaded", reloadedCfg.serverAlias)
+
+            // 3. pullStateAndEvents -> single round-trip live python3 GZIP+Base64 decode
+            val remoteState = RemoteDaemonStateDto(
+                scriptVersion = 1,
+                daemonPid = 5150L,
+                totalChecksCount = 99L,
+                watches = mapOf(
+                    "w-1" to RemoteWatchRuntimeStateDto(
+                        watchId = "w-1",
+                        stockStatus = RestockStockStatus.IN_STOCK,
+                        alertWaveArmed = false,
+                        lastCheckedEpochMillis = 1_760_200_000_000L,
+                    ),
+                ),
+            )
+            File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_STATE_NAME)
+                .writeText(json.encodeToString(remoteState), StandardCharsets.UTF_8)
+            val ev1 = RemoteRestockWaveEventDto(
+                id = "ev-km-old",
+                watchItemId = "w-1",
+                watchTitle = "Old",
+                resolvedOrderUrl = "https://dmit.io/1",
+                panelType = MerchantPanelType.WHMCS,
+                detectedAtEpochMillis = 1_000L,
+            )
+            val ev2 = ev1.copy(id = "ev-km-new", watchTitle = "New", detectedAtEpochMillis = 3_000L)
+            File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_EVENTS_NAME)
+                .writeText("${json.encodeToString(ev1)}\n${json.encodeToString(ev2)}\n", StandardCharsets.UTF_8)
+
+            val pullRes = manager.pullStateAndEvents("komari-hk", afterEpochMillis = 2_000L)
+            assertTrue("pullStateAndEvents failed: ${pullRes.exceptionOrNull()}", pullRes.isSuccess)
+            val pulled = pullRes.getOrThrow()
+            assertEquals(5150L, pulled.state?.daemonPid)
+            assertEquals(99L, pulled.state?.totalChecksCount)
+            assertEquals(listOf("ev-km-new"), pulled.events.map { it.id })
+
+            // 4. sendRemoteTestPush -> stages .test_push_config.json via python3 heredoc
+            val testPushRes = manager.sendRemoteTestPush("komari-hk", sampleConfig("Komari-HK"))
+            assertTrue("sendRemoteTestPush failed: ${testPushRes.exceptionOrNull()}", testPushRes.isSuccess)
+            assertTrue(File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME).isFile)
+
+            // 5. probeUrlViaRemote -> routes via panelTerminalTransport
+            val probeUrlRes = manager.probeUrlViaRemote("komari-hk", "https://dmit.io/cart")
+            assertTrue("probeUrlViaRemote failed: ${probeUrlRes.exceptionOrNull()}", probeUrlRes.isSuccess)
+            assertEquals(RestockStockStatus.IN_STOCK, probeUrlRes.getOrThrow().stockStatus)
+
+            // Verify zero Direct SSH / SFTP usage, TOFU skipped, lastConnected recorded
+            assertTrue(directTransport.executedCommands.isEmpty())
+            assertTrue(vault.recordedFingerprints.isEmpty())
+            assertEquals(1_760_200_000_000L, vault.recordedConnections["komari-hk"])
+        } finally {
+            fakeHome.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `panel terminal rejects Nezha v0 passwordless host and fails clearly when transport missing`() = runTest {
+        val v0Host = panelTerminalProfile(
+            id = "nz-v0",
+            alias = "Nezha-V0-Node",
+            panelType = "NEZHA_V0",
+            probeServerId = "7",
+        )
+        val v1Host = panelTerminalProfile(
+            id = "nz-v1",
+            alias = "Nezha-V1-Node",
+            panelType = "NEZHA_V1",
+            probeServerId = "42",
+        )
+        assertFalse(v0Host.canRemoteExecute)
+        assertTrue(v1Host.canRemoteExecute)
+        assertEquals(SshConnectionMode.PANEL_TERMINAL, v1Host.resolvedRemoteExecutionMode)
+
+        val vault = FakeSshVaultRepository(listOf(v0Host, v1Host))
+        val directTransport = FakeSshAndSftpTransport()
+        val managerWithoutPanel = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = directTransport,
+            panelTerminalTransport = null,
+        )
+
+        val v0Res = managerWithoutPanel.probeEnvironment("nz-v0")
+        assertTrue(v0Res.isFailure)
+        assertTrue(v0Res.exceptionOrNull()?.message.orEmpty().contains("不支持免密终端"))
+        assertTrue(directTransport.executedCommands.isEmpty())
+
+        val v1Res = managerWithoutPanel.probeEnvironment("nz-v1")
+        assertTrue(v1Res.isFailure)
+        assertTrue(v1Res.exceptionOrNull()?.message.orEmpty().contains("探针终端"))
+        assertTrue(directTransport.executedCommands.isEmpty())
+    }
+
+    @Test
+    fun `migrateHost transfers state seamlessly between PANEL_TERMINAL and DIRECT_SSH hosts in both directions`() = runTest {
+        assumePython3Available()
+        val fakePanelHome = Files.createTempDirectory("anode-migrate-panel").toFile()
+        try {
+            val komariHost = panelTerminalProfile(
+                id = "komari-src",
+                alias = "Komari-Src",
+                panelType = "KOMARI",
+            )
+            val directHost = sampleProfile(
+                id = "direct-dst",
+                alias = "Direct-Dst",
+                host = "203.0.113.55",
+            )
+            val nezhaV1Host = panelTerminalProfile(
+                id = "nezha-dst",
+                alias = "Nezha-V1-Dst",
+                panelType = "NEZHA_V1",
+                probeServerId = "88",
+            )
+            val vault = FakeSshVaultRepository(listOf(komariHost, directHost, nezhaV1Host))
+
+            // Seed state.json on the Komari PANEL_TERMINAL source host
+            val restockDir = File(fakePanelHome, RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL).apply { mkdirs() }
+            val panelState = RemoteDaemonStateDto(
+                scriptVersion = 1,
+                daemonPid = 3333L,
+                totalChecksCount = 77L,
+                watches = mapOf(
+                    "w-1" to RemoteWatchRuntimeStateDto(
+                        watchId = "w-1",
+                        stockStatus = RestockStockStatus.OUT_OF_STOCK,
+                        alertWaveArmed = true,
+                        lastCheckedEpochMillis = 5_000L,
+                    ),
+                ),
+            )
+            File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_STATE_NAME)
+                .writeText(json.encodeToString(panelState), StandardCharsets.UTF_8)
+
+            val directSftp = FakeSshSftpClient(
+                homeDirectory = "/root",
+                readableFiles = mutableMapOf(
+                    "/root/.anode/restock/state.json" to json.encodeToString(
+                        panelState.copy(daemonPid = 4444L, totalChecksCount = 88L),
+                    ),
+                ),
+            )
+            var komariWiped = false
+            var directWiped = false
+
+            val directTransport = FakeSshAndSftpTransport(
+                sftpClient = directSftp,
+                commandHandler = { req, cmd ->
+                    assertEquals(SshConnectionMode.DIRECT_SSH, req.connectionMode)
+                    when {
+                        cmd.contains("rm -rf") -> {
+                            directWiped = true
+                            FakeExecResponse(exitCode = 0)
+                        }
+                        cmd.contains("__ANODE_RESTOCK_PULL__|") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_PULL__|running=1|keep_alive=SYSTEMD_SYSTEM|fs_local=0|script_ver=1\n",
+                            exitCode = 0,
+                        )
+                        cmd.contains("systemctl enable") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.12.0|is_root=1|sudo_np=0|" +
+                                "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                                "mem_avail=800|fs_local=0|script_ver=1|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                            exitCode = 0,
+                        )
+                        cmd.contains("__ANODE_RESTOCK_PROBE__|") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.12.0|is_root=1|sudo_np=0|" +
+                                "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                                "mem_avail=800|fs_local=0|script_ver=|running=0|keep_alive=NONE\n",
+                            exitCode = 0,
+                        )
+                        else -> FakeExecResponse(exitCode = 0)
+                    }
+                },
+            )
+
+            val panelTargetHome = Files.createTempDirectory("anode-migrate-nezha-dst").toFile()
+            try {
+                val panelTransport = FakeSshAndSftpTransport(
+                    commandHandler = { req, cmd ->
+                        assertEquals(SshConnectionMode.PANEL_TERMINAL, req.connectionMode)
+                        when (req.serverId) {
+                            "komari-src" -> when {
+                                cmd.contains("__ANODE_RESTOCK_PULL__|") -> runLocalSh(cmd, fakePanelHome)
+                                cmd.contains("rm -rf") -> {
+                                    komariWiped = true
+                                    FakeExecResponse(exitCode = 0)
+                                }
+                                else -> FakeExecResponse(exitCode = 0)
+                            }
+                            "nezha-dst" -> when {
+                                cmd.contains("<<'__ANODE_PAYLOAD__'") -> runLocalSh(cmd, panelTargetHome)
+                                cmd.contains("__ANODE_RESTOCK_PREP__|") -> runLocalSh(cmd, panelTargetHome)
+                                cmd.contains("systemctl enable") -> FakeExecResponse(
+                                    output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.0|is_root=1|sudo_np=0|" +
+                                        "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                                        "mem_avail=800|fs_local=0|script_ver=1|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                                    exitCode = 0,
+                                )
+                                cmd.contains("__ANODE_RESTOCK_PROBE__|") -> FakeExecResponse(
+                                    output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.0|is_root=1|sudo_np=0|" +
+                                        "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                                        "mem_avail=800|fs_local=0|script_ver=|running=0|keep_alive=NONE\n",
+                                    exitCode = 0,
+                                )
+                                else -> FakeExecResponse(exitCode = 0)
+                            }
+                            else -> FakeExecResponse(exitCode = 1)
+                        }
+                    },
+                )
+
+                val manager = RemoteRestockSshManager(
+                    vaultRepository = vault,
+                    sshTransport = directTransport,
+                    sftpTransport = directTransport,
+                    panelTerminalTransport = panelTransport,
+                )
+
+                // Direction 1: PANEL_TERMINAL (Komari) -> DIRECT_SSH
+                val res1 = manager.migrateHost(
+                    fromServerId = "komari-src",
+                    toServerId = "direct-dst",
+                    config = sampleConfig("Direct-Dst"),
+                )
+                assertTrue("PANEL -> DIRECT migrate failed: ${res1.exceptionOrNull()}", res1.isSuccess)
+                assertTrue(komariWiped)
+                val carriedToDirect = json.decodeFromString<RemoteDaemonStateDto>(
+                    directSftp.uploadedFiles.getValue("/root/.anode/restock/.state.json.tmp")
+                        .toString(StandardCharsets.UTF_8),
+                )
+                assertEquals(77L, carriedToDirect.totalChecksCount)
+                assertEquals(true, carriedToDirect.watches["w-1"]?.alertWaveArmed)
+
+                // Direction 2: DIRECT_SSH -> PANEL_TERMINAL (Nezha v1)
+                val res2 = manager.migrateHost(
+                    fromServerId = "direct-dst",
+                    toServerId = "nezha-dst",
+                    config = sampleConfig("Nezha-V1-Dst"),
+                )
+                assertTrue("DIRECT -> PANEL migrate failed: ${res2.exceptionOrNull()}", res2.isSuccess)
+                assertTrue(directWiped)
+                val stagedOnNezha = File(
+                    panelTargetHome,
+                    "${RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/.state.json.tmp",
+                )
+                assertTrue(stagedOnNezha.isFile)
+                val carriedToPanel = json.decodeFromString<RemoteDaemonStateDto>(
+                    stagedOnNezha.readText(StandardCharsets.UTF_8),
+                )
+                assertEquals(88L, carriedToPanel.totalChecksCount)
+                assertEquals(4444L, carriedToPanel.daemonPid)
+            } finally {
+                panelTargetHome.deleteRecursively()
+            }
+        } finally {
+            fakePanelHome.deleteRecursively()
+        }
+    }
+
     // ── Test Doubles ────────────────────────────────────────────────────────────────────────
 
     private data class FakeExecResponse(
@@ -639,6 +1165,7 @@ class RemoteRestockSshManagerTest {
 
     private class FakeSshVaultRepository(
         initialServers: List<SshServerProfile>,
+        private val failOnDecrypt: Boolean = false,
     ) : SshVaultRepository {
         private val _servers = MutableStateFlow(initialServers)
         override val serversFlow: StateFlow<List<SshServerProfile>> = _servers.asStateFlow()
@@ -655,8 +1182,12 @@ class RemoteRestockSshManagerTest {
 
         override suspend fun deleteServer(serverId: String) = Unit
 
-        override suspend fun decryptCredentials(profile: SshServerProfile): DecryptedSshCredentials =
-            DecryptedSshCredentials(secret = "decrypted-secret", passphrase = null)
+        override suspend fun decryptCredentials(profile: SshServerProfile): DecryptedSshCredentials {
+            if (failOnDecrypt) {
+                throw IllegalStateException("decryptCredentials must not be called for PANEL_TERMINAL host ${profile.id}")
+            }
+            return DecryptedSshCredentials(secret = "decrypted-secret", passphrase = null)
+        }
 
         override suspend fun updateHostKeyFingerprint(
             serverId: String,

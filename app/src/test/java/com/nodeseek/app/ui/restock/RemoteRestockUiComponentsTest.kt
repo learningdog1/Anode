@@ -1,6 +1,7 @@
 package com.nodeseek.app.ui.restock
 
 import com.nodeseek.app.domain.ssh.SshAuthMethod
+import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshServerProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -26,16 +27,21 @@ class RemoteRestockUiComponentsTest {
 
     private fun probeOnlyServer(
         id: String = "probe-node-1",
-        alias: String = "哪吒同步节点",
+        alias: String = "探针同步节点",
+        probePanelType: String = "NEZHA_V0",
+        host: String = "198.51.100.22",
+        encryptedSecret: String = "",
+        connectionMode: SshConnectionMode = SshConnectionMode.DIRECT_SSH,
     ): SshServerProfile = SshServerProfile(
         id = id,
         alias = alias,
-        host = "198.51.100.22",
-        encryptedSecret = "",
+        host = host,
+        encryptedSecret = encryptedSecret,
         probePanelId = "panel-1",
-        probePanelName = "MyNezha",
-        probePanelType = "NEZHA_V1",
+        probePanelName = if (probePanelType == "KOMARI") "MyKomari" else "MyNezha",
+        probePanelType = probePanelType,
         probeServerId = "42",
+        connectionMode = connectionMode,
     )
 
     private fun healthyProbe(
@@ -125,14 +131,67 @@ class RemoteRestockUiComponentsTest {
     }
 
     @Test
-    fun validateRemoteDeployReadiness_blocksWhenSelectedHostLacksDirectSshCredentials() {
-        val probeOnly = probeOnlyServer()
-        val state = validBaseWizardState(server = probeOnly)
+    fun validateRemoteDeployReadiness_blocksNezhaV0AndCredentialLessHosts() {
+        val nezhaV0Only = probeOnlyServer(probePanelType = "NEZHA_V0")
+        assertFalse(nezhaV0Only.canRemoteExecute)
+        val v0Result = validateRemoteDeployReadiness(validBaseWizardState(server = nezhaV0Only))
+        assertFalse(v0Result.isReady)
+        assertTrue(RemoteDeployBlockingIssue.SELECTED_HOST_MISSING_CREDENTIALS in v0Result.blockingIssues)
 
-        val result = validateRemoteDeployReadiness(state)
+        val plainNoSecret = SshServerProfile(
+            id = "plain-incomplete",
+            alias = "无密码主机",
+            host = "203.0.113.99",
+            encryptedSecret = "",
+        )
+        assertFalse(plainNoSecret.canRemoteExecute)
+        val plainResult = validateRemoteDeployReadiness(validBaseWizardState(server = plainNoSecret))
+        assertFalse(plainResult.isReady)
+        assertTrue(RemoteDeployBlockingIssue.SELECTED_HOST_MISSING_CREDENTIALS in plainResult.blockingIssues)
+    }
 
-        assertFalse(result.isReady)
-        assertTrue(RemoteDeployBlockingIssue.SELECTED_HOST_MISSING_CREDENTIALS in result.blockingIssues)
+    @Test
+    fun validateRemoteDeployReadiness_allowsPasswordlessKomariAndNezhaV1ProbeHostsAndResolvesMode() {
+        val komariPasswordless = probeOnlyServer(
+            id = "km-1",
+            alias = "Komari 免密节点",
+            probePanelType = "KOMARI",
+            host = "",
+            encryptedSecret = "",
+            connectionMode = SshConnectionMode.DIRECT_SSH,
+        )
+        assertFalse(komariPasswordless.canDirectSsh)
+        assertTrue(komariPasswordless.canRemoteExecute)
+        assertEquals(SshConnectionMode.PANEL_TERMINAL, komariPasswordless.resolvedRemoteExecutionMode)
+        val komariResult = validateRemoteDeployReadiness(validBaseWizardState(server = komariPasswordless))
+        assertTrue(komariResult.isReady)
+        assertTrue(komariResult.blockingIssues.isEmpty())
+
+        val nezhaV1Passwordless = probeOnlyServer(
+            id = "nz1-1",
+            alias = "哪吒 v1 免密节点",
+            probePanelType = "NEZHA_V1",
+            host = "198.51.100.22",
+            encryptedSecret = "",
+            connectionMode = SshConnectionMode.DIRECT_SSH,
+        )
+        assertFalse(nezhaV1Passwordless.canDirectSsh)
+        assertTrue(nezhaV1Passwordless.canRemoteExecute)
+        assertEquals(SshConnectionMode.PANEL_TERMINAL, nezhaV1Passwordless.resolvedRemoteExecutionMode)
+        val nezhaV1Result = validateRemoteDeployReadiness(validBaseWizardState(server = nezhaV1Passwordless))
+        assertTrue(nezhaV1Result.isReady)
+        assertTrue(nezhaV1Result.blockingIssues.isEmpty())
+
+        // Dual-capable host respects explicit PANEL_TERMINAL vs DIRECT_SSH preference
+        val dualDirectPreferred = probeOnlyServer(
+            probePanelType = "KOMARI",
+            encryptedSecret = "enc-pass",
+            connectionMode = SshConnectionMode.DIRECT_SSH,
+        )
+        assertEquals(SshConnectionMode.DIRECT_SSH, dualDirectPreferred.resolvedRemoteExecutionMode)
+
+        val dualPanelPreferred = dualDirectPreferred.copy(connectionMode = SshConnectionMode.PANEL_TERMINAL)
+        assertEquals(SshConnectionMode.PANEL_TERMINAL, dualPanelPreferred.resolvedRemoteExecutionMode)
     }
 
     @Test

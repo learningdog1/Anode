@@ -179,6 +179,21 @@ data class SshServerProfile(
                 probePanelType.equals("KOMARI", ignoreCase = true)
             )
 
+    val canRemoteExecute: Boolean
+        get() = canDirectSsh || supportsPanelTerminalProtocol
+
+    val resolvedRemoteExecutionMode: SshConnectionMode
+        get() = when {
+            connectionMode == SshConnectionMode.PANEL_TERMINAL && supportsPanelTerminalProtocol ->
+                SshConnectionMode.PANEL_TERMINAL
+            canDirectSsh ->
+                SshConnectionMode.DIRECT_SSH
+            supportsPanelTerminalProtocol ->
+                SshConnectionMode.PANEL_TERMINAL
+            else ->
+                SshConnectionMode.DIRECT_SSH
+        }
+
     val effectiveConnectionMode: SshConnectionMode
         get() = if (connectionMode == SshConnectionMode.PANEL_TERMINAL && isProbeSynced) {
             SshConnectionMode.PANEL_TERMINAL

@@ -2,6 +2,15 @@ package com.nodeseek.app.data.restock.remote
 
 import com.nodeseek.app.domain.restock.remote.RemoteEnvProbeResult
 import com.nodeseek.app.domain.restock.remote.RemoteKeepAliveMode
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.Locale
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 /**
  * Generates the zero-dependency Python 3.8+ remote restock daemon (`anode_restockd.py`) and
@@ -37,11 +46,21 @@ object RemoteRestockDaemonScriptBuilder {
 
     internal const val PROBE_MARKER_PREFIX: String = "__ANODE_RESTOCK_PROBE__|"
     internal const val PULL_STATUS_MARKER_PREFIX: String = "__ANODE_RESTOCK_PULL__|"
+    internal const val STATE_B64_BEGIN_MARKER: String = "__ANODE_RESTOCK_STATE_B64_BEGIN__"
+    internal const val STATE_B64_END_MARKER: String = "__ANODE_RESTOCK_STATE_B64_END__"
+    internal const val EVENTS_B64_BEGIN_MARKER: String = "__ANODE_RESTOCK_EVENTS_B64_BEGIN__"
+    internal const val EVENTS_B64_END_MARKER: String = "__ANODE_RESTOCK_EVENTS_B64_END__"
+    internal const val PAYLOAD_HEREDOC_DELIMITER: String = "__ANODE_PAYLOAD__"
     internal const val JSON_BEGIN_MARKER: String = "__ANODE_RESTOCK_JSON_BEGIN__"
     internal const val JSON_END_MARKER: String = "__ANODE_RESTOCK_JSON_END__"
     internal const val TEST_PUSH_MARKER_PREFIX: String = "__ANODE_RESTOCK_TEST_PUSH__|"
 
+    private const val MAX_REMOTE_PULL_READ_BYTES: Int = 1024 * 1024
+    private const val MAX_REMOTE_DECODED_BYTES: Int = 2 * 1024 * 1024
+    private const val BASE64_WRAP_COLUMNS: Int = 76
     private val SAFE_BASE64_REGEX = Regex("""^[A-Za-z0-9+/=_-]+$""")
+    private val SAFE_STAGED_FILENAME_REGEX = Regex("""^[A-Za-z0-9._-]+$""")
+    private val SAFE_OCTAL_MODE_REGEX = Regex("""^[0-7]{3,4}$""")
     private val ANSI_ESCAPE_REGEX = Regex("""\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)|[@-Z\\-_])""")
 
     /**
@@ -51,6 +70,15 @@ object RemoteRestockDaemonScriptBuilder {
      */
     private const val STOP_VERIFIED_PID_SHELL: String =
         """kill -TERM "${'$'}_pid" 2>/dev/null || true; _w=0; while [ "${'$'}_w" -lt 20 ] && kill -0 "${'$'}_pid" 2>/dev/null; do sleep 0.2 2>/dev/null || sleep 1; _w=$((_w + 1)); done; if kill -0 "${'$'}_pid" 2>/dev/null; then kill -KILL "${'$'}_pid" 2>/dev/null || true; sleep 0.2 2>/dev/null || sleep 1; fi"""
+
+    /**
+     * Descriptor for a file staged atomically into `~/.anode/restock/` over PTY/exec without SFTP.
+     */
+    class StagedRemoteFile(
+        val fileName: String,
+        val payloadBytes: ByteArray,
+        val modeOctal: String = "600",
+    )
 
     /**
      * Lightweight parsed status returned by [buildPullStatusScript].
@@ -76,16 +104,105 @@ object RemoteRestockDaemonScriptBuilder {
         """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
         """export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u 2>/dev/null || echo 0)}"""",
         buildProbeEmitSnippet(emitFullProbe = true),
-    ).joinToString("; ")
+    ).joinToString("\n")
 
     /**
-     * Lightweight POSIX sh status check executed alongside SFTP reads during `pullStateAndEvents`.
+     * POSIX sh status check executed during `pullStateAndEvents`.
+     *
+     * When [includePayloads] is `false` (Direct SSH + SFTP mode), emits only the lightweight status
+     * marker. When [includePayloads] is `true` (Probe Panel WebSocket Terminal or SFTP-less mode),
+     * additionally emits GZIP + 76-col Base64 encoded `state.json` and incremental `events.jsonl`
+     * (`detectedAtEpochMillis > afterEpochMillis`) between explicit markers in a single round-trip.
      */
-    fun buildPullStatusScript(): String = listOf(
-        """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
-        """export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u 2>/dev/null || echo 0)}"""",
-        buildProbeEmitSnippet(emitFullProbe = false),
-    ).joinToString("; ")
+    fun buildPullStatusScript(
+        includePayloads: Boolean = false,
+        afterEpochMillis: Long = 0L,
+    ): String {
+        val parts = mutableListOf(
+            """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
+            """export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u 2>/dev/null || echo 0)}"""",
+            buildProbeEmitSnippet(emitFullProbe = false),
+        )
+        if (includePayloads) {
+            parts += buildPullPayloadsPythonSnippet(afterEpochMillis)
+        }
+        return parts.joinToString("\n")
+    }
+
+    /**
+     * Stages a single file into `~/.anode/restock/` without SFTP using GZIP + 76-column wrapped
+     * Base64 fed through a single-quoted heredoc (`<<'__ANODE_PAYLOAD__'`), verified on the remote
+     * VPS against its exact SHA-256 hex digest and atomically replaced with [modeOctal] (`0600`).
+     */
+    fun buildStageFileViaPythonScript(
+        fileName: String,
+        payloadBytes: ByteArray,
+        modeOctal: String = "600",
+    ): String = buildStageFilesViaPythonScript(
+        listOf(
+            StagedRemoteFile(
+                fileName = fileName,
+                payloadBytes = payloadBytes,
+                modeOctal = modeOctal,
+            ),
+        ),
+    )
+
+    /**
+     * Stages one or more files into `~/.anode/restock/` (`0700` dir, `0600` staged files) in a
+     * single terminal round-trip without SFTP. Never interpolates raw JSON or secrets onto shell
+     * command arguments; every payload is GZIP-compressed, wrapped to 76 Base64 columns
+     * (`[A-Za-z0-9+/=\n]`), passed via single-quoted heredoc `<<'__ANODE_PAYLOAD__'`, and
+     * SHA-256 verified before atomic `os.replace`.
+     */
+    fun buildStageFilesViaPythonScript(files: List<StagedRemoteFile>): String {
+        require(files.isNotEmpty()) { "At least one file is required for remote staging" }
+        val lines = mutableListOf(
+            """set -e""",
+            """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
+            """BASE="${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
+            """mkdir -p "${'$'}HOME/.anode" "${'$'}BASE" && chmod 700 "${'$'}HOME/.anode" "${'$'}BASE"""",
+        )
+        val decodePy = """
+            import base64,gzip,hashlib,os,sys,tempfile
+            dst,exp,mode=sys.argv[1],sys.argv[2],int(sys.argv[3],8)
+            raw=gzip.decompress(base64.b64decode(sys.stdin.read().encode("ascii")))
+            if hashlib.sha256(raw).hexdigest()!=exp:
+             raise SystemExit("sha256 mismatch for "+dst)
+            fd,tmp=tempfile.mkstemp(prefix=".anode_stage_",dir=os.path.dirname(dst))
+            try:
+             with os.fdopen(fd,"wb") as f:
+              f.write(raw)
+              f.flush()
+              os.fsync(f.fileno())
+             os.chmod(tmp,mode)
+             os.replace(tmp,dst)
+            except Exception:
+             try: os.unlink(tmp)
+             except OSError: pass
+             raise
+        """.trimIndent()
+
+        for (file in files) {
+            val cleanName = file.fileName.trim()
+            require(
+                cleanName.isNotEmpty() &&
+                    cleanName != "." &&
+                    !cleanName.contains("..") &&
+                    SAFE_STAGED_FILENAME_REGEX.matches(cleanName),
+            ) { "Unsafe staged filename: $cleanName" }
+            val cleanMode = file.modeOctal.trim()
+            require(SAFE_OCTAL_MODE_REGEX.matches(cleanMode)) {
+                "Unsafe octal permission mode: $cleanMode"
+            }
+            val expectedSha256 = sha256Hex(file.payloadBytes)
+            val wrappedBase64 = gzipAndWrapBase64(file.payloadBytes)
+            lines += """python3 -c '$decodePy' "${'$'}BASE/$cleanName" '$expectedSha256' '$cleanMode' <<'$PAYLOAD_HEREDOC_DELIMITER'"""
+            lines += wrappedBase64
+            lines += PAYLOAD_HEREDOC_DELIMITER
+        }
+        return lines.joinToString("\n")
+    }
 
     /**
      * Creates `~/.anode/restock` with strict `0700` permissions before SFTP uploads and
@@ -455,6 +572,66 @@ EOF
     }
 
     /**
+     * Extracts and decompresses a GZIP + Base64 UTF-8 payload wrapped between [beginMarker] and
+     * [endMarker] (emitted by [buildPullStatusScript] with `includePayloads = true`).
+     */
+    fun extractMarkedGzipBase64Text(
+        rawOutput: String,
+        beginMarker: String,
+        endMarker: String,
+    ): String? {
+        val cleaned = stripAnsi(rawOutput).replace("\r\n", "\n").replace("\r", "\n")
+        val startIdx = cleaned.lastIndexOf(beginMarker)
+        if (startIdx < 0) return null
+        val contentStart = startIdx + beginMarker.length
+        val endIdx = cleaned.indexOf(endMarker, contentStart)
+        if (endIdx < 0) return null
+        val b64 = cleaned.substring(contentStart, endIdx)
+            .replace(Regex("""\s+"""), "")
+        if (b64.isEmpty()) return null
+        return runCatching {
+            val compressed = Base64.getDecoder().decode(b64)
+            GZIPInputStream(ByteArrayInputStream(compressed)).use { gz ->
+                readBoundedStreamUtf8(gz, MAX_REMOTE_DECODED_BYTES)
+            }
+        }.getOrNull()
+    }
+
+    internal fun gzipAndWrapBase64(payloadBytes: ByteArray): String {
+        val gzipped = ByteArrayOutputStream().use { baos ->
+            GZIPOutputStream(baos).use { gz ->
+                gz.write(payloadBytes)
+            }
+            baos.toByteArray()
+        }
+        return Base64.getEncoder()
+            .encodeToString(gzipped)
+            .chunked(BASE64_WRAP_COLUMNS)
+            .joinToString("\n")
+    }
+
+    internal fun sha256Hex(payloadBytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(payloadBytes)
+        return digest.joinToString("") { "%02x".format(Locale.US, it) }
+    }
+
+    private fun readBoundedStreamUtf8(input: InputStream, maxBytes: Int): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8_192)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalStateException("Decoded remote payload exceeds $maxBytes bytes")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toString(StandardCharsets.UTF_8.name())
+    }
+
+    /**
      * Parses [TEST_PUSH_MARKER_PREFIX] emitted by [buildTestPushCommand].
      */
     fun parseTestPushOutput(rawOutput: String): Pair<Boolean, String>? {
@@ -518,7 +695,7 @@ EOF
         )
         if (!emitFullProbe) {
             lines += """printf '%s\n' "${PULL_STATUS_MARKER_PREFIX}running=${'$'}RUNNING|keep_alive=${'$'}KEEP_ALIVE|fs_local=${'$'}FS_LOCAL|script_ver=${'$'}SCRIPT_VER""""
-            return lines.joinToString("; ")
+            return lines.joinToString("\n")
         }
         lines += listOf(
             """PY_OK=0; PY_VER=""""",
@@ -540,7 +717,54 @@ EOF
                 """fi""",
             """printf '%s\n' "${PROBE_MARKER_PREFIX}py_ok=${'$'}PY_OK|py_ver=${'$'}PY_VER|is_root=${'$'}IS_ROOT|sudo_np=${'$'}SUDO_NP|systemd=${'$'}HAS_SYSTEMD|user_systemd=${'$'}HAS_USER_SYSTEMD|crontab=${'$'}HAS_CRONTAB|docker=${'$'}HAS_DOCKER|docker_ready=${'$'}DOCKER_READY|mem_total=${'$'}MEM_TOTAL|mem_avail=${'$'}MEM_AVAIL|fs_local=${'$'}FS_LOCAL|script_ver=${'$'}SCRIPT_VER|running=${'$'}RUNNING|keep_alive=${'$'}KEEP_ALIVE"""",
         )
-        return lines.joinToString("; ")
+        return lines.joinToString("\n")
+    }
+
+    private fun buildPullPayloadsPythonSnippet(afterEpochMillis: Long): String {
+        val py = """
+            import base64,gzip,json,os,sys
+            base=sys.argv[1]
+            after_ms=int(sys.argv[2])
+            max_b=$MAX_REMOTE_PULL_READ_BYTES
+            def emit(tag,data):
+             if not data: return
+             b=base64.b64encode(gzip.compress(data)).decode("ascii")
+             print("__ANODE_RESTOCK_"+tag+"_B64_BEGIN__")
+             for i in range(0,len(b),76):
+              print(b[i:i+76])
+             print("__ANODE_RESTOCK_"+tag+"_B64_END__")
+            sp=os.path.join(base,"$REMOTE_STATE_NAME")
+            if os.path.isfile(sp):
+             try:
+              with open(sp,"rb") as f:
+               emit("STATE",f.read(max_b))
+             except OSError:
+              pass
+            ep=os.path.join(base,"$REMOTE_EVENTS_NAME")
+            if os.path.isfile(ep):
+             try:
+              with open(ep,"rb") as f:
+               f.seek(0,os.SEEK_END)
+               sz=f.tell()
+               if sz>max_b: f.seek(sz-max_b)
+               else: f.seek(0)
+               raw=f.read(max_b).decode("utf-8","replace")
+              kept=[]
+              for ln in raw.splitlines():
+               s=ln.strip()
+               if not s: continue
+               try:
+                obj=json.loads(s)
+                if isinstance(obj,dict) and int(obj.get("detectedAtEpochMillis") or 0)>after_ms:
+                 kept.append(s)
+               except Exception:
+                continue
+              if kept:
+               emit("EVENTS",("\n".join(kept)).encode("utf-8"))
+             except OSError:
+              pass
+        """.trimIndent()
+        return """if command -v python3 >/dev/null 2>&1; then python3 -c '$py' "${'$'}BASE" '$afterEpochMillis' || true; fi"""
     }
 
     private val PYTHON_DAEMON_TEMPLATE: String = """#!/usr/bin/env python3

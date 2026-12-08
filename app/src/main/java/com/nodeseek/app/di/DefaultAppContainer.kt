@@ -22,6 +22,7 @@ import com.nodeseek.app.data.fleet.FleetMonitorWorker
 import com.nodeseek.app.data.fleet.FleetRepositoryImpl
 import com.nodeseek.app.data.fleet.FleetWorkScheduler
 import com.nodeseek.app.data.fleet.JvmTlsCertificateInspector
+import com.nodeseek.app.data.fleet.ProbePanelTerminalTransport
 import com.nodeseek.app.data.local.BlockedUsersCache
 import com.nodeseek.app.data.local.ContentFilterRepositoryImpl
 import com.nodeseek.app.data.local.DataStoreBlockedUsersCache
@@ -642,6 +643,10 @@ class DefaultAppContainer(
             vaultRepository = sshVaultRepository,
             sshTransport = sshTransport,
             sftpTransport = sshTransport,
+            panelTerminalTransport = ProbePanelTerminalTransport(
+                fleetRepository = fleetRepository,
+                httpClient = apiHttpClient,
+            ),
         )
     }
 

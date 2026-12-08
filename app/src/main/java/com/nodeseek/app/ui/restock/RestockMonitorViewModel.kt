@@ -30,6 +30,7 @@ import com.nodeseek.app.domain.restock.RestockStockStatus
 import com.nodeseek.app.domain.restock.RestockWatchDraft
 import com.nodeseek.app.domain.restock.RestockWatchItem
 import com.nodeseek.app.domain.restock.StockAnalysisResult
+import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshServerProfile
 import com.nodeseek.app.domain.ssh.SshVaultRepository
 import kotlinx.coroutines.channels.Channel
@@ -239,7 +240,7 @@ class RestockMonitorViewModel(
         val resolvedSelectedId = draft.selectedServerId
             ?.takeIf { id -> servers.any { it.id == id } }
             ?: cloud.hostedServerId?.takeIf { id -> servers.any { it.id == id } }
-            ?: servers.firstOrNull { it.canDirectSsh }?.id
+            ?: servers.firstOrNull { it.canRemoteExecute }?.id
             ?: servers.firstOrNull()?.id
 
         val globalSummary = summarizeGlobalPushChannels(globalPush)
@@ -296,7 +297,7 @@ class RestockMonitorViewModel(
             val cloud = settings.cloudHost
             val servers = sshServersFlow.value
             val selectedId = cloud.hostedServerId?.takeIf { id -> servers.any { it.id == id } }
-                ?: servers.firstOrNull { it.canDirectSsh }?.id
+                ?: servers.firstOrNull { it.canRemoteExecute }?.id
                 ?: servers.firstOrNull()?.id
 
             val coordProbe = remoteCoordinator?.stateFlow?.value?.lastEnvProbe
@@ -449,7 +450,7 @@ class RestockMonitorViewModel(
             _wizardDraft.update {
                 it.copy(
                     remoteTestPushSuccess = false,
-                    remoteTestPushFeedback = "请先选择一台可用于直连 SSH 的托管 VPS",
+                    remoteTestPushFeedback = "请先选择一台可用于云端托管的 VPS",
                 )
             }
             return
@@ -1263,6 +1264,10 @@ internal fun buildRemoteRestockBannerUiModel(
         ?: cloud.hostedServerAliasSnapshot
     val serverHostHint = server?.host?.takeIf { it.isNotBlank() }?.let { host ->
         if (server.port != 22) "$host:${server.port}" else host
+    } ?: server?.takeIf { it.resolvedRemoteExecutionMode == SshConnectionMode.PANEL_TERMINAL }?.let {
+        it.probePanelName?.trim()?.takeIf { name -> name.isNotEmpty() }
+            ?: it.probePanelShortLabel
+            ?: "探针终端"
     }.orEmpty()
 
     val flareBadge = when (cloud.flareSolverrMode) {

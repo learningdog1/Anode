@@ -240,6 +240,8 @@ class ProbePanelTerminalTransport(
     private val nezhaPromptSettleMillis: Long = DEFAULT_NEZHA_PROMPT_SETTLE_MILLIS,
     private val komariHeartbeatIntervalMillis: Long = DEFAULT_KOMARI_HEARTBEAT_INTERVAL_MILLIS,
     private val startMarkerFallbackMillis: Long = DEFAULT_START_MARKER_FALLBACK_MILLIS,
+    private val commandChunkMaxBytes: Int = DEFAULT_COMMAND_CHUNK_MAX_BYTES,
+    private val commandChunkDelayMillis: Long = DEFAULT_COMMAND_CHUNK_DELAY_MILLIS,
 ) : SshTransport {
 
     constructor(
@@ -259,6 +261,9 @@ class ProbePanelTerminalTransport(
         .followRedirects(false)
         .followSslRedirects(false)
         .apply {
+            if (httpClient.pingIntervalMillis == 0) {
+                pingInterval(20, TimeUnit.SECONDS)
+            }
             interceptors().clear()
             networkInterceptors().clear()
         }
@@ -558,7 +563,12 @@ class ProbePanelTerminalTransport(
             // Wait briefly for agent PTY initial prompt so our wrapped command isn't dropped
             withTimeoutOrNull(nezhaPromptSettleMillis) { firstOutputArrived.await() }
             commandSent.set(true)
-            sendNezhaStdinFrame(openedSocket, framing.wrapCommand(command))
+            sendPacedCommand(
+                wrappedCommand = framing.wrapCommand(command),
+                closedFlag = closedFlag,
+                sessionFinished = sessionFinished,
+                sendFrame = { chunk -> sendNezhaStdinFrame(openedSocket, chunk) },
+            )
             fallbackFlushJob = launch {
                 delay(startMarkerFallbackMillis)
                 if (!sessionFinished.isCompleted && !closedFlag.get()) {
@@ -931,7 +941,12 @@ class ProbePanelTerminalTransport(
         var fallbackFlushJob: Job? = null
         if (framing != null) {
             commandSent.set(true)
-            openedSocket.send(framing.wrapCommand(command).encodeUtf8())
+            sendPacedCommand(
+                wrappedCommand = framing.wrapCommand(command),
+                closedFlag = closedFlag,
+                sessionFinished = sessionFinished,
+                sendFrame = { chunk -> runCatching { openedSocket.send(chunk.encodeUtf8()) } },
+            )
             fallbackFlushJob = launch {
                 delay(startMarkerFallbackMillis)
                 if (!sessionFinished.isCompleted && !closedFlag.get()) {
@@ -1000,6 +1015,36 @@ class ProbePanelTerminalTransport(
 
     private fun sendNezhaStdinFrame(ws: WebSocket, input: String) {
         runCatching { ws.send(buildNezhaStdinBytes(input)) }
+    }
+
+    /**
+     * Transmits [wrappedCommand] into a remote PTY without overflowing Linux's 4096-byte `n_tty`
+     * canonical line discipline input buffer. Commands fitting within [commandChunkMaxBytes] are
+     * sent in a single WebSocket frame with zero added delay; larger payloads are sliced on clean
+     * newline / UTF-8 code-point boundaries and paced by [commandChunkDelayMillis], aborting
+     * immediately if the session closes or completes early.
+     */
+    internal suspend fun sendPacedCommand(
+        wrappedCommand: String,
+        closedFlag: AtomicBoolean,
+        sessionFinished: CompletableDeferred<Int>,
+        sendFrame: (String) -> Unit,
+    ) {
+        val chunks = splitUtf8CommandChunks(wrappedCommand, commandChunkMaxBytes)
+        if (chunks.size <= 1) {
+            val single = chunks.firstOrNull() ?: return
+            if (!closedFlag.get() && !sessionFinished.isCompleted) {
+                sendFrame(single)
+            }
+            return
+        }
+        for (index in chunks.indices) {
+            if (closedFlag.get() || sessionFinished.isCompleted) return
+            sendFrame(chunks[index])
+            if (index < chunks.lastIndex && commandChunkDelayMillis > 0L) {
+                delay(commandChunkDelayMillis)
+            }
+        }
     }
 
     private fun sendNezhaResizeFrame(ws: WebSocket, size: SshPtySize) {
@@ -1174,7 +1219,63 @@ class ProbePanelTerminalTransport(
         private const val DEFAULT_NEZHA_PROMPT_SETTLE_MILLIS = 700L
         private const val DEFAULT_KOMARI_HEARTBEAT_INTERVAL_MILLIS = 25_000L
         private const val DEFAULT_START_MARKER_FALLBACK_MILLIS = 5_000L
+        internal const val DEFAULT_COMMAND_CHUNK_MAX_BYTES = 1_024
+        internal const val DEFAULT_COMMAND_CHUNK_DELAY_MILLIS = 12L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * Splits [text] into UTF-8 byte-bounded chunks (`<= maxChunkBytes`), preferring newline
+         * boundaries and never splitting inside a UTF-16 surrogate pair or multi-byte UTF-8 sequence.
+         * Texts already within [maxChunkBytes] return a single-element list directly.
+         */
+        internal fun splitUtf8CommandChunks(
+            text: String,
+            maxChunkBytes: Int = DEFAULT_COMMAND_CHUNK_MAX_BYTES,
+        ): List<String> {
+            if (text.isEmpty()) return emptyList()
+            val effectiveMax = maxChunkBytes.coerceAtLeast(4)
+            if (text.toByteArray(StandardCharsets.UTF_8).size <= effectiveMax) {
+                return listOf(text)
+            }
+            val chunks = ArrayList<String>()
+            var chunkStart = 0
+            var chunkBytes = 0
+            var lastNewlineEnd = -1
+            var i = 0
+            val len = text.length
+            while (i < len) {
+                val cp = Character.codePointAt(text, i)
+                val charCount = Character.charCount(cp)
+                val utf8Bytes = when {
+                    cp <= 0x7F -> 1
+                    cp <= 0x7FF -> 2
+                    cp <= 0xFFFF -> 3
+                    else -> 4
+                }
+                if (chunkBytes + utf8Bytes > effectiveMax) {
+                    val splitAt = when {
+                        lastNewlineEnd > chunkStart -> lastNewlineEnd
+                        i > chunkStart -> i
+                        else -> i + charCount
+                    }
+                    chunks.add(text.substring(chunkStart, splitAt))
+                    chunkStart = splitAt
+                    chunkBytes = 0
+                    lastNewlineEnd = -1
+                    i = splitAt
+                    continue
+                }
+                chunkBytes += utf8Bytes
+                if (cp == '\n'.code) {
+                    lastNewlineEnd = i + charCount
+                }
+                i += charCount
+            }
+            if (chunkStart < len) {
+                chunks.add(text.substring(chunkStart))
+            }
+            return chunks
+        }
 
         private fun hasUserInfo(url: HttpUrl): Boolean =
             url.encodedUsername.isNotEmpty() || url.encodedPassword.isNotEmpty()

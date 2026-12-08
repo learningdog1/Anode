@@ -449,4 +449,195 @@ class ProbePanelTerminalTransportTest {
         val payload = String(frame, 1, frame.size - 1, StandardCharsets.UTF_8)
         assertEquals("""{"Cols":120,"Rows":40}""", payload)
     }
+
+    @Test
+    fun `splitUtf8CommandChunks keeps small commands single-chunk and preserves large multiline and UTF-8 payloads`() {
+        val small = "echo hello world\n"
+        assertEquals(listOf(small), ProbePanelTerminalTransport.splitUtf8CommandChunks(small, maxChunkBytes = 1024))
+
+        // Large 76-col Base64-like multi-line payload (~4.6 KB)
+        val multiline = (1..60).joinToString("\n") { idx ->
+            "LINE_${"%02d".format(idx)}_" + "A".repeat(68)
+        } + "\n"
+        val multilineChunks = ProbePanelTerminalTransport.splitUtf8CommandChunks(multiline, maxChunkBytes = 1024)
+        assertTrue("Expected >1 chunks for large multiline command", multilineChunks.size > 1)
+        assertEquals(multiline, multilineChunks.joinToString(""))
+        multilineChunks.forEachIndexed { i, chunk ->
+            val utf8Size = chunk.toByteArray(StandardCharsets.UTF_8).size
+            assertTrue("Chunk $i exceeded 1024 bytes: $utf8Size", utf8Size <= 1024)
+            if (i < multilineChunks.lastIndex) {
+                assertTrue("Expected newline-aligned split for chunk $i", chunk.endsWith("\n"))
+            }
+        }
+
+        // Single huge line with CJK (3-byte UTF-8) and Emoji surrogate pairs (4-byte UTF-8)
+        val noNewlineUnicode = "节点补货🚀".repeat(260) // 260 * (4*3 + 4) = 4160 bytes
+        val unicodeChunks = ProbePanelTerminalTransport.splitUtf8CommandChunks(noNewlineUnicode, maxChunkBytes = 1024)
+        assertTrue("Expected >= 4 chunks for 4KB unicode line", unicodeChunks.size >= 4)
+        assertEquals(noNewlineUnicode, unicodeChunks.joinToString(""))
+        unicodeChunks.forEachIndexed { i, chunk ->
+            val utf8Size = chunk.toByteArray(StandardCharsets.UTF_8).size
+            assertTrue("Unicode chunk $i exceeded 1024 bytes: $utf8Size", utf8Size <= 1024)
+            assertFalse("Surrogate pair split at start of chunk $i", Character.isLowSurrogate(chunk.first()))
+            assertFalse("Surrogate pair split at end of chunk $i", Character.isHighSurrogate(chunk.last()))
+        }
+    }
+
+    @Test
+    fun `Komari and Nezha v1 pace commands larger than 1024 bytes across multiple frames without corrupting payload`() = runBlocking {
+        val largeCommand = buildString {
+            append("cat <<'__ANODE_PAYLOAD__'\n")
+            repeat(45) { idx ->
+                append("B64LINE${"%02d".format(idx)}")
+                append("QWERTYUIOPASDFGHJKLZXCVBNM0123456789+/qwertyuiopasdfghjklzxcvbnm".take(67))
+                append('\n')
+            }
+            append("__ANODE_PAYLOAD__")
+        }
+        assertTrue(largeCommand.toByteArray(StandardCharsets.UTF_8).size > 3_000)
+
+        // 1. Verify Komari paced chunking
+        val komariFrames = CopyOnWriteArrayList<ByteArray>()
+        val komariAccum = StringBuilder()
+        val komariServer = MockWebServer()
+        komariServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/admin/client/km-big/terminal" -> MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("""{"type":"ready"}""")
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                            val raw = bytes.toByteArray()
+                            komariFrames += raw
+                            val text = String(raw, StandardCharsets.UTF_8)
+                            val full = synchronized(komariAccum) {
+                                komariAccum.append(text)
+                                komariAccum.toString()
+                            }
+                            if (full.contains("exit \"\$__anode_rc\"\n")) {
+                                val nonce = Regex("""'__ANODE_START_' '([0-9a-f]+)'""").find(full)?.groupValues?.get(1)
+                                if (nonce != null) {
+                                    webSocket.send("\n__ANODE_START_$nonce\nKOMARI_BIG_OK\n__ANODE_EXIT_$nonce:0__\n".encodeUtf8())
+                                    webSocket.close(1000, "done")
+                                }
+                            }
+                        }
+                    },
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        komariServer.start()
+        try {
+            val panel = ProbePanelConfig(
+                id = "km-big-panel",
+                name = "Komari Big",
+                baseUrl = komariServer.url("/").toString().trimEnd('/'),
+                panelType = ProbePanelType.KOMARI,
+                apiToken = "km_token",
+            )
+            val transport = ProbePanelTerminalTransport(
+                panelLookup = { if (it == "km-big-panel") panel else null },
+                allowLoopbackHttpWithCredentials = true,
+                commandChunkMaxBytes = 1024,
+                commandChunkDelayMillis = 2L,
+            )
+            val events = transport.execute(
+                request = SshConnectionRequest(
+                    host = "",
+                    connectionMode = SshConnectionMode.PANEL_TERMINAL,
+                    probePanelId = "km-big-panel",
+                    probeServerId = "km-big",
+                ),
+                command = largeCommand,
+            ).toList()
+
+            assertTrue("Expected >3 paced frames for Komari, got ${komariFrames.size}", komariFrames.size > 3)
+            komariFrames.forEach { frame ->
+                assertTrue("Komari stdin frame exceeded 1024 bytes: ${frame.size}", frame.size <= 1024)
+            }
+            val reassembledKomari = komariFrames.joinToString("") { String(it, StandardCharsets.UTF_8) }
+            assertTrue("Reassembled Komari command lost payload", reassembledKomari.contains(largeCommand))
+            assertEquals(0, events.filterIsInstance<SshStreamEvent.Completed>().single().exitCode)
+        } finally {
+            komariServer.shutdown()
+        }
+
+        // 2. Verify Nezha v1 paced chunking
+        val nezhaInputPayloads = CopyOnWriteArrayList<ByteArray>()
+        val nezhaAccum = StringBuilder()
+        val nezhaServer = MockWebServer()
+        nezhaServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/v1/terminal" -> MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"success":true,"data":{"session_id":"sess-big-1"}}""")
+                "/api/v1/ws/terminal/sess-big-1" -> MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("root@nz:~# ".encodeUtf8())
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                            val arr = bytes.toByteArray()
+                            if (arr.isEmpty() || arr[0] != ProbePanelTerminalTransport.NEZHA_OPCODE_INPUT) return
+                            val payloadBytes = arr.copyOfRange(1, arr.size)
+                            nezhaInputPayloads += payloadBytes
+                            val text = String(payloadBytes, StandardCharsets.UTF_8)
+                            val full = synchronized(nezhaAccum) {
+                                nezhaAccum.append(text)
+                                nezhaAccum.toString()
+                            }
+                            if (full.contains("exit \"\$__anode_rc\"\n")) {
+                                val nonce = Regex("""'__ANODE_START_' '([0-9a-f]+)'""").find(full)?.groupValues?.get(1)
+                                if (nonce != null) {
+                                    webSocket.send("\n__ANODE_START_$nonce\nNEZHA_BIG_OK\n__ANODE_EXIT_$nonce:0__\n".encodeUtf8())
+                                    webSocket.close(1000, "done")
+                                }
+                            }
+                        }
+                    },
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        nezhaServer.start()
+        try {
+            val panel = ProbePanelConfig(
+                id = "nz-big-panel",
+                name = "Nezha Big",
+                baseUrl = nezhaServer.url("/").toString().trimEnd('/'),
+                panelType = ProbePanelType.NEZHA_V1,
+                apiToken = "nz_token",
+            )
+            val transport = ProbePanelTerminalTransport(
+                panelLookup = { if (it == "nz-big-panel") panel else null },
+                allowLoopbackHttpWithCredentials = true,
+                nezhaPromptSettleMillis = 150L,
+                commandChunkMaxBytes = 1024,
+                commandChunkDelayMillis = 2L,
+            )
+            val events = transport.execute(
+                request = SshConnectionRequest(
+                    host = "",
+                    connectionMode = SshConnectionMode.PANEL_TERMINAL,
+                    probePanelId = "nz-big-panel",
+                    probeServerId = "99",
+                ),
+                command = largeCommand,
+            ).toList()
+
+            assertTrue("Expected >3 paced frames for Nezha v1, got ${nezhaInputPayloads.size}", nezhaInputPayloads.size > 3)
+            nezhaInputPayloads.forEach { payload ->
+                assertTrue("Nezha stdin chunk exceeded 1024 bytes: ${payload.size}", payload.size <= 1024)
+            }
+            val reassembledNezha = nezhaInputPayloads.joinToString("") { String(it, StandardCharsets.UTF_8) }
+            assertTrue("Reassembled Nezha command lost payload", reassembledNezha.contains(largeCommand))
+            assertEquals(0, events.filterIsInstance<SshStreamEvent.Completed>().single().exitCode)
+        } finally {
+            nezhaServer.shutdown()
+        }
+    }
 }

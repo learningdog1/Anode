@@ -37,6 +37,7 @@ import com.nodeseek.app.domain.restock.remote.RemoteWatchRuntimeStateDto
 import com.nodeseek.app.domain.ssh.CustomSshPreset
 import com.nodeseek.app.domain.ssh.DecryptedSshCredentials
 import com.nodeseek.app.domain.ssh.SshAuthMethod
+import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshExecutionRecord
 import com.nodeseek.app.domain.ssh.SshServerDraft
 import com.nodeseek.app.domain.ssh.SshServerProfile
@@ -288,6 +289,26 @@ class RestockMonitorViewModelCloudHostingTest {
 
     private fun createHarness(
         testScope: TestScope,
+        initialServers: List<SshServerProfile> = listOf(
+            SshServerProfile(
+                id = "srv-hk",
+                alias = "HK-Edge",
+                host = "198.51.100.10",
+                port = 22,
+                username = "root",
+                authMethod = SshAuthMethod.PRIVATE_KEY,
+                encryptedSecret = "enc-key-1",
+            ),
+            SshServerProfile(
+                id = "srv-jp",
+                alias = "JP-Backup",
+                host = "198.51.100.20",
+                port = 2222,
+                username = "ubuntu",
+                authMethod = SshAuthMethod.PASSWORD,
+                encryptedSecret = "enc-pass-2",
+            ),
+        ),
         globalAlertConfig: AlertForwardingConfig = AlertForwardingConfig(
             enabled = true,
             telegram = TelegramForwardConfig(
@@ -310,28 +331,7 @@ class RestockMonitorViewModelCloudHostingTest {
             ioDispatcher = testDispatcher,
         )
         val alertForwarder = FakeAlertForwarder(globalAlertConfig)
-        val sshVault = FakeSshVaultRepository(
-            listOf(
-                SshServerProfile(
-                    id = "srv-hk",
-                    alias = "HK-Edge",
-                    host = "198.51.100.10",
-                    port = 22,
-                    username = "root",
-                    authMethod = SshAuthMethod.PRIVATE_KEY,
-                    encryptedSecret = "enc-key-1",
-                ),
-                SshServerProfile(
-                    id = "srv-jp",
-                    alias = "JP-Backup",
-                    host = "198.51.100.20",
-                    port = 2222,
-                    username = "ubuntu",
-                    authMethod = SshAuthMethod.PASSWORD,
-                    encryptedSecret = "enc-pass-2",
-                ),
-            ),
-        )
+        val sshVault = FakeSshVaultRepository(initialServers)
         val gateway = FakeRemoteRestockGateway()
         val executionPort = RemoteRestockGatewayExecutionAdapter(gateway)
         val coordinator = RemoteRestockCoordinator(
@@ -691,6 +691,87 @@ class RestockMonitorViewModelCloudHostingTest {
             assertEquals("JP-Backup", settings.hostedServerAliasSnapshot)
             assertEquals(CloudHostHealthState.HEALTHY, settings.healthState)
             assertEquals("JP-Backup", h.viewModel.cloudBannerUiModel.value.serverAlias)
+
+            bannerJob.cancel()
+            wizardJob.cancel()
+        }
+
+    @Test
+    fun `openCloudWizard skips Nezha v0 and auto-selects passwordless Komari and Nezha v1 probe hosts for deployment`() =
+        runTest(testDispatcher) {
+            val nezhaV0 = SshServerProfile(
+                id = "srv-nz0",
+                alias = "Old-Nezha-V0",
+                host = "198.51.100.1",
+                encryptedSecret = "",
+                probePanelId = "p-v0",
+                probePanelName = "LegacyNezha",
+                probePanelType = "NEZHA_V0",
+                probeServerId = "1",
+            )
+            val komariHost = SshServerProfile(
+                id = "srv-komari",
+                alias = "Komari-SG",
+                host = "",
+                encryptedSecret = "",
+                probePanelId = "p-km",
+                probePanelName = "MyKomari",
+                probePanelType = "KOMARI",
+                probeServerId = "uuid-sg-1",
+                connectionMode = SshConnectionMode.DIRECT_SSH,
+            )
+            val nezhaV1Host = SshServerProfile(
+                id = "srv-nz1",
+                alias = "NezhaV1-JP",
+                host = "198.51.100.3",
+                encryptedSecret = "",
+                probePanelId = "p-v1",
+                probePanelName = "MyNezhaV1",
+                probePanelType = "NEZHA_V1",
+                probeServerId = "42",
+                connectionMode = SshConnectionMode.PANEL_TERMINAL,
+            )
+
+            val h = createHarness(
+                testScope = this,
+                initialServers = listOf(nezhaV0, komariHost, nezhaV1Host),
+            )
+            val bannerJob = backgroundScope.launch { h.viewModel.cloudBannerUiModel.collect {} }
+            val wizardJob = backgroundScope.launch { h.viewModel.wizardUiState.collect {} }
+            advanceUntilIdle()
+
+            // Wizard should skip Nezha v0 and auto-select the first canRemoteExecute host (Komari)
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            assertEquals("srv-komari", h.viewModel.wizardUiState.value.selectedServerId)
+
+            // Confirm Komari host passes readiness and deploys cleanly
+            h.viewModel.setWizardCredentialUploadConsent(true)
+            advanceUntilIdle()
+            val readiness = validateRemoteDeployReadiness(h.viewModel.wizardUiState.value)
+            assertTrue("Expected Komari passwordless host ready: ${readiness.blockingIssues}", readiness.isReady)
+
+            h.viewModel.confirmDeployOrUpdateCloudHost()
+            advanceUntilIdle()
+            assertFalse(h.viewModel.isWizardOpen.value)
+            assertEquals(listOf("srv-komari"), h.gateway.deployCalls.map { it.first })
+            assertEquals("Komari-SG", h.viewModel.cloudBannerUiModel.value.serverAlias)
+            assertEquals("MyKomari", h.viewModel.cloudBannerUiModel.value.serverHostHint)
+
+            // Selecting Nezha v0 explicitly must remain blocked
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            h.viewModel.selectCloudServer("srv-nz0")
+            advanceUntilIdle()
+            val v0Readiness = validateRemoteDeployReadiness(h.viewModel.wizardUiState.value)
+            assertFalse(v0Readiness.isReady)
+            assertTrue(RemoteDeployBlockingIssue.SELECTED_HOST_MISSING_CREDENTIALS in v0Readiness.blockingIssues)
+
+            // Selecting Nezha v1 must pass readiness
+            h.viewModel.selectCloudServer("srv-nz1")
+            advanceUntilIdle()
+            val v1Readiness = validateRemoteDeployReadiness(h.viewModel.wizardUiState.value)
+            assertTrue(v1Readiness.isReady)
 
             bannerJob.cancel()
             wizardJob.cancel()
