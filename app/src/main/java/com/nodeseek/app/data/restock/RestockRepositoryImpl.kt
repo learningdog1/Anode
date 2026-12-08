@@ -3,12 +3,15 @@ package com.nodeseek.app.data.restock
 import android.content.Context
 import com.nodeseek.app.domain.backup.RestockBackupDto
 import com.nodeseek.app.domain.restock.MerchantPanelType
+import com.nodeseek.app.domain.restock.RemoteSnapshotMergeResult
+import com.nodeseek.app.domain.restock.RemoteWatchStatusSnapshot
 import com.nodeseek.app.domain.restock.RestockEventRecord
 import com.nodeseek.app.domain.restock.RestockMonitorSettings
 import com.nodeseek.app.domain.restock.RestockRepository
 import com.nodeseek.app.domain.restock.RestockStockStatus
 import com.nodeseek.app.domain.restock.RestockWatchItem
 import com.nodeseek.app.domain.restock.StockAnalysisResult
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -58,14 +61,18 @@ internal data class RestockStoreSnapshot(
 class RestockRepositoryImpl(
     private val storeFile: File,
     private val clockMillis: () -> Long = System::currentTimeMillis,
+    private val remotePushOverrideStore: RemotePushOverrideStore? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : RestockRepository {
 
     constructor(
         context: Context,
         clockMillis: () -> Long = System::currentTimeMillis,
+        remotePushOverrideStore: RemotePushOverrideStore? = null,
     ) : this(
         storeFile = File((context.applicationContext ?: context).filesDir, STORE_FILE_NAME),
         clockMillis = clockMillis,
+        remotePushOverrideStore = remotePushOverrideStore,
     )
 
     private val json = Json {
@@ -75,7 +82,7 @@ class RestockRepositoryImpl(
     }
 
     private val mutex = Mutex()
-    private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val preloadScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     @Volatile
     private var diskLoaded = false
@@ -102,7 +109,7 @@ class RestockRepositoryImpl(
 
     private suspend fun ensureDiskLoadedLocked() {
         if (diskLoaded) return
-        val snapshot = withContext(Dispatchers.IO) {
+        val snapshot = withContext(ioDispatcher) {
             readSnapshotFromDiskSync()
         }
         _watchItemsFlow.value = snapshot.watchItems
@@ -144,9 +151,34 @@ class RestockRepositoryImpl(
             val existing = currentList.firstOrNull { it.id == item.id }
             val urlChanged = existing != null &&
                 !normalizedUrl.equals(existing.resolvedOrderUrl, ignoreCase = true)
+            val keywordsChanged = existing != null && (
+                item.customInStockKeyword.trim() != existing.customInStockKeyword ||
+                    item.customOutOfStockKeyword.trim() != existing.customOutOfStockKeyword
+                )
             val needsTargetReset = urlChanged &&
                 item.lastCheckedEpochMillis == existing?.lastCheckedEpochMillis
             val effectiveStatus = if (needsTargetReset) RestockStockStatus.UNKNOWN else item.stockStatus
+
+            val rawIntervalSeconds = when {
+                item.pollIntervalSeconds <= 0 ->
+                    item.pollIntervalMinutes.coerceAtLeast(RestockWatchItem.MIN_POLL_INTERVAL_MINUTES) * 60
+                existing != null &&
+                    item.pollIntervalSeconds == existing.pollIntervalSeconds &&
+                    item.pollIntervalMinutes != existing.pollIntervalMinutes ->
+                    item.pollIntervalMinutes.coerceAtLeast(RestockWatchItem.MIN_POLL_INTERVAL_MINUTES) * 60
+                else -> item.pollIntervalSeconds
+            }
+            val allowSubMinute = _settingsFlow.value.cloudHost.enabled
+            val clampedSeconds = RestockWatchItem.clampPollIntervalSeconds(
+                seconds = rawIntervalSeconds,
+                allowSubMinute = allowSubMinute,
+            )
+            val syncedMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds)
+            val nextTargetModifiedAt = when {
+                urlChanged || keywordsChanged -> clockMillis()
+                existing != null -> existing.targetModifiedAtEpochMillis
+                else -> item.targetModifiedAtEpochMillis.coerceAtLeast(0L)
+            }
 
             val normalizedItem = item.copy(
                 id = item.id.ifBlank { UUID.randomUUID().toString() },
@@ -157,7 +189,8 @@ class RestockRepositoryImpl(
                 priceHint = item.priceHint.trim(),
                 customInStockKeyword = item.customInStockKeyword.trim(),
                 customOutOfStockKeyword = item.customOutOfStockKeyword.trim(),
-                pollIntervalMinutes = RestockWatchItem.clampPollInterval(item.pollIntervalMinutes),
+                pollIntervalMinutes = syncedMinutes,
+                pollIntervalSeconds = clampedSeconds,
                 stockStatus = effectiveStatus,
                 lastCheckedEpochMillis = if (needsTargetReset) 0L else item.lastCheckedEpochMillis,
                 consecutiveErrors = if (needsTargetReset) 0 else item.consecutiveErrors,
@@ -169,6 +202,7 @@ class RestockRepositoryImpl(
                     urlChanged -> item.alertWaveArmed
                     else -> existing?.alertWaveArmed ?: item.alertWaveArmed
                 },
+                targetModifiedAtEpochMillis = nextTargetModifiedAt,
             )
 
             val updatedList = if (existing != null) {
@@ -222,14 +256,35 @@ class RestockRepositoryImpl(
     }
 
     override suspend fun updateWatchPollInterval(id: String, intervalMinutes: Int) {
+        val clampedMinutes = RestockWatchItem.clampPollInterval(intervalMinutes)
+        updateWatchPollIntervalSeconds(id = id, intervalSeconds = clampedMinutes * 60)
+    }
+
+    override suspend fun updateWatchPollIntervalSeconds(id: String, intervalSeconds: Int) {
         mutex.withLock {
             ensureDiskLoadedLocked()
-            val clamped = RestockWatchItem.clampPollInterval(intervalMinutes)
+            val allowSubMinute = _settingsFlow.value.cloudHost.enabled
+            val clampedSeconds = RestockWatchItem.clampPollIntervalSeconds(
+                seconds = intervalSeconds,
+                allowSubMinute = allowSubMinute,
+            )
+            val syncedMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds)
             val current = _watchItemsFlow.value
             val target = current.firstOrNull { it.id == id } ?: return
-            if (target.pollIntervalMinutes == clamped) return
+            if (target.pollIntervalSeconds == clampedSeconds &&
+                target.pollIntervalMinutes == syncedMinutes
+            ) {
+                return
+            }
             val updated = current.map { item ->
-                if (item.id == id) item.copy(pollIntervalMinutes = clamped) else item
+                if (item.id == id) {
+                    item.copy(
+                        pollIntervalSeconds = clampedSeconds,
+                        pollIntervalMinutes = syncedMinutes,
+                    )
+                } else {
+                    item
+                }
             }
             persistLocked(
                 RestockStoreSnapshot(
@@ -339,6 +394,84 @@ class RestockRepositoryImpl(
         createdEvent
     }
 
+    override suspend fun mergeRemoteSnapshot(
+        watchStatuses: Map<String, RemoteWatchStatusSnapshot>,
+        remoteEvents: List<RestockEventRecord>,
+    ): RemoteSnapshotMergeResult = mutex.withLock {
+        ensureDiskLoadedLocked()
+        val currentItems = _watchItemsFlow.value
+        var updatedWatchCount = 0
+        val mergedItems = currentItems.map { item ->
+            val remote = watchStatuses[item.id] ?: return@map item
+            if (remote.lastCheckedEpochMillis <= 0L) return@map item
+            if (remote.lastCheckedEpochMillis < item.lastCheckedEpochMillis) return@map item
+            if (item.targetModifiedAtEpochMillis > 0L &&
+                remote.lastCheckedEpochMillis < item.targetModifiedAtEpochMillis
+            ) {
+                return@map item
+            }
+            val mergedLastRestocked = if (remote.lastRestockedEpochMillis >= item.targetModifiedAtEpochMillis) {
+                maxOf(item.lastRestockedEpochMillis, remote.lastRestockedEpochMillis)
+            } else {
+                item.lastRestockedEpochMillis
+            }
+            val mergedErrorMessage = if (remote.stockStatus == RestockStockStatus.CHECK_ERROR) {
+                remote.lastErrorMessage?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val candidate = item.copy(
+                stockStatus = remote.stockStatus,
+                alertWaveArmed = remote.alertWaveArmed,
+                lastCheckedEpochMillis = remote.lastCheckedEpochMillis,
+                lastRestockedEpochMillis = mergedLastRestocked,
+                consecutiveErrors = remote.consecutiveErrors.coerceAtLeast(0),
+                lastErrorMessage = mergedErrorMessage,
+                lastEvidenceSummary = remote.lastEvidenceSummary,
+            )
+            if (candidate != item) {
+                updatedWatchCount += 1
+            }
+            candidate
+        }
+
+        val currentEvents = _eventHistoryFlow.value
+        val existingEventIds = currentEvents.mapTo(HashSet()) { it.id }
+        val newlyAddedEvents = ArrayList<RestockEventRecord>()
+        val seenIncomingIds = HashSet<String>()
+        for (event in remoteEvents) {
+            val cleanId = event.id.trim()
+            if (cleanId.isEmpty()) continue
+            if (cleanId in existingEventIds) continue
+            if (!seenIncomingIds.add(cleanId)) continue
+            newlyAddedEvents.add(if (cleanId == event.id) event else event.copy(id = cleanId))
+        }
+        newlyAddedEvents.sortByDescending { it.detectedAtEpochMillis }
+
+        val mergedEvents = if (newlyAddedEvents.isEmpty()) {
+            currentEvents
+        } else {
+            (newlyAddedEvents + currentEvents)
+                .sortedByDescending { it.detectedAtEpochMillis }
+                .take(MAX_EVENT_HISTORY)
+        }
+
+        if (updatedWatchCount > 0 || newlyAddedEvents.isNotEmpty()) {
+            persistLocked(
+                RestockStoreSnapshot(
+                    watchItems = mergedItems,
+                    events = mergedEvents,
+                    settings = _settingsFlow.value,
+                ),
+            )
+        }
+
+        RemoteSnapshotMergeResult(
+            updatedWatchCount = updatedWatchCount,
+            newlyAddedEvents = newlyAddedEvents,
+        )
+    }
+
     override suspend fun markEventRead(eventId: String) {
         mutex.withLock {
             ensureDiskLoadedLocked()
@@ -423,6 +556,7 @@ class RestockRepositoryImpl(
         RestockBackupDto(
             watchItems = _watchItemsFlow.value,
             settings = _settingsFlow.value,
+            remotePushOverride = remotePushOverrideStore?.exportForBackup(),
         )
     }
 
@@ -443,6 +577,16 @@ class RestockRepositoryImpl(
                 } else {
                     raw.panelType
                 }
+                val rawSeconds = if (raw.pollIntervalSeconds > 0) {
+                    raw.pollIntervalSeconds
+                } else {
+                    raw.pollIntervalMinutes.coerceAtLeast(RestockWatchItem.MIN_POLL_INTERVAL_MINUTES) * 60
+                }
+                val clampedSeconds = RestockWatchItem.clampPollIntervalSeconds(
+                    seconds = rawSeconds,
+                    allowSubMinute = true,
+                )
+                val syncedMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds)
                 normalizedIncoming[cleanId] = raw.copy(
                     id = cleanId,
                     title = raw.title.trim().ifBlank { "VPS 商品监控" },
@@ -452,7 +596,8 @@ class RestockRepositoryImpl(
                     priceHint = raw.priceHint.trim(),
                     customInStockKeyword = raw.customInStockKeyword.trim(),
                     customOutOfStockKeyword = raw.customOutOfStockKeyword.trim(),
-                    pollIntervalMinutes = RestockWatchItem.clampPollInterval(raw.pollIntervalMinutes),
+                    pollIntervalMinutes = syncedMinutes,
+                    pollIntervalSeconds = clampedSeconds,
                 )
             }
 
@@ -472,19 +617,34 @@ class RestockRepositoryImpl(
                 _eventHistoryFlow.value
             }
 
+            val incomingSettings = backup.settings.normalized()
+            val nextSettings = if (!replaceExisting &&
+                !incomingSettings.cloudHost.enabled &&
+                incomingSettings.cloudHost.hostedServerId == null &&
+                _settingsFlow.value.cloudHost.enabled
+            ) {
+                incomingSettings.copy(cloudHost = _settingsFlow.value.cloudHost)
+            } else {
+                incomingSettings
+            }
+
             persistLocked(
                 RestockStoreSnapshot(
                     watchItems = mergedWatches,
                     events = nextEvents,
-                    settings = backup.settings.normalized(),
+                    settings = nextSettings,
                 ),
+            )
+            remotePushOverrideStore?.restoreFromBackup(
+                backup = backup.remotePushOverride,
+                replaceExisting = replaceExisting,
             )
         }
     }
 
     private suspend fun persistLocked(snapshot: RestockStoreSnapshot) {
         val normalizedSnapshot = snapshot.copy(settings = snapshot.settings.normalized())
-        withContext(Dispatchers.IO) {
+        withContext(ioDispatcher) {
             writeSnapshotAtomic(normalizedSnapshot)
         }
         _watchItemsFlow.value = normalizedSnapshot.watchItems
@@ -500,7 +660,10 @@ class RestockRepositoryImpl(
                 RestockStoreSnapshot()
             } else {
                 val decoded = json.decodeFromString<RestockStoreSnapshot>(raw)
-                decoded.copy(settings = decoded.settings.normalized())
+                decoded.copy(
+                    watchItems = decoded.watchItems.map { it.normalizedPollInterval(allowSubMinute = true) },
+                    settings = decoded.settings.normalized(),
+                )
             }
         }.getOrElse {
             RestockStoreSnapshot()

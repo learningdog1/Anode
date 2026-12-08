@@ -5,6 +5,7 @@ import com.nodeseek.app.data.local.BlockedUsersCache
 import com.nodeseek.app.data.local.SettingsRepositoryImpl
 import com.nodeseek.app.data.local.normalizeBlockedUserList
 import com.nodeseek.app.data.netbench.NetBenchReportPreferences
+import com.nodeseek.app.data.restock.RemotePushOverrideStore
 import com.nodeseek.app.data.trust.OfficialTradeKeyStore
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.backup.ActivityBackupDto
@@ -102,6 +103,7 @@ class BackupManagerImpl(
     private val clockMillis: () -> Long = System::currentTimeMillis,
     private val fullBackupStores: FullBackupV2Stores = FullBackupV2Stores(),
     private val backupCryptoV2: BackupCryptoV2 = BackupCryptoV2(),
+    private val remotePushOverrideStore: RemotePushOverrideStore? = null,
 ) : BackupManager {
 
     private val restoreMutex = Mutex()
@@ -475,6 +477,7 @@ class BackupManagerImpl(
                     targetSyncAccount = currentSignedInTargetAccount(),
                     baselineCount = bundle.benchmarkBaselines.size,
                     alertForwardingChannelCount = bundle.alertForwarding.configuredChannelCount(),
+                    restockRemotePushOverrideChannelCount = bundle.restock.remotePushOverride?.configuredChannelCount() ?: 0,
                 ),
             )
         } catch (ce: CancellationException) {
@@ -560,6 +563,7 @@ class BackupManagerImpl(
             var reachedValuation = false
             var reachedBaselines = false
             var reachedAlertForwarding = false
+            var reachedRemotePushOverride = false
 
             val radarResult = try {
                 // ── Core v1 stores ──
@@ -627,6 +631,15 @@ class BackupManagerImpl(
                     reachedRestock = true
                     repo.restoreFromBackup(
                         backup = bundle.restock,
+                        replaceExisting = replaceExisting,
+                    )
+                }
+
+                remotePushOverrideStore?.let { store ->
+                    coroutineContext.ensureActive()
+                    reachedRemotePushOverride = true
+                    store.restoreFromBackup(
+                        backup = bundle.restock.remotePushOverride,
                         replaceExisting = replaceExisting,
                     )
                 }
@@ -763,6 +776,7 @@ class BackupManagerImpl(
                         rollbackValuation = reachedValuation,
                         rollbackBaselines = reachedBaselines,
                         rollbackAlertForwarding = reachedAlertForwarding,
+                        rollbackRemotePushOverride = reachedRemotePushOverride,
                         primaryError = t,
                     )
                 }
@@ -818,6 +832,7 @@ class BackupManagerImpl(
                     manualFxOverridesImported = bundle.valuation.manualFxOverridesToCny.size,
                     baselinesImported = bundle.benchmarkBaselines.size,
                     alertForwardingChannelsImported = bundle.alertForwarding.configuredChannelCount(),
+                    restockRemotePushOverrideChannelsImported = bundle.restock.remotePushOverride?.configuredChannelCount() ?: 0,
                 ),
             )
         }
@@ -959,6 +974,28 @@ class BackupManagerImpl(
             )
         }
 
+        // Validate isolated cloud restock push override URLs upfront BEFORE mutating any local store.
+        bundle.restock.remotePushOverride?.let { overrideDto ->
+            val overrideTgBase = overrideDto.telegram.apiBaseUrl.trim()
+            if (overrideTgBase.isNotEmpty() && !isValidHttpUrlForBackup(overrideTgBase)) {
+                return Result.failure(
+                    IllegalArgumentException("备份文件包含无效的云端托管独立 Telegram API 地址：$overrideTgBase"),
+                )
+            }
+            val overrideBarkUrl = overrideDto.bark.serverUrl.trim()
+            if (overrideBarkUrl.isNotEmpty() && !isValidHttpUrlForBackup(overrideBarkUrl)) {
+                return Result.failure(
+                    IllegalArgumentException("备份文件包含无效的云端托管独立 Bark 地址：$overrideBarkUrl"),
+                )
+            }
+            val overrideWebhookUrl = overrideDto.webhook.url.trim()
+            if (overrideWebhookUrl.isNotEmpty() && !isValidHttpUrlForBackup(overrideWebhookUrl)) {
+                return Result.failure(
+                    IllegalArgumentException("备份文件包含无效的云端托管独立 Webhook 地址：$overrideWebhookUrl"),
+                )
+            }
+        }
+
         val normalizedBundle = bundle.copy(
             settings = corePlan.settings,
             trust = bundle.trust.copy(
@@ -994,7 +1031,12 @@ class BackupManagerImpl(
         val drafts = draftRepository.getAllDrafts()
 
         val fleetDto = fullBackupStores.fleetRepository?.exportForBackup() ?: FleetBackupDto()
-        val restockDto = fullBackupStores.restockRepository?.exportForBackup() ?: RestockBackupDto()
+        val rawRestockDto = fullBackupStores.restockRepository?.exportForBackup() ?: RestockBackupDto()
+        val restockDto = if (rawRestockDto.remotePushOverride == null && remotePushOverrideStore != null) {
+            rawRestockDto.copy(remotePushOverride = remotePushOverrideStore.exportForBackup())
+        } else {
+            rawRestockDto
+        }
         val sshVaultDto = fullBackupStores.sshVaultRepository?.exportForBackup() ?: SshVaultBackupDto()
         val seekMailDto = fullBackupStores.seekMailRepository?.exportForBackup() ?: SeekMailBackupDto()
         val overseasFilterDto = fullBackupStores.overseasIntelRepository
@@ -1095,6 +1137,7 @@ class BackupManagerImpl(
         rollbackValuation: Boolean,
         rollbackBaselines: Boolean = false,
         rollbackAlertForwarding: Boolean = false,
+        rollbackRemotePushOverride: Boolean = false,
         primaryError: Throwable?,
     ): Boolean {
         val coreClean = rollbackCoreStoresOnlyLocked(
@@ -1252,6 +1295,18 @@ class BackupManagerImpl(
             }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
         }
 
+        val pushOverrideStore = remotePushOverrideStore
+        val remotePushOverrideClean = if (!rollbackRemotePushOverride || pushOverrideStore == null) {
+            true
+        } else {
+            runCatching {
+                pushOverrideStore.restoreFromBackup(
+                    backup = snapshot.restock.remotePushOverride,
+                    replaceExisting = true,
+                )
+            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
+        }
+
         val allClean = coreClean &&
             fleetClean &&
             restockClean &&
@@ -1265,7 +1320,8 @@ class BackupManagerImpl(
             netBenchClean &&
             valuationClean &&
             baselinesClean &&
-            alertForwardingClean
+            alertForwardingClean &&
+            remotePushOverrideClean
 
         if (allClean) {
             runCatching { restoreJournalStore.clear() }
@@ -1464,6 +1520,7 @@ class BackupManagerImpl(
                         rollbackValuation = true,
                         rollbackBaselines = true,
                         rollbackAlertForwarding = true,
+                        rollbackRemotePushOverride = true,
                         primaryError = null,
                     )
                 } else {
