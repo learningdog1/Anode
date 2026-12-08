@@ -212,7 +212,7 @@ object RemoteRestockDaemonScriptBuilder {
         """mkdir -p "${'$'}HOME/.anode" "${'$'}HOME/$REMOTE_BASE_DIR_REL" && chmod 700 "${'$'}HOME/.anode" "${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
         """_sv=""; if [ -f "${'$'}HOME/$REMOTE_BASE_DIR_REL/$REMOTE_SCRIPT_NAME" ]; then _sv=$(sed -n 's/^SCRIPT_VERSION = \([0-9][0-9]*\).*/\1/p' "${'$'}HOME/$REMOTE_BASE_DIR_REL/$REMOTE_SCRIPT_NAME" 2>/dev/null | head -n 1); fi""",
         """printf '%s\n' "__ANODE_RESTOCK_PREP__|script_ver=${'$'}_sv"""",
-    ).joinToString("; ")
+    ).joinToString("\n")
 
     fun parsePrepareScriptVersion(rawOutput: String): Int? {
         val kv = parseMarkerKeyValues(rawOutput, "__ANODE_RESTOCK_PREP__|", pickLast = true) ?: return null
@@ -431,12 +431,12 @@ EOF
             """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
             """BASE="${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
             """[ -f "${'$'}BASE/$REMOTE_SCRIPT_NAME" ] || { echo "远端守护脚本尚未部署，请先完成云端部署" >&2; exit 4; }""",
-            """printf '%s\n' '$JSON_BEGIN_MARKER'""",
+            """printf '%s%s\n' '__ANODE_RESTOCK_' 'JSON_BEGIN__'""",
             """python3 "${'$'}BASE/$REMOTE_SCRIPT_NAME" --dir "${'$'}BASE" --probe-url '$clean'""",
             """_rc=${'$'}?""",
-            """printf '\n%s\n' '$JSON_END_MARKER'""",
+            """printf '\n%s%s\n' '__ANODE_RESTOCK_' 'JSON_END__'""",
             """exit "${'$'}_rc"""",
-        ).joinToString("; ")
+        ).joinToString("\n")
     }
 
     /**
@@ -472,7 +472,7 @@ EOF
         parts += """_clean=$(printf '%s' "${'$'}_out" | tr '\r\n|' '   ')"""
         parts += """printf '%s\n' "${TEST_PUSH_MARKER_PREFIX}ok=$([ "${'$'}_rc" -eq 0 ] && echo 1 || echo 0)|detail=${'$'}_clean""""
         parts += """exit "${'$'}_rc""""
-        return parts.joinToString("; ")
+        return parts.joinToString("\n")
     }
 
     /**
@@ -563,7 +563,7 @@ EOF
      */
     fun extractMarkedJsonPayload(rawOutput: String): String? {
         val cleaned = stripAnsi(rawOutput).replace("\r\n", "\n").replace("\r", "\n")
-        val startIdx = cleaned.indexOf(JSON_BEGIN_MARKER)
+        val startIdx = cleaned.lastIndexOf(JSON_BEGIN_MARKER)
         if (startIdx < 0) return null
         val contentStart = startIdx + JSON_BEGIN_MARKER.length
         val endIdx = cleaned.indexOf(JSON_END_MARKER, contentStart)
@@ -658,7 +658,7 @@ EOF
         val matchingLines = cleaned
             .lineSequence()
             .map { it.trim() }
-            .filter { it.contains(prefix) }
+            .filter { it.startsWith(prefix) }
         val line = (if (pickLast) matchingLines.lastOrNull() else matchingLines.firstOrNull())
             ?: return null
         val payload = line.substringAfter(prefix)

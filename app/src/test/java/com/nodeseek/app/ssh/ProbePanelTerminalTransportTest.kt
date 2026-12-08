@@ -14,6 +14,7 @@ import com.nodeseek.app.domain.ssh.SshStreamEvent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -31,6 +32,7 @@ import org.junit.Test
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 class ProbePanelTerminalTransportTest {
 
@@ -635,6 +637,141 @@ class ProbePanelTerminalTransportTest {
             }
             val reassembledNezha = nezhaInputPayloads.joinToString("") { String(it, StandardCharsets.UTF_8) }
             assertTrue("Reassembled Nezha command lost payload", reassembledNezha.contains(largeCommand))
+            assertEquals(0, events.filterIsInstance<SshStreamEvent.Completed>().single().exitCode)
+        } finally {
+            nezhaServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `short httpClient readTimeout and callTimeout do not kill silent WebSocket sessions and fallback delay scales with chunks`() = runBlocking {
+        // Verify fallback delay scaling for multi-chunk commands
+        val scalingTransport = ProbePanelTerminalTransport(panelLookup = { null })
+        assertEquals(5_000L, scalingTransport.computeStartMarkerFallbackDelayMillis(1))
+        assertEquals(5_000L, scalingTransport.computeStartMarkerFallbackDelayMillis(10))
+        assertEquals(7_500L, scalingTransport.computeStartMarkerFallbackDelayMillis(30))
+        assertEquals(15_000L, scalingTransport.computeStartMarkerFallbackDelayMillis(100))
+
+        // Build an OkHttpClient with intentionally aggressive 200ms readTimeout and 300ms callTimeout
+        val shortTimeoutHttpClient = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(200, TimeUnit.MILLISECONDS)
+            .callTimeout(300, TimeUnit.MILLISECONDS)
+            .build()
+
+        // 1. Komari WebSocket stays silent for 500ms (> 200ms readTimeout & > 300ms callTimeout)
+        val komariServer = MockWebServer()
+        komariServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/admin/client/km-silent/terminal" -> MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("""{"type":"ready"}""")
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                            val text = bytes.utf8()
+                            val nonce = Regex("""'__ANODE_START_' '([0-9a-f]+)'""").find(text)?.groupValues?.get(1)
+                            if (nonce != null) {
+                                Thread {
+                                    Thread.sleep(500L)
+                                    webSocket.send("\n__ANODE_START_$nonce\nKOMARI_SILENT_OK\n__ANODE_EXIT_$nonce:0__\n".encodeUtf8())
+                                    webSocket.close(1000, "done")
+                                }.start()
+                            }
+                        }
+                    },
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        komariServer.start()
+        try {
+            val panel = ProbePanelConfig(
+                id = "km-silent-panel",
+                name = "Komari Silent",
+                baseUrl = komariServer.url("/").toString().trimEnd('/'),
+                panelType = ProbePanelType.KOMARI,
+                apiToken = "km_token",
+            )
+            val transport = ProbePanelTerminalTransport(
+                panelLookup = { if (it == "km-silent-panel") panel else null },
+                httpClient = shortTimeoutHttpClient,
+                allowLoopbackHttpWithCredentials = true,
+            )
+            val events = transport.execute(
+                request = SshConnectionRequest(
+                    host = "",
+                    connectionMode = SshConnectionMode.PANEL_TERMINAL,
+                    probePanelId = "km-silent-panel",
+                    probeServerId = "km-silent",
+                ),
+                command = "sleep 1 && echo ok",
+            ).toList()
+            val out = events.filterIsInstance<SshStreamEvent.OutputChunk>().joinToString("") { it.rawText }
+            assertTrue("Expected silent Komari output, got: $out", out.contains("KOMARI_SILENT_OK"))
+            assertEquals(0, events.filterIsInstance<SshStreamEvent.Completed>().single().exitCode)
+        } finally {
+            komariServer.shutdown()
+        }
+
+        // 2. Nezha v1 POST + silent WebSocket (> 500ms) also succeeds without timeout
+        val nezhaServer = MockWebServer()
+        nezhaServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/v1/terminal" -> MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"success":true,"data":{"session_id":"sess-silent-1"}}""")
+                "/api/v1/ws/terminal/sess-silent-1" -> MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("root@nz:~# ".encodeUtf8())
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                            val arr = bytes.toByteArray()
+                            if (arr.isEmpty() || arr[0] != ProbePanelTerminalTransport.NEZHA_OPCODE_INPUT) return
+                            val text = String(arr, 1, arr.size - 1, StandardCharsets.UTF_8)
+                            val nonce = Regex("""'__ANODE_START_' '([0-9a-f]+)'""").find(text)?.groupValues?.get(1)
+                            if (nonce != null) {
+                                Thread {
+                                    Thread.sleep(500L)
+                                    webSocket.send("\n__ANODE_START_$nonce\nNEZHA_SILENT_OK\n__ANODE_EXIT_$nonce:0__\n".encodeUtf8())
+                                    webSocket.close(1000, "done")
+                                }.start()
+                            }
+                        }
+                    },
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        nezhaServer.start()
+        try {
+            val panel = ProbePanelConfig(
+                id = "nz-silent-panel",
+                name = "Nezha Silent",
+                baseUrl = nezhaServer.url("/").toString().trimEnd('/'),
+                panelType = ProbePanelType.NEZHA_V1,
+                apiToken = "nz_token",
+            )
+            val transport = ProbePanelTerminalTransport(
+                panelLookup = { if (it == "nz-silent-panel") panel else null },
+                httpClient = shortTimeoutHttpClient,
+                allowLoopbackHttpWithCredentials = true,
+                nezhaPromptSettleMillis = 100L,
+            )
+            val events = transport.execute(
+                request = SshConnectionRequest(
+                    host = "",
+                    connectionMode = SshConnectionMode.PANEL_TERMINAL,
+                    probePanelId = "nz-silent-panel",
+                    probeServerId = "42",
+                ),
+                command = "sleep 1 && echo ok",
+            ).toList()
+            val out = events.filterIsInstance<SshStreamEvent.OutputChunk>().joinToString("") { it.rawText }
+            assertTrue("Expected silent Nezha output, got: $out", out.contains("NEZHA_SILENT_OK"))
             assertEquals(0, events.filterIsInstance<SshStreamEvent.Completed>().single().exitCode)
         } finally {
             nezhaServer.shutdown()

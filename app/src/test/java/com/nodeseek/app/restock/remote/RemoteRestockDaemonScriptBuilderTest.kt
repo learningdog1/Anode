@@ -24,6 +24,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Before
@@ -558,6 +559,58 @@ class RemoteRestockDaemonScriptBuilderTest {
             "\u001B[1;32mBanner\u001B[0m\n__ANODE_RESTOCK_JSON_BEGIN__\n{\"ok\":true}\n__ANODE_RESTOCK_JSON_END__\n",
         )
         assertEquals("""{"ok":true}""", extracted)
+
+        // Probe URL script splits JSON markers across printf args & uses newlines so PTY echo cannot hijack markers
+        val probeUrlCmd = RemoteRestockDaemonScriptBuilder.buildProbeUrlCommand("e30=")
+        assertFalse(probeUrlCmd.contains(RemoteRestockDaemonScriptBuilder.JSON_BEGIN_MARKER))
+        assertFalse(probeUrlCmd.contains(RemoteRestockDaemonScriptBuilder.JSON_END_MARKER))
+        assertTrue(probeUrlCmd.contains("\n"))
+
+        // Even if echoed begin/end markers appear earlier in PTY output, extractMarkedJsonPayload picks the real trailing JSON
+        val echoedThenRealJson = """
+            root@vps:~# printf '%s\n' '__ANODE_RESTOCK_JSON_BEGIN__'
+            > python3 anode_restockd.py --probe-url 'e30='
+            > printf '%s\n' '__ANODE_RESTOCK_JSON_END__'
+            __ANODE_RESTOCK_JSON_BEGIN__
+            {"stockStatus":"IN_STOCK","ok":true}
+            __ANODE_RESTOCK_JSON_END__
+        """.trimIndent()
+        assertEquals(
+            """{"stockStatus":"IN_STOCK","ok":true}""",
+            RemoteRestockDaemonScriptBuilder.extractMarkedJsonPayload(echoedThenRealJson),
+        )
+
+        // Echoed key-value printf lines alone (e.g. command failed before emitting real marker) must NOT match
+        val echoedOnlyProbe = """
+            root@vps:~# ${RemoteRestockDaemonScriptBuilder.buildEnvironmentProbeScript()}
+            sh: syntax error
+        """.trimIndent()
+        assertNull(RemoteRestockDaemonScriptBuilder.parseEnvironmentProbeOutput(echoedOnlyProbe))
+
+        val echoedOnlyPull = """
+            > printf '%s\n' "__ANODE_RESTOCK_PULL__|running=${'$'}RUNNING|keep_alive=${'$'}KEEP_ALIVE|fs_local=${'$'}FS_LOCAL|script_ver=${'$'}SCRIPT_VER"
+            connection lost
+        """.trimIndent()
+        assertNull(RemoteRestockDaemonScriptBuilder.parsePullStatusOutput(echoedOnlyPull))
+
+        val echoedOnlyPrep = """
+            > printf '%s\n' "__ANODE_RESTOCK_PREP__|script_ver=${'$'}_sv"
+        """.trimIndent()
+        assertNull(RemoteRestockDaemonScriptBuilder.parsePrepareScriptVersion(echoedOnlyPrep))
+
+        val echoedOnlyTestPush = """
+            > printf '%s\n' "__ANODE_RESTOCK_TEST_PUSH__|ok=1|detail=${'$'}_clean"
+        """.trimIndent()
+        assertNull(RemoteRestockDaemonScriptBuilder.parseTestPushOutput(echoedOnlyTestPush))
+
+        // Echoed command lines followed by real output at column 0 parse the real values accurately
+        val echoedPlusRealProbe = echoedOnlyProbe +
+            "\n\u001B[0m__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.8|is_root=1|sudo_np=0|systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|mem_avail=800|fs_local=0|script_ver=1|running=1|keep_alive=SYSTEMD_SYSTEM\n"
+        val parsedProbe = RemoteRestockDaemonScriptBuilder.parseEnvironmentProbeOutput(echoedPlusRealProbe)
+        assertNotNull(parsedProbe)
+        assertTrue(parsedProbe!!.python3Available)
+        assertEquals("3.11.8", parsedProbe.pythonVersion)
+        assertEquals(1024L, parsedProbe.totalMemoryMb)
     }
 
     @Test

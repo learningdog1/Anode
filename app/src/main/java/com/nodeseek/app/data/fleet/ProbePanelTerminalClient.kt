@@ -256,16 +256,27 @@ class ProbePanelTerminalTransport(
         allowLoopbackHttpWithCredentials = allowLoopbackHttpWithCredentials,
     )
 
-    private val transportClient: OkHttpClient = httpClient.newBuilder()
+    private val httpPostClient: OkHttpClient = httpClient.newBuilder()
         .cookieJar(CookieJar.NO_COOKIES)
         .followRedirects(false)
         .followSslRedirects(false)
+        .readTimeout(
+            httpClient.readTimeoutMillis.takeIf { it > 0 }?.toLong() ?: DEFAULT_HTTP_READ_TIMEOUT_MILLIS,
+            TimeUnit.MILLISECONDS,
+        )
+        .apply {
+            interceptors().clear()
+            networkInterceptors().clear()
+        }
+        .build()
+
+    private val webSocketClient: OkHttpClient = httpPostClient.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
         .apply {
             if (httpClient.pingIntervalMillis == 0) {
                 pingInterval(20, TimeUnit.SECONDS)
             }
-            interceptors().clear()
-            networkInterceptors().clear()
         }
         .build()
 
@@ -426,7 +437,7 @@ class ProbePanelTerminalTransport(
             .header("Origin", formatOriginHeader(originUrl))
         winningHeaders.forEach { (k, v) -> wsReqBuilder.header(k, v) }
 
-        val socket = transportClient.newWebSocket(
+        val socket = webSocketClient.newWebSocket(
             wsReqBuilder.build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -563,14 +574,15 @@ class ProbePanelTerminalTransport(
             // Wait briefly for agent PTY initial prompt so our wrapped command isn't dropped
             withTimeoutOrNull(nezhaPromptSettleMillis) { firstOutputArrived.await() }
             commandSent.set(true)
-            sendPacedCommand(
+            val sentChunks = sendPacedCommand(
                 wrappedCommand = framing.wrapCommand(command),
                 closedFlag = closedFlag,
                 sessionFinished = sessionFinished,
                 sendFrame = { chunk -> sendNezhaStdinFrame(openedSocket, chunk) },
             )
+            val fallbackDelay = computeStartMarkerFallbackDelayMillis(sentChunks)
             fallbackFlushJob = launch {
-                delay(startMarkerFallbackMillis)
+                delay(fallbackDelay)
                 if (!sessionFinished.isCompleted && !closedFlag.get()) {
                     val fallback = synchronized(decodeLock) { framing.flushFallbackWithoutStartMarker() }
                     if (fallback.isNotEmpty()) {
@@ -725,7 +737,7 @@ class ProbePanelTerminalTransport(
             .header("Origin", formatOriginHeader(originUrl))
         headers.forEach { (k, v) -> wsReqBuilder.header(k, v) }
 
-        val socket = transportClient.newWebSocket(
+        val socket = webSocketClient.newWebSocket(
             wsReqBuilder.build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -941,14 +953,15 @@ class ProbePanelTerminalTransport(
         var fallbackFlushJob: Job? = null
         if (framing != null) {
             commandSent.set(true)
-            sendPacedCommand(
+            val sentChunks = sendPacedCommand(
                 wrappedCommand = framing.wrapCommand(command),
                 closedFlag = closedFlag,
                 sessionFinished = sessionFinished,
                 sendFrame = { chunk -> runCatching { openedSocket.send(chunk.encodeUtf8()) } },
             )
+            val fallbackDelay = computeStartMarkerFallbackDelayMillis(sentChunks)
             fallbackFlushJob = launch {
-                delay(startMarkerFallbackMillis)
+                delay(fallbackDelay)
                 if (!sessionFinished.isCompleted && !closedFlag.get()) {
                     val fallback = synchronized(decodeLock) { framing.flushFallbackWithoutStartMarker() }
                     if (fallback.isNotEmpty()) {
@@ -1029,22 +1042,33 @@ class ProbePanelTerminalTransport(
         closedFlag: AtomicBoolean,
         sessionFinished: CompletableDeferred<Int>,
         sendFrame: (String) -> Unit,
-    ) {
+    ): Int {
         val chunks = splitUtf8CommandChunks(wrappedCommand, commandChunkMaxBytes)
         if (chunks.size <= 1) {
-            val single = chunks.firstOrNull() ?: return
+            val single = chunks.firstOrNull() ?: return 0
             if (!closedFlag.get() && !sessionFinished.isCompleted) {
                 sendFrame(single)
+                return 1
             }
-            return
+            return 0
         }
+        var sent = 0
         for (index in chunks.indices) {
-            if (closedFlag.get() || sessionFinished.isCompleted) return
+            if (closedFlag.get() || sessionFinished.isCompleted) return sent
             sendFrame(chunks[index])
+            sent++
             if (index < chunks.lastIndex && commandChunkDelayMillis > 0L) {
                 delay(commandChunkDelayMillis)
             }
         }
+        return sent
+    }
+
+    internal fun computeStartMarkerFallbackDelayMillis(chunkCount: Int): Long {
+        if (chunkCount <= 1) return startMarkerFallbackMillis
+        val scaled = (chunkCount * PACED_START_MARKER_PER_CHUNK_MILLIS)
+            .coerceAtMost(MAX_PACED_START_MARKER_FALLBACK_MILLIS)
+        return maxOf(startMarkerFallbackMillis, scaled)
     }
 
     private fun sendNezhaResizeFrame(ws: WebSocket, size: SshPtySize) {
@@ -1118,7 +1142,7 @@ class ProbePanelTerminalTransport(
             .header("Origin", formatOriginHeader(expectedOrigin))
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
         return suspendCancellableCoroutine { continuation ->
-            val call = transportClient.newCall(reqBuilder.build())
+            val call = httpPostClient.newCall(reqBuilder.build())
             continuation.invokeOnCancellation { runCatching { call.cancel() } }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -1216,9 +1240,12 @@ class ProbePanelTerminalTransport(
         private const val KOMARI_HEARTBEAT_FRAME = """{"type":"heartbeat"}"""
         private const val KOMARI_TERMINATE_FRAME = """{"type":"terminate"}"""
         private const val DEFAULT_READY_TIMEOUT_MILLIS = 15_000L
+        private const val DEFAULT_HTTP_READ_TIMEOUT_MILLIS = 15_000L
         private const val DEFAULT_NEZHA_PROMPT_SETTLE_MILLIS = 700L
         private const val DEFAULT_KOMARI_HEARTBEAT_INTERVAL_MILLIS = 25_000L
         private const val DEFAULT_START_MARKER_FALLBACK_MILLIS = 5_000L
+        private const val PACED_START_MARKER_PER_CHUNK_MILLIS = 250L
+        private const val MAX_PACED_START_MARKER_FALLBACK_MILLIS = 15_000L
         internal const val DEFAULT_COMMAND_CHUNK_MAX_BYTES = 1_024
         internal const val DEFAULT_COMMAND_CHUNK_DELAY_MILLIS = 12L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()

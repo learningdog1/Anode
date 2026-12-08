@@ -1156,6 +1156,20 @@ class RemoteRestockSshManagerTest {
         }
     }
 
+    @Test
+    fun `appendTailBounded caps output memory while preserving trailing status markers`() {
+        val buf = StringBuilder()
+        RemoteRestockSshManager.appendTailBounded(buf, "ECHO_NOISE_".repeat(10), maxChars = 64)
+        RemoteRestockSshManager.appendTailBounded(buf, "__ANODE_RESTOCK_PROBE__|py_ok=1", maxChars = 64)
+        assertEquals(64, buf.length)
+        assertTrue(buf.toString().endsWith("__ANODE_RESTOCK_PROBE__|py_ok=1"))
+
+        // Oversized single chunk still keeps only the trailing maxChars
+        RemoteRestockSshManager.appendTailBounded(buf, "X".repeat(200) + "TAIL_MARKER", maxChars = 32)
+        assertEquals(32, buf.length)
+        assertTrue(buf.toString().endsWith("TAIL_MARKER"))
+    }
+
     // ── Test Doubles ────────────────────────────────────────────────────────────────────────
 
     private data class FakeExecResponse(

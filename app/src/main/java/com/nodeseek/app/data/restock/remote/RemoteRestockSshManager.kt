@@ -60,6 +60,7 @@ class RemoteRestockSshManager(
     private val panelTerminalTransport: SshTransport? = null,
     private val clockMillis: () -> Long = System::currentTimeMillis,
     private val commandTimeoutMillis: Long = DEFAULT_COMMAND_TIMEOUT_MILLIS,
+    private val stageTimeoutMillis: Long = maxOf(commandTimeoutMillis, DEFAULT_STAGE_TIMEOUT_MILLIS),
     private val flareSolverrDeployTimeoutMillis: Long = FLARESOLVERR_DEPLOY_TIMEOUT_MILLIS,
 ) : RemoteRestockGateway {
 
@@ -544,7 +545,7 @@ class RemoteRestockSshManager(
                 profile = profile,
                 request = request,
                 command = stageScript,
-                timeoutMillis = commandTimeoutMillis,
+                timeoutMillis = stageTimeoutMillis,
             )
             if (stageResult.exitCode != 0) {
                 throw IllegalStateException(
@@ -617,7 +618,7 @@ class RemoteRestockSshManager(
                         }
                     }
                     is SshStreamEvent.OutputChunk -> {
-                        out.append(event.rawText)
+                        appendTailBounded(out, event.rawText)
                     }
                     is SshStreamEvent.Completed -> {
                         exitCode = event.exitCode
@@ -768,8 +769,28 @@ class RemoteRestockSshManager(
 
     companion object {
         const val DEFAULT_COMMAND_TIMEOUT_MILLIS: Long = 35_000L
+        const val DEFAULT_STAGE_TIMEOUT_MILLIS: Long = 90_000L
         const val FLARESOLVERR_DEPLOY_TIMEOUT_MILLIS: Long = 180_000L
         private const val MAX_REMOTE_STATE_BYTES: Long = 1024L * 1024L
+        internal const val MAX_CAPTURED_OUTPUT_CHARS: Int = 3 * 1024 * 1024
+
+        internal fun appendTailBounded(
+            buffer: StringBuilder,
+            chunk: String,
+            maxChars: Int = MAX_CAPTURED_OUTPUT_CHARS,
+        ) {
+            if (chunk.isEmpty() || maxChars <= 0) return
+            if (chunk.length >= maxChars) {
+                buffer.setLength(0)
+                buffer.append(chunk, chunk.length - maxChars, chunk.length)
+                return
+            }
+            val overflow = buffer.length + chunk.length - maxChars
+            if (overflow > 0) {
+                buffer.delete(0, overflow)
+            }
+            buffer.append(chunk)
+        }
 
         internal fun resolveRemoteRestockDir(homeDirectory: String): String {
             val cleanHome = homeDirectory.trim().trimEnd('/')
