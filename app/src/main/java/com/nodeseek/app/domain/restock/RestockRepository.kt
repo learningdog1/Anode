@@ -22,6 +22,14 @@ interface RestockRepository {
     suspend fun updateWatchPollInterval(id: String, intervalMinutes: Int)
 
     /**
+     * Updates a watch item's polling interval in seconds (`30..3600` when cloud hosting is enabled,
+     * `60..3600` in local-only mode) and keeps [RestockWatchItem.pollIntervalMinutes] synchronized.
+     */
+    suspend fun updateWatchPollIntervalSeconds(id: String, intervalSeconds: Int) {
+        updateWatchPollInterval(id, RestockWatchItem.minutesFromSeconds(intervalSeconds))
+    }
+
+    /**
      * Atomically applies a page check result to [watchId] and enforces restock wave deduplication:
      * returns a newly persisted [RestockEventRecord] if and only if the watch transitioned into
      * [RestockStockStatus.IN_STOCK] while armed (after having been [RestockStockStatus.OUT_OF_STOCK]),
@@ -31,6 +39,19 @@ interface RestockRepository {
         watchId: String,
         analysis: StockAnalysisResult,
     ): RestockEventRecord?
+
+    /**
+     * Atomically merges runtime status pulled from a remote VPS restock daemon and prepends/deduplicates
+     * remote restock wave [RestockEventRecord]s by [RestockEventRecord.id].
+     *
+     * Local rule configuration fields (URL, title, keywords, panel type, polling interval, enabled flag)
+     * are always preserved, and stale remote check timestamps older than a local target edit or a newer
+     * local check are ignored.
+     */
+    suspend fun mergeRemoteSnapshot(
+        watchStatuses: Map<String, RemoteWatchStatusSnapshot>,
+        remoteEvents: List<RestockEventRecord> = emptyList(),
+    ): RemoteSnapshotMergeResult = RemoteSnapshotMergeResult()
 
     suspend fun markEventRead(eventId: String)
     suspend fun markAllEventsRead()

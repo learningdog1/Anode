@@ -51,17 +51,78 @@ data class RestockWatchItem(
     val sourceTopicId: Long? = null,
     val createdAtEpochMillis: Long = System.currentTimeMillis(),
     val alertWaveArmed: Boolean = (stockStatus == RestockStockStatus.OUT_OF_STOCK),
+    val pollIntervalSeconds: Int = pollIntervalMinutes.coerceAtLeast(MIN_POLL_INTERVAL_MINUTES) * 60,
+    val targetModifiedAtEpochMillis: Long = 0L,
 ) {
     val name: String
         get() = title
+
+    /**
+     * Resolved polling interval in seconds, safely migrating legacy records where
+     * `pollIntervalSeconds == 0` into `(pollIntervalMinutes.coerceAtLeast(1)) * 60`.
+     */
+    val effectivePollIntervalSeconds: Int
+        get() {
+            val raw = if (pollIntervalSeconds > 0) {
+                pollIntervalSeconds
+            } else {
+                pollIntervalMinutes.coerceAtLeast(MIN_POLL_INTERVAL_MINUTES) * 60
+            }
+            return clampPollIntervalSeconds(raw, allowSubMinute = true)
+        }
+
+    /**
+     * Normalizes [pollIntervalSeconds] and keeps legacy [pollIntervalMinutes] synchronized.
+     */
+    fun normalizedPollInterval(allowSubMinute: Boolean = true): RestockWatchItem {
+        val rawSeconds = if (pollIntervalSeconds > 0) {
+            pollIntervalSeconds
+        } else {
+            pollIntervalMinutes.coerceAtLeast(MIN_POLL_INTERVAL_MINUTES) * 60
+        }
+        val clampedSeconds = clampPollIntervalSeconds(rawSeconds, allowSubMinute = allowSubMinute)
+        val syncedMinutes = minutesFromSeconds(clampedSeconds)
+        return if (pollIntervalSeconds == clampedSeconds && pollIntervalMinutes == syncedMinutes) {
+            this
+        } else {
+            copy(
+                pollIntervalSeconds = clampedSeconds,
+                pollIntervalMinutes = syncedMinutes,
+            )
+        }
+    }
 
     companion object {
         const val MIN_POLL_INTERVAL_MINUTES = 1
         const val MAX_POLL_INTERVAL_MINUTES = 60
         const val DEFAULT_POLL_INTERVAL_MINUTES = 2
 
+        const val MIN_CLOUD_POLL_INTERVAL_SECONDS = 30
+        const val MIN_LOCAL_POLL_INTERVAL_SECONDS = 60
+        const val MAX_POLL_INTERVAL_SECONDS = 3600
+        const val DEFAULT_CLOUD_POLL_INTERVAL_SECONDS = 60
+        const val DEFAULT_LOCAL_POLL_INTERVAL_SECONDS = 120
+
         fun clampPollInterval(minutes: Int): Int =
             minutes.coerceIn(MIN_POLL_INTERVAL_MINUTES, MAX_POLL_INTERVAL_MINUTES)
+
+        fun clampPollIntervalSeconds(
+            seconds: Int,
+            allowSubMinute: Boolean = true,
+        ): Int {
+            val minSeconds = if (allowSubMinute) {
+                MIN_CLOUD_POLL_INTERVAL_SECONDS
+            } else {
+                MIN_LOCAL_POLL_INTERVAL_SECONDS
+            }
+            return seconds.coerceIn(minSeconds, MAX_POLL_INTERVAL_SECONDS)
+        }
+
+        fun minutesFromSeconds(seconds: Int): Int {
+            val safeSeconds = seconds.coerceAtLeast(1)
+            val roundedUpMinutes = (safeSeconds + 59) / 60
+            return clampPollInterval(roundedUpMinutes)
+        }
     }
 }
 
@@ -128,6 +189,132 @@ data class FlareSolverrConfig(
 }
 
 /**
+ * Optional periodic alive heartbeat summary pushed by the remote VPS restock daemon.
+ */
+@Serializable
+enum class CloudHeartbeatDigestMode(val displayName: String) {
+    OFF("关闭"),
+    DAILY("每日存活日报"),
+    WEEKLY("每周存活周报"),
+}
+
+/**
+ * Cloudflare challenge solving mode used by the remote VPS restock daemon.
+ */
+@Serializable
+enum class CloudFlareSolverrMode(val displayName: String) {
+    DISABLED("不启用"),
+    LOOPBACK_127_0_0_1("本机回环 127.0.0.1:8191"),
+    CUSTOM_URL("外部 FlareSolverr 地址"),
+}
+
+/**
+ * Live health and sync lifecycle state of the VPS cloud-hosted restock daemon.
+ */
+@Serializable
+enum class CloudHostHealthState(val displayName: String) {
+    UNCONFIGURED("未配置"),
+    HEALTHY("云端运行中"),
+    SYNC_PENDING("规则待同步"),
+    OFFLINE_FALLBACK("失联·本机兜底"),
+    DEPLOYING("部署中"),
+}
+
+/**
+ * Persistent configuration and last-observed health metadata for VPS cloud-hosted restock monitoring.
+ *
+ * Push override credentials are NEVER stored here; they live exclusively in Keystore-encrypted
+ * `restock_remote_push_override.json` (and encrypted v2 backups).
+ */
+@Immutable
+@Serializable
+data class CloudRestockHostSettings(
+    val enabled: Boolean = false,
+    val hostedServerId: String? = null,
+    val hostedServerAliasSnapshot: String = "",
+    val keepAliveModeLabel: String = "",
+    val flareSolverrMode: CloudFlareSolverrMode = CloudFlareSolverrMode.LOOPBACK_127_0_0_1,
+    val customFlareSolverrUrl: String = "",
+    val flareSolverrTimeoutMillis: Int = FlareSolverrConfig.DEFAULT_MAX_TIMEOUT_MILLIS,
+    val usePushChannelOverride: Boolean = false,
+    val pushCredentialUploadConsented: Boolean = false,
+    val heartbeatDigestMode: CloudHeartbeatDigestMode = CloudHeartbeatDigestMode.OFF,
+    val pendingRemoteSync: Boolean = false,
+    val lastSyncedEpochMillis: Long = 0L,
+    val lastRemoteHeartbeatEpochMillis: Long = 0L,
+    val healthState: CloudHostHealthState = CloudHostHealthState.UNCONFIGURED,
+    val lastErrorSummary: String? = null,
+) {
+    /**
+     * When `true`, the hosted VPS daemon owns polling and local Android WorkManager / foreground
+     * HTTP loops automatically yield to avoid duplicate checks and battery drain.
+     */
+    val shouldPauseLocalPolling: Boolean
+        get() = enabled && healthState != CloudHostHealthState.OFFLINE_FALLBACK
+
+    /**
+     * Effective FlareSolverr base URL sent to the remote daemon based on [flareSolverrMode].
+     */
+    val effectiveFlareSolverrUrl: String
+        get() = when (flareSolverrMode) {
+            CloudFlareSolverrMode.DISABLED -> ""
+            CloudFlareSolverrMode.LOOPBACK_127_0_0_1 -> DEFAULT_LOOPBACK_FLARESOLVERR_URL
+            CloudFlareSolverrMode.CUSTOM_URL -> FlareSolverrConfig(
+                enabled = true,
+                baseUrl = customFlareSolverrUrl,
+                maxTimeoutMillis = flareSolverrTimeoutMillis,
+            ).normalizedBaseUrl
+        }
+
+    fun normalized(): CloudRestockHostSettings = copy(
+        hostedServerId = hostedServerId?.trim()?.takeIf { it.isNotEmpty() },
+        hostedServerAliasSnapshot = hostedServerAliasSnapshot.trim(),
+        keepAliveModeLabel = keepAliveModeLabel.trim(),
+        customFlareSolverrUrl = FlareSolverrConfig(
+            enabled = true,
+            baseUrl = customFlareSolverrUrl,
+            maxTimeoutMillis = flareSolverrTimeoutMillis,
+        ).normalizedBaseUrl,
+        flareSolverrTimeoutMillis = flareSolverrTimeoutMillis.coerceIn(
+            FlareSolverrConfig.MIN_MAX_TIMEOUT_MILLIS,
+            FlareSolverrConfig.MAX_MAX_TIMEOUT_MILLIS,
+        ),
+        lastSyncedEpochMillis = lastSyncedEpochMillis.coerceAtLeast(0L),
+        lastRemoteHeartbeatEpochMillis = lastRemoteHeartbeatEpochMillis.coerceAtLeast(0L),
+        lastErrorSummary = lastErrorSummary?.trim()?.takeIf { it.isNotEmpty() },
+    )
+
+    companion object {
+        const val DEFAULT_LOOPBACK_FLARESOLVERR_URL = "http://127.0.0.1:8191"
+    }
+}
+
+/**
+ * Per-watch runtime status snapshot pulled from a remote VPS restock daemon.
+ */
+@Immutable
+@Serializable
+data class RemoteWatchStatusSnapshot(
+    val watchId: String,
+    val stockStatus: RestockStockStatus = RestockStockStatus.UNKNOWN,
+    val alertWaveArmed: Boolean = false,
+    val lastCheckedEpochMillis: Long = 0L,
+    val lastRestockedEpochMillis: Long = 0L,
+    val consecutiveErrors: Int = 0,
+    val lastErrorMessage: String? = null,
+    val lastEvidenceSummary: String = "",
+)
+
+/**
+ * Summary returned by [RestockRepository.mergeRemoteSnapshot].
+ */
+@Immutable
+data class RemoteSnapshotMergeResult(
+    val updatedWatchCount: Int = 0,
+    val newlyAddedEvents: List<RestockEventRecord> = emptyList(),
+)
+
+/**
  * Global monitor and WorkManager background polling configuration.
  */
 @Immutable
@@ -140,7 +327,11 @@ data class RestockMonitorSettings(
     val requireBatteryNotLowInBackground: Boolean = false,
     val urgentNotificationsEnabled: Boolean = true,
     val flareSolverr: FlareSolverrConfig = FlareSolverrConfig(),
+    val cloudHost: CloudRestockHostSettings = CloudRestockHostSettings(),
 ) {
+    val isCloudHostingHandlingPolling: Boolean
+        get() = cloudHost.shouldPauseLocalPolling
+
     fun normalized(): RestockMonitorSettings = copy(
         defaultPollIntervalMinutes = RestockWatchItem.clampPollInterval(defaultPollIntervalMinutes),
         backgroundIntervalMinutes = backgroundIntervalMinutes.coerceIn(
@@ -148,6 +339,7 @@ data class RestockMonitorSettings(
             MAX_BACKGROUND_INTERVAL_MINUTES,
         ),
         flareSolverr = flareSolverr.normalized(),
+        cloudHost = cloudHost.normalized(),
     )
 
     companion object {
@@ -206,7 +398,18 @@ data class RestockWatchDraft(
     val initialStockStatus: RestockStockStatus = RestockStockStatus.UNKNOWN,
     val initialEvidenceSummary: String = "",
     val editingId: String? = null,
-)
+    val pollIntervalSeconds: Int = pollIntervalMinutes.coerceAtLeast(RestockWatchItem.MIN_POLL_INTERVAL_MINUTES) * 60,
+) {
+    val effectivePollIntervalSeconds: Int
+        get() {
+            val raw = if (pollIntervalSeconds > 0) {
+                pollIntervalSeconds
+            } else {
+                pollIntervalMinutes.coerceAtLeast(RestockWatchItem.MIN_POLL_INTERVAL_MINUTES) * 60
+            }
+            return RestockWatchItem.clampPollIntervalSeconds(raw, allowSubMinute = true)
+        }
+}
 
 /**
  * Live runtime status of the foreground/background restock monitor loop.
@@ -242,6 +445,7 @@ sealed interface RestockBackgroundPollOutcome {
             DISABLED,
             NO_ENABLED_WATCHES,
             UNMETERED_NETWORK_REQUIRED,
+            CLOUD_HOSTED_ACTIVE,
         }
     }
 }

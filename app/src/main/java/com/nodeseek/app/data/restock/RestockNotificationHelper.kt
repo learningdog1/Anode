@@ -210,6 +210,67 @@ open class RestockNotificationHelper(
         notifySafely(notificationId, notification)
     }
 
+    /**
+     * Posts a deduplicated local notification when the hosted VPS restock daemon becomes unreachable,
+     * its linked Nezha/Komari probe goes offline, or the daemon stops, informing the user that
+     * local Android WorkManager polling has automatically resumed as temporary fallback.
+     */
+    open fun postCloudHostOfflineFallbackNotification(
+        serverAlias: String,
+        reason: String,
+    ) {
+        if (!hasPostNotificationsPermission()) return
+        ensureChannel()
+
+        val displayAlias = serverAlias.trim().ifBlank { "托管 VPS" }
+        val cleanReason = reason.trim()
+        val title = "云端补货托管失联 · $displayAlias"
+        val summaryLine = "已自动恢复本机 WorkManager 临时兜底，点击查看详情"
+        val bigText = buildString {
+            append("托管主机「")
+            append(displayAlias)
+            append("」当前失联或守护进程异常，Anode 已自动重新启用本机 WorkManager 后台巡检临时兜底。")
+            if (cleanReason.isNotEmpty()) {
+                append("\n原因：")
+                append(cleanReason)
+            }
+            append("\n待主机恢复在线并验证通过后，将自动切回云端托管并暂停本机轮询。")
+        }
+
+        val openMonitorIntent = createOpenInAppIntent(watchId = "", eventId = "")
+        val pendingIntent = PendingIntent.getActivity(
+            appContext,
+            ID_CLOUD_HOST_OFFLINE_FALLBACK,
+            openMonitorIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_VPS_RESTOCK_URGENT)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle(title)
+            .setContentText(summaryLine)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        notifySafely(ID_CLOUD_HOST_OFFLINE_FALLBACK, notification)
+    }
+
+    /**
+     * Dismisses any active cloud-host offline fallback notification once the remote VPS recovers
+     * or cloud hosting is disabled.
+     */
+    open fun cancelCloudHostOfflineFallbackNotification() {
+        runCatching {
+            NotificationManagerCompat.from(appContext).cancel(ID_CLOUD_HOST_OFFLINE_FALLBACK)
+        }
+    }
+
     private fun notifySafely(notificationId: Int, notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(
@@ -237,6 +298,7 @@ open class RestockNotificationHelper(
         private const val BASE_ID_RESTOCK = 60_000
         private const val ACTION_REQUEST_CODE_OFFSET = 5_000
         const val ID_RESTOCK_SUMMARY = 69_100
+        const val ID_CLOUD_HOST_OFFLINE_FALLBACK = 69_200
 
         fun isRestockMonitorIntent(intent: Intent?): Boolean =
             intent?.action == ACTION_OPEN_RESTOCK_MONITOR

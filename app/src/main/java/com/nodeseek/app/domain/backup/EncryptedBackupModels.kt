@@ -360,6 +360,7 @@ fun FleetMonitorSettings.toBackupDto(): FleetMonitorSettingsBackupDto = FleetMon
 data class RestockBackupDto(
     val watchItems: List<RestockWatchItem> = emptyList(),
     val settings: RestockMonitorSettings = RestockMonitorSettings(),
+    val remotePushOverride: AlertForwardingBackupDto? = null,
 )
 
 @Serializable
@@ -647,6 +648,7 @@ data class EncryptedBackupPreviewSummary(
     val targetSyncAccount: BackupSyncTargetAccount? = null,
     val baselineCount: Int = 0,
     val alertForwardingChannelCount: Int = 0,
+    val restockRemotePushOverrideChannelCount: Int = 0,
 )
 
 data class EncryptedBackupRestoreSummary(
@@ -675,6 +677,7 @@ data class EncryptedBackupRestoreSummary(
     val manualFxOverridesImported: Int,
     val baselinesImported: Int = 0,
     val alertForwardingChannelsImported: Int = 0,
+    val restockRemotePushOverrideChannelsImported: Int = 0,
 ) {
     val hasPendingRemoteBlockSync: Boolean
         get() = pendingRemoteBlockUsers.isNotEmpty()

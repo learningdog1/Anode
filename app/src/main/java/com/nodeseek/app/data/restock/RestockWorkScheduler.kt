@@ -58,6 +58,10 @@ internal class AndroidRestockWorkManagerGateway(
 /**
  * Synchronizes [RestockMonitorSettings] and active watch items with Android [WorkManager]
  * periodic background polling (`15..180` minutes).
+ *
+ * Automatically cancels/pauses local periodic work while VPS cloud hosting is enabled and healthy
+ * (`healthState != OFFLINE_FALLBACK`), and immediately resumes local scheduling as temporary
+ * fallback whenever `healthState == OFFLINE_FALLBACK` or cloud hosting is disabled.
  */
 class RestockWorkScheduler internal constructor(
     private val workManagerGateway: RestockWorkManagerGateway,
@@ -157,7 +161,11 @@ class RestockWorkScheduler internal constructor(
         fun shouldSchedule(
             settings: RestockMonitorSettings,
             hasEnabledWatches: Boolean,
-        ): Boolean = settings.isMonitorEnabled && hasEnabledWatches
+        ): Boolean {
+            if (!settings.isMonitorEnabled || !hasEnabledWatches) return false
+            if (settings.cloudHost.shouldPauseLocalPolling) return false
+            return true
+        }
 
         fun coerceIntervalMinutes(rawMinutes: Int): Long =
             rawMinutes.toLong().coerceIn(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES)
