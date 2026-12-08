@@ -818,6 +818,7 @@ private fun RestockWatchesTabContent(
                 PulseStaggeredEntrance(index = index) {
                     RestockWatchCard(
                         item = item,
+                        isCloudHosted = uiState.settings.cloudHost.enabled,
                         isChecking = item.id in uiState.runtimeStatus.checkingItemIds,
                         onToggleEnabled = { enabled -> onToggleEnabled(item.id, enabled) },
                         onCheckNow = { onCheckSingle(item.id) },
@@ -1168,6 +1169,7 @@ private fun QuickAddUrlBarCard(
 @Composable
 private fun RestockWatchCard(
     item: RestockWatchItem,
+    isCloudHosted: Boolean,
     isChecking: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onCheckNow: () -> Unit,
@@ -1258,7 +1260,10 @@ private fun RestockWatchCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            val itemIntervalSeconds = item.effectivePollIntervalSeconds
+            val itemIntervalSeconds = RestockWatchItem.clampPollIntervalSeconds(
+                seconds = item.effectivePollIntervalSeconds,
+                allowSubMinute = isCloudHosted,
+            )
             Row(
                 modifier = Modifier
                     .clip(PulseArchitecturalShapes.SmallChip)
@@ -2015,8 +2020,12 @@ private fun WatchIntervalPickerDialog(
         dismissText = null,
         onConfirm = onDismiss,
         extraContent = {
+            val effectiveSelectedSeconds = RestockWatchItem.clampPollIntervalSeconds(
+                seconds = item.effectivePollIntervalSeconds,
+                allowSubMinute = isCloudHosted,
+            )
             RestockIntervalSecondsSelector(
-                selectedSeconds = item.effectivePollIntervalSeconds,
+                selectedSeconds = effectiveSelectedSeconds,
                 isCloudHosted = isCloudHosted,
                 onSelectSeconds = onSelectIntervalSeconds,
                 modifier = Modifier.padding(top = 8.dp),

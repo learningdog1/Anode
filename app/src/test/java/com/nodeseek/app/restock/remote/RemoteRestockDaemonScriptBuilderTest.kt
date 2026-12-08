@@ -560,6 +560,120 @@ class RemoteRestockDaemonScriptBuilderTest {
         assertEquals("""{"ok":true}""", extracted)
     }
 
+    @Test
+    fun `shell builders guard standalone restart against PID race and trap-clean temp push config on early exit`() {
+        val installScript = RemoteRestockDaemonScriptBuilder.buildInstallAndStartDaemonScript(
+            promoteScriptTmp = true,
+            promoteConfigTmp = true,
+            promoteStateTmp = false,
+        )
+        assertTrue(installScript.contains("""kill -0 "${'$'}_pid""""))
+        assertTrue(installScript.contains("""kill -KILL "${'$'}_pid""""))
+
+        val upgradeReloadScript = RemoteRestockDaemonScriptBuilder.buildPromoteConfigAndReloadScript(
+            promoteScriptTmp = true,
+        )
+        assertTrue(upgradeReloadScript.contains("""kill -0 "${'$'}_pid""""))
+        assertTrue(upgradeReloadScript.contains("""kill -KILL "${'$'}_pid""""))
+
+        val testPushCmd = RemoteRestockDaemonScriptBuilder.buildTestPushCommand(
+            promoteScriptTmp = false,
+            useTempConfig = true,
+        )
+        val trapIdx = testPushCmd.indexOf("trap 'rm -f ")
+        val pythonIdx = testPushCmd.indexOf("python3 ")
+        assertTrue("Expected trap cleanup in test-push command", trapIdx >= 0)
+        assertTrue("Expected EXIT HUP INT TERM trap signals", testPushCmd.contains("EXIT HUP INT TERM"))
+        assertTrue("Trap must be registered before invoking python3", trapIdx < pythonIdx)
+
+        // Live POSIX sh check: even when script is missing (early exit 4 before explicit rm),
+        // the EXIT trap deletes .test_push_config.json so credentials never linger on disk.
+        val fakeHome = Files.createTempDirectory("anode-trap-home").toFile()
+        try {
+            val restockDir = File(fakeHome, RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL).apply { mkdirs() }
+            val tempCfg = File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME)
+            tempCfg.writeText("""{"pushChannels":{"telegram":{"botToken":"secret"}}}""", StandardCharsets.UTF_8)
+            assertTrue(tempCfg.exists())
+
+            val proc = ProcessBuilder("/bin/sh", "-c", testPushCmd).apply {
+                environment()["HOME"] = fakeHome.absolutePath
+                redirectErrorStream(true)
+            }.start()
+            val finished = proc.waitFor(10, TimeUnit.SECONDS)
+            assertTrue("Shell trap test timed out", finished)
+            assertEquals("Expected missing-script early exit code 4", 4, proc.exitValue())
+            assertFalse("EXIT trap must delete .test_push_config.json on early failure", tempCfg.exists())
+        } finally {
+            fakeHome.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `live python daemon exits promptly on SIGTERM and restarts cleanly via watchdog without race`() {
+        assumePython3Available()
+
+        val config = RemoteDaemonConfigDto(
+            serverAlias = "Sigterm-Race-Test",
+            watches = emptyList(),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(config), StandardCharsets.UTF_8)
+
+        val (wd1Rc, wd1Out) = runPythonDaemon("--watchdog")
+        assertEquals("watchdog start failed: $wd1Out", 0, wd1Rc)
+
+        val pidFile = File(tempDir, "daemon.pid")
+        var oldPid: Long? = null
+        repeat(20) {
+            if (pidFile.isFile) {
+                oldPid = pidFile.readText().trim().toLongOrNull()
+                if (oldPid != null) return@repeat
+            }
+            Thread.sleep(100)
+        }
+        val firstPid = requireNotNull(oldPid) { "Expected initial daemon PID" }
+
+        var newPid: Long? = null
+        try {
+            // Send SIGTERM and confirm daemon exits promptly (< 1.5s thanks to 0.2s sliced sleep)
+            val stopStart = System.currentTimeMillis()
+            ProcessBuilder("kill", "-TERM", firstPid.toString()).start().waitFor(5, TimeUnit.SECONDS)
+            var exited = false
+            repeat(30) {
+                val alive = ProcessBuilder("kill", "-0", firstPid.toString()).start()
+                    .also { it.waitFor(2, TimeUnit.SECONDS) }.exitValue() == 0
+                if (!alive) {
+                    exited = true
+                    return@repeat
+                }
+                Thread.sleep(50)
+            }
+            val elapsedMs = System.currentTimeMillis() - stopStart
+            assertTrue("Expected daemon to exit cleanly on SIGTERM (elapsed=${elapsedMs}ms)", exited)
+            assertTrue("Expected sliced sleep SIGTERM shutdown < 1500ms, got ${elapsedMs}ms", elapsedMs < 1500L)
+
+            // Immediately run --watchdog -> must spawn a fresh daemon with a new PID
+            val (wd2Rc, wd2Out) = runPythonDaemon("--watchdog")
+            assertEquals("watchdog restart failed: $wd2Out", 0, wd2Rc)
+            repeat(20) {
+                if (pidFile.isFile) {
+                    val candidate = pidFile.readText().trim().toLongOrNull()
+                    if (candidate != null && candidate != firstPid) {
+                        newPid = candidate
+                        return@repeat
+                    }
+                }
+                Thread.sleep(100)
+            }
+            assertNotNull("Expected watchdog to start fresh daemon PID after stop", newPid)
+        } finally {
+            listOfNotNull(firstPid, newPid).forEach { targetPid ->
+                runCatching {
+                    ProcessBuilder("kill", "-TERM", targetPid.toString()).start().waitFor(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+    }
+
     private fun respondText(exchange: HttpExchange, code: Int, body: String, contentType: String) {
         val bytes = body.toByteArray(StandardCharsets.UTF_8)
         exchange.responseHeaders.set("Content-Type", contentType)

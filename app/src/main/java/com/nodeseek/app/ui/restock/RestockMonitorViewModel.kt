@@ -207,6 +207,34 @@ class RestockMonitorViewModel(
         coordinatorStateFlow,
         _wizardDraft,
     ) { settings, servers, globalPush, coordState, draft ->
+        buildWizardUiState(
+            settings = settings,
+            servers = servers,
+            globalPush = globalPush,
+            coordState = coordState,
+            draft = draft,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = RemoteRestockWizardUiState(),
+    )
+
+    private fun currentWizardUiStateSnapshot(): RemoteRestockWizardUiState = buildWizardUiState(
+        settings = repository.settingsFlow.value,
+        servers = sshServersFlow.value,
+        globalPush = alertForwarder.configFlow.value,
+        coordState = coordinatorStateFlow.value,
+        draft = _wizardDraft.value,
+    )
+
+    private fun buildWizardUiState(
+        settings: RestockMonitorSettings,
+        servers: List<SshServerProfile>,
+        globalPush: AlertForwardingConfig,
+        coordState: RemoteRestockCoordinatorState,
+        draft: WizardDraftState,
+    ): RemoteRestockWizardUiState {
         val cloud = settings.cloudHost
         val resolvedSelectedId = draft.selectedServerId
             ?.takeIf { id -> servers.any { it.id == id } }
@@ -217,7 +245,7 @@ class RestockMonitorViewModel(
         val globalSummary = summarizeGlobalPushChannels(globalPush)
         val cachedProbe = resolvedSelectedId?.let { draft.envProbesByServerId[it] }
 
-        RemoteRestockWizardUiState(
+        return RemoteRestockWizardUiState(
             isAlreadyHosted = cloud.enabled,
             hostedServerId = cloud.hostedServerId,
             availableServers = servers,
@@ -245,11 +273,7 @@ class RestockMonitorViewModel(
             isUnbinding = coordState.isUninstalling,
             operationError = draft.operationError,
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000L),
-        initialValue = RemoteRestockWizardUiState(),
-    )
+    }
 
     fun onScreenEntered() {
         val coordinator = remoteCoordinator ?: return
@@ -340,7 +364,7 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
-        val serverId = wizardUiState.value.selectedServerId
+        val serverId = currentWizardUiStateSnapshot().selectedServerId
         if (serverId.isNullOrBlank()) {
             _wizardDraft.update { it.copy(operationError = "请先选择一台托管 VPS") }
             return
@@ -419,7 +443,7 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
-        val state = wizardUiState.value
+        val state = currentWizardUiStateSnapshot()
         val serverId = state.selectedServerId
         if (serverId.isNullOrBlank()) {
             _wizardDraft.update {
@@ -508,7 +532,7 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
-        val serverId = wizardUiState.value.selectedServerId
+        val serverId = currentWizardUiStateSnapshot().selectedServerId
         if (serverId.isNullOrBlank()) {
             _wizardDraft.update { it.copy(operationError = "请先选择托管 VPS 主机") }
             return
@@ -567,7 +591,7 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
-        val state = wizardUiState.value
+        val state = currentWizardUiStateSnapshot()
         val readiness = validateRemoteDeployReadiness(state)
         if (!readiness.isReady) {
             _wizardDraft.update {
@@ -632,7 +656,7 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
-        val state = wizardUiState.value
+        val state = currentWizardUiStateSnapshot()
         viewModelScope.launch {
             _wizardDraft.update { it.copy(operationError = null) }
             if (state.useIsolatedPushOverride && remotePushOverrideStore != null) {

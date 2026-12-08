@@ -45,6 +45,14 @@ object RemoteRestockDaemonScriptBuilder {
     private val ANSI_ESCAPE_REGEX = Regex("""\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)|[@-Z\\-_])""")
 
     /**
+     * Bounded POSIX wait loop after sending `SIGTERM` to a verified `anode_restockd.py` PID
+     * (polling `kill -0` up to 20 × 0.2s ≈ 4s), escalating to `SIGKILL` if the process is still
+     * alive so subsequent `--watchdog` invocations never race with an exiting daemon.
+     */
+    private const val STOP_VERIFIED_PID_SHELL: String =
+        """kill -TERM "${'$'}_pid" 2>/dev/null || true; _w=0; while [ "${'$'}_w" -lt 20 ] && kill -0 "${'$'}_pid" 2>/dev/null; do sleep 0.2 2>/dev/null || sleep 1; _w=$((_w + 1)); done; if kill -0 "${'$'}_pid" 2>/dev/null; then kill -KILL "${'$'}_pid" 2>/dev/null || true; sleep 0.2 2>/dev/null || sleep 1; fi"""
+
+    /**
      * Lightweight parsed status returned by [buildPullStatusScript].
      */
     data class RemotePullStatus(
@@ -135,7 +143,7 @@ object RemoteRestockDaemonScriptBuilder {
         parts += """HAS_USER_SYSTEMD=0; if [ "${'$'}HAS_SYSTEMD" -eq 1 ] && systemctl --user show-environment >/dev/null 2>&1; then HAS_USER_SYSTEMD=1; fi"""
         parts += """HAS_CRONTAB=0; command -v crontab >/dev/null 2>&1 && HAS_CRONTAB=1"""
         parts += """remove_anode_cron() { if [ "${'$'}HAS_CRONTAB" -eq 1 ]; then _cur=$(crontab -l 2>/dev/null || true); _flt=$(printf '%s\n' "${'$'}_cur" | grep -v 'anode-restock-watchdog' || true); if [ -n "${'$'}_flt" ]; then printf '%s\n' "${'$'}_flt" | crontab - 2>/dev/null || true; else crontab -r 2>/dev/null || true; fi; fi; }"""
-        parts += """stop_standalone_daemon() { if [ -f "${'$'}BASE/$REMOTE_PID_NAME" ]; then _pid=$(tr -dc '0-9' < "${'$'}BASE/$REMOTE_PID_NAME" 2>/dev/null || true); if [ -n "${'$'}_pid" ] && [ "${'$'}_pid" -gt 1 ] 2>/dev/null; then _cmd=""; [ -r "/proc/${'$'}_pid/cmdline" ] && _cmd=$(tr '\000' ' ' < "/proc/${'$'}_pid/cmdline" 2>/dev/null || true); [ -z "${'$'}_cmd" ] && command -v ps >/dev/null 2>&1 && _cmd=$(ps -p "${'$'}_pid" -o args= 2>/dev/null || true); case "${'$'}_cmd" in *anode_restockd.py*) kill -TERM "${'$'}_pid" 2>/dev/null || true; sleep 0.3 2>/dev/null || sleep 1 ;; esac; fi; fi; }"""
+        parts += """stop_standalone_daemon() { if [ -f "${'$'}BASE/$REMOTE_PID_NAME" ]; then _pid=$(tr -dc '0-9' < "${'$'}BASE/$REMOTE_PID_NAME" 2>/dev/null || true); if [ -n "${'$'}_pid" ] && [ "${'$'}_pid" -gt 1 ] 2>/dev/null; then _cmd=""; [ -r "/proc/${'$'}_pid/cmdline" ] && _cmd=$(tr '\000' ' ' < "/proc/${'$'}_pid/cmdline" 2>/dev/null || true); [ -z "${'$'}_cmd" ] && command -v ps >/dev/null 2>&1 && _cmd=$(ps -p "${'$'}_pid" -o args= 2>/dev/null || true); case "${'$'}_cmd" in *anode_restockd.py*) $STOP_VERIFIED_PID_SHELL ;; esac; fi; fi; }"""
         parts += """INSTALLED_MODE="NONE""""
         // 1. Try SYSTEMD_SYSTEM when root or passwordless sudo + systemd active
         parts += """if [ "${'$'}HAS_SYSTEMD" -eq 1 ] && { [ "${'$'}IS_ROOT" -eq 1 ] || [ "${'$'}SUDO_NP" -eq 1 ]; }; then """ +
@@ -251,13 +259,17 @@ EOF
             """systemctl --user restart "$SYSTEMD_SERVICE_NAME" 2>/dev/null && RELOADED=1 || true; """ +
             """fi; """ +
             """fi"""
-        val signalName = if (promoteScriptTmp) "TERM" else "HUP"
+        val nonSystemdPidAction = if (promoteScriptTmp) {
+            STOP_VERIFIED_PID_SHELL
+        } else {
+            """kill -HUP "${'$'}_pid" 2>/dev/null && RELOADED=1 || true"""
+        }
         parts += """if [ "${'$'}RELOADED" -eq 0 ] && [ -f "${'$'}BASE/$REMOTE_PID_NAME" ]; then """ +
             """_pid=$(tr -dc '0-9' < "${'$'}BASE/$REMOTE_PID_NAME" 2>/dev/null || true); """ +
             """if [ -n "${'$'}_pid" ] && [ "${'$'}_pid" -gt 1 ] 2>/dev/null; then """ +
             """_cmd=""; [ -r "/proc/${'$'}_pid/cmdline" ] && _cmd=$(tr '\000' ' ' < "/proc/${'$'}_pid/cmdline" 2>/dev/null || true); """ +
             """[ -z "${'$'}_cmd" ] && command -v ps >/dev/null 2>&1 && _cmd=$(ps -p "${'$'}_pid" -o args= 2>/dev/null || true); """ +
-            """case "${'$'}_cmd" in *anode_restockd.py*) kill -$signalName "${'$'}_pid" 2>/dev/null && ${if (promoteScriptTmp) "sleep 0.4 2>/dev/null || sleep 1" else "RELOADED=1"} || true ;; esac; """ +
+            """case "${'$'}_cmd" in *anode_restockd.py*) $nonSystemdPidAction ;; esac; """ +
             """fi; """ +
             """fi"""
         parts += """if [ "${'$'}RELOADED" -eq 0 ] && [ -f "${'$'}BASE/$REMOTE_SCRIPT_NAME" ] && command -v python3 >/dev/null 2>&1; then """ +
@@ -321,8 +333,11 @@ EOF
         val parts = mutableListOf(
             """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
             """BASE="${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
-            """mkdir -p "${'$'}HOME/.anode" "${'$'}BASE" && chmod 700 "${'$'}HOME/.anode" "${'$'}BASE"""",
         )
+        if (useTempConfig) {
+            parts += """trap 'rm -f "${'$'}BASE/$REMOTE_TEST_CONFIG_NAME" 2>/dev/null || true' EXIT HUP INT TERM"""
+        }
+        parts += """mkdir -p "${'$'}HOME/.anode" "${'$'}BASE" && chmod 700 "${'$'}HOME/.anode" "${'$'}BASE""""
         if (promoteScriptTmp) {
             parts += """if [ -f "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" ]; then chmod 700 "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" && mv -f "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" "${'$'}BASE/$REMOTE_SCRIPT_NAME"; fi"""
         }
@@ -380,7 +395,7 @@ EOF
             """if [ -n "${'$'}_pid" ] && [ "${'$'}_pid" -gt 1 ] 2>/dev/null; then """ +
             """_cmd=""; [ -r "/proc/${'$'}_pid/cmdline" ] && _cmd=$(tr '\000' ' ' < "/proc/${'$'}_pid/cmdline" 2>/dev/null || true); """ +
             """[ -z "${'$'}_cmd" ] && command -v ps >/dev/null 2>&1 && _cmd=$(ps -p "${'$'}_pid" -o args= 2>/dev/null || true); """ +
-            """case "${'$'}_cmd" in *anode_restockd.py*) kill -TERM "${'$'}_pid" 2>/dev/null || true; sleep 0.3 2>/dev/null || sleep 1; kill -KILL "${'$'}_pid" 2>/dev/null || true ;; esac; """ +
+            """case "${'$'}_cmd" in *anode_restockd.py*) $STOP_VERIFIED_PID_SHELL ;; esac; """ +
             """fi; """ +
             """fi""",
         // 5. Wipe all remote files & credentials
@@ -2910,7 +2925,10 @@ def run_daemon(base_dir: str, config_path: str) -> int:
                 save_state(state_path, state)
                 last_heartbeat_mono = time.monotonic()
 
-            time.sleep(1.0)
+            for _ in range(5):
+                if stop_flag[0] or reload_flag[0]:
+                    break
+                time.sleep(0.2)
     finally:
         state["daemonPid"] = None
         try:

@@ -633,4 +633,66 @@ class RestockMonitorViewModelCloudHostingTest {
             bannerJob.cancel()
             wizardJob.cancel()
         }
+
+    @Test
+    fun `switching host via wizard primary deploy CTA delegates to migrateHost and cancels redundant debounced sync`() =
+        runTest(testDispatcher) {
+            val h = createHarness(this)
+            val bannerJob = backgroundScope.launch { h.viewModel.cloudBannerUiModel.collect {} }
+            val wizardJob = backgroundScope.launch { h.viewModel.wizardUiState.collect {} }
+            advanceUntilIdle()
+
+            // Initial deploy onto srv-hk
+            h.coordinator.deployAndEnable(
+                serverId = "srv-hk",
+                flareSolverrMode = CloudFlareSolverrMode.DISABLED,
+                heartbeatDigestMode = CloudHeartbeatDigestMode.OFF,
+                pushCredentialUploadConsented = true,
+            ).getOrThrow()
+            advanceUntilIdle()
+            assertEquals(1, h.gateway.deployCalls.size)
+            assertEquals(0, h.gateway.migrateCalls.size)
+            assertEquals(0, h.gateway.pushCalls.size)
+
+            // Open wizard, switch to srv-jp in Section 1, enable isolated override, and tap primary CTA
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            h.viewModel.selectCloudServer("srv-jp")
+            h.viewModel.setWizardUseIsolatedPushOverride(true)
+            h.viewModel.updateWizardIsolatedPushDraft(
+                RemotePushOverrideDraft(
+                    telegramEnabled = true,
+                    telegramBotToken = "88888:AA_SWITCHED_HOST_BOT",
+                    telegramChatId = "-100777666",
+                ),
+            )
+            h.viewModel.setWizardCredentialUploadConsent(true)
+            h.viewModel.confirmDeployOrUpdateCloudHost()
+
+            // Advance well past syncDebounceMillis (200ms) to verify no redundant debounced push fires
+            advanceTimeBy(1_000L)
+            advanceUntilIdle()
+
+            // Must have migrated srv-hk -> srv-jp (wiping old host) instead of raw deployOrUpgrade
+            assertEquals(1, h.gateway.deployCalls.size)
+            assertEquals(1, h.gateway.migrateCalls.size)
+            val (fromId, toId, migratedConfig) = h.gateway.migrateCalls.single()
+            assertEquals("srv-hk", fromId)
+            assertEquals("srv-jp", toId)
+            assertEquals("JP-Backup", migratedConfig.serverAlias)
+            assertEquals("88888:AA_SWITCHED_HOST_BOT", migratedConfig.pushChannels.telegram.botToken)
+
+            // No redundant debounced pushConfigAndReload after deploy/migrate
+            assertEquals(0, h.gateway.pushCalls.size)
+
+            // Settings & banner updated to JP-Backup
+            val settings = h.repository.getSettingsSnapshot().cloudHost
+            assertEquals("srv-jp", settings.hostedServerId)
+            assertEquals("JP-Backup", settings.hostedServerAliasSnapshot)
+            assertEquals(CloudHostHealthState.HEALTHY, settings.healthState)
+            assertEquals("JP-Backup", h.viewModel.cloudBannerUiModel.value.serverAlias)
+
+            bannerJob.cancel()
+            wizardJob.cancel()
+        }
 }

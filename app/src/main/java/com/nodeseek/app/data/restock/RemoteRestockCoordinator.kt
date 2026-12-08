@@ -183,11 +183,22 @@ class RemoteRestockCoordinator(
             return@withLock Result.failure(IllegalArgumentException("请先确认同意将推送凭据以 0600 权限写入所选 VPS"))
         }
 
+        cancelPendingDebouncedSync()
+
         val previousSettings = restockRepository.getSettingsSnapshot()
+        val previousServerId = previousSettings.cloudHost.hostedServerId
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val isSwitchingHost = previousSettings.cloudHost.enabled &&
+            previousServerId != null &&
+            previousServerId != cleanServerId
         val watches = restockRepository.getWatchItemsSnapshot()
         val overrideConfig = remotePushOverrideStore.ensureLoaded()
         val globalPushConfig = alertForwarder.configFlow.value
-        val serverAlias = resolveServerAlias(cleanServerId, previousSettings.cloudHost.hostedServerAliasSnapshot)
+        val serverAlias = resolveServerAlias(
+            serverId = cleanServerId,
+            fallbackSnapshot = if (isSwitchingHost) "" else previousSettings.cloudHost.hostedServerAliasSnapshot,
+        )
 
         val candidateCloudSettings = previousSettings.cloudHost.copy(
             enabled = true,
@@ -228,21 +239,33 @@ class RemoteRestockCoordinator(
         }
 
         return@withLock try {
-            val deployResult = executionPort.deployOrUpgrade(
-                serverId = cleanServerId,
-                payload = payload,
-            )
+            val deployResult = if (isSwitchingHost) {
+                executionPort.migrateHost(
+                    fromServerId = previousServerId,
+                    toServerId = cleanServerId,
+                    payload = payload,
+                )
+            } else {
+                executionPort.deployOrUpgrade(
+                    serverId = cleanServerId,
+                    payload = payload,
+                )
+            }
             deployResult.fold(
                 onSuccess = { envProbe ->
                     val now = clockMillis()
+                    cancelPendingDebouncedSync()
                     lastSyncedFingerprint = fingerprint
                     lastHealthCheckAttemptEpochMillis = now
+                    val resolvedKeepAlive = if (isSwitchingHost) {
+                        envProbe.keepAliveModeLabel
+                    } else {
+                        envProbe.keepAliveModeLabel.ifBlank { candidateCloudSettings.keepAliveModeLabel }
+                    }
                     restockRepository.updateSettings { current ->
                         current.copy(
                             cloudHost = candidateCloudSettings.copy(
-                                keepAliveModeLabel = envProbe.keepAliveModeLabel.ifBlank {
-                                    candidateCloudSettings.keepAliveModeLabel
-                                },
+                                keepAliveModeLabel = resolvedKeepAlive,
                                 pendingRemoteSync = false,
                                 lastSyncedEpochMillis = now,
                                 lastRemoteHeartbeatEpochMillis = now,
@@ -421,6 +444,8 @@ class RemoteRestockCoordinator(
             return@withLock Result.failure(IllegalArgumentException("目标主机与当前托管主机相同"))
         }
 
+        cancelPendingDebouncedSync()
+
         val watches = restockRepository.getWatchItemsSnapshot()
         val overrideConfig = remotePushOverrideStore.ensureLoaded()
         val globalPushConfig = alertForwarder.configFlow.value
@@ -453,6 +478,7 @@ class RemoteRestockCoordinator(
                 payload = payload,
             ).onSuccess { envProbe ->
                 val now = clockMillis()
+                cancelPendingDebouncedSync()
                 lastSyncedFingerprint = fingerprint
                 lastHealthCheckAttemptEpochMillis = now
                 restockRepository.updateSettings { current ->
@@ -485,6 +511,7 @@ class RemoteRestockCoordinator(
     suspend fun uninstallAndDisable(
         forceLocalUnbindOnRemoteError: Boolean = false,
     ): Result<Unit> = remoteOpMutex.withLock {
+        cancelPendingDebouncedSync()
         val settings = restockRepository.getSettingsSnapshot()
         val serverId = settings.cloudHost.hostedServerId
 
@@ -497,6 +524,7 @@ class RemoteRestockCoordinator(
             }
 
             if (remoteResult.isSuccess || forceLocalUnbindOnRemoteError) {
+                cancelPendingDebouncedSync()
                 lastSyncedFingerprint = null
                 lastHealthCheckAttemptEpochMillis = 0L
                 restockRepository.updateSettings { current ->
@@ -580,6 +608,13 @@ class RemoteRestockCoordinator(
                 }
                 scheduleDebouncedSync()
             }
+    }
+
+    private fun cancelPendingDebouncedSync() {
+        synchronized(lifecycleLock) {
+            debounceSyncJob?.cancel()
+            debounceSyncJob = null
+        }
     }
 
     private fun scheduleDebouncedSync() {
