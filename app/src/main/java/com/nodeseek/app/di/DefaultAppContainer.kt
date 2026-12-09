@@ -80,6 +80,10 @@ import com.nodeseek.app.data.ssh.JSchSshTransport
 import com.nodeseek.app.data.ssh.SshServerVault
 import com.nodeseek.app.data.tgcloud.TgCloudCoordinator
 import com.nodeseek.app.data.tgcloud.TgCloudSettingsStore
+import com.nodeseek.app.data.tgcloud.remote.TgCloudDaemonScriptBuilder
+import com.nodeseek.app.data.tgcloud.remote.TgCloudGateway
+import com.nodeseek.app.data.tgcloud.remote.TgCloudGatewayExecutionAdapter
+import com.nodeseek.app.data.tgcloud.remote.TgCloudSshManager
 import com.nodeseek.app.data.trust.OfficialTradeRepositoryImpl
 import com.nodeseek.app.data.trust.SellerTrustRepositoryImpl
 import com.nodeseek.app.data.update.AndroidApkUpdateInstaller
@@ -127,7 +131,6 @@ import com.nodeseek.app.domain.restock.remote.RemoteRestockGateway
 import com.nodeseek.app.domain.ssh.SshExecutionRecord
 import com.nodeseek.app.domain.ssh.SshRunStatus
 import com.nodeseek.app.domain.ssh.SshVaultRepository
-import com.nodeseek.app.domain.tgcloud.NoOpTgCloudExecutionPort
 import com.nodeseek.app.domain.tgcloud.TgCloudCoordinatorContract
 import com.nodeseek.app.domain.tgcloud.TgCloudExecutionPort
 import com.nodeseek.app.domain.trust.OfficialTradeRepository
@@ -460,10 +463,21 @@ class DefaultAppContainer(
         TgCloudSettingsStore.forContext(appContext)
     }
 
-    // Note for @integrator: swap NoOpTgCloudExecutionPort with TgCloudGatewayExecutionAdapter
-    // backed by TgCloudSshManager once swarm/daemon is merged into main.
+    val tgCloudGateway: TgCloudGateway by lazy {
+        val sshTransport = JSchSshTransport(vaultRepository = sshVaultRepository)
+        TgCloudSshManager(
+            vaultRepository = sshVaultRepository,
+            sshTransport = sshTransport,
+            sftpTransport = sshTransport,
+            panelTerminalTransport = ProbePanelTerminalTransport(
+                fleetRepository = fleetRepository,
+                httpClient = apiHttpClient,
+            ),
+        )
+    }
+
     val tgCloudExecutionPort: TgCloudExecutionPort by lazy {
-        NoOpTgCloudExecutionPort
+        TgCloudGatewayExecutionAdapter(gateway = tgCloudGateway)
     }
 
     val tgCloudCoordinatorImpl: TgCloudCoordinator by lazy {
@@ -486,6 +500,7 @@ class DefaultAppContainer(
             settingsRepository = settingsRepository,
             executionPort = tgCloudExecutionPort,
             scope = applicationScope,
+            expectedScriptVersion = TgCloudDaemonScriptBuilder.CURRENT_SCRIPT_VERSION,
         )
     }
 
