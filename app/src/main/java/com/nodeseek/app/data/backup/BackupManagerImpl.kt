@@ -6,6 +6,8 @@ import com.nodeseek.app.data.local.SettingsRepositoryImpl
 import com.nodeseek.app.data.local.normalizeBlockedUserList
 import com.nodeseek.app.data.netbench.NetBenchReportPreferences
 import com.nodeseek.app.data.restock.RemotePushOverrideStore
+import com.nodeseek.app.data.tgcloud.TgCloudBackupDto
+import com.nodeseek.app.data.tgcloud.TgCloudSettingsStore
 import com.nodeseek.app.data.trust.OfficialTradeKeyStore
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.backup.ActivityBackupDto
@@ -82,6 +84,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -398,11 +402,16 @@ class BackupManagerImpl(
     ): Result<EncryptedBackupExportPayload> {
         return try {
             BackupCryptoV2.validatePassphraseForEncryption(passphrase)
-            val bundle = restoreMutex.withLock {
+            val (bundle, tgCloudBackup) = restoreMutex.withLock {
                 recoverPendingRestoreLocked(notifyRadarSchedulerOnRecovery = true).getOrThrow()
-                captureFullLocalSnapshotLocked(resolveRemoteBlockedUsers = true)
+                val fullBundle = captureFullLocalSnapshotLocked(resolveRemoteBlockedUsers = true)
+                val tgCloudDto = fullBackupStores.tgCloudSettingsStore?.exportForBackup()
+                fullBundle to tgCloudDto
             }
-            val plaintextJson = backupJson.encodeToString(bundle)
+            val plaintextJson = encodeFullBackupBundleJson(
+                bundle = bundle,
+                tgCloudBackup = tgCloudBackup,
+            )
             val envelope = backupCryptoV2.encrypt(
                 plaintextUtf8 = plaintextJson,
                 passphrase = passphrase,
@@ -517,6 +526,13 @@ class BackupManagerImpl(
             } catch (t: Throwable) {
                 return@withLock Result.failure(t)
             }
+            val preRestoreTgCloud = try {
+                fullBackupStores.tgCloudSettingsStore?.exportForBackup()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                return@withLock Result.failure(t)
+            }
 
             val journalEntry = BackupRestoreJournalEntry(
                 journalVersion = BackupRestoreJournalEntry.FULL_V2_JOURNAL_VERSION,
@@ -527,10 +543,17 @@ class BackupManagerImpl(
                 preRestoreFullSnapshot = preRestoreFullSnapshot,
             )
             try {
+                fullBackupStores.tgCloudSettingsStore?.writeRollbackSnapshot(preRestoreTgCloud)
                 restoreJournalStore.writePending(journalEntry)
             } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    runCatching { fullBackupStores.tgCloudSettingsStore?.clearRollbackSnapshot() }
+                }
                 throw ce
             } catch (ioError: Throwable) {
+                withContext(NonCancellable) {
+                    runCatching { fullBackupStores.tgCloudSettingsStore?.clearRollbackSnapshot() }
+                }
                 return@withLock Result.failure(
                     IOException(
                         "无法写入恢复事务日志，已中止恢复以保护本地数据：${ioError.message.orEmpty()}",
@@ -564,6 +587,7 @@ class BackupManagerImpl(
             var reachedBaselines = false
             var reachedAlertForwarding = false
             var reachedRemotePushOverride = false
+            var reachedTgCloud = false
 
             val radarResult = try {
                 // ── Core v1 stores ──
@@ -748,9 +772,19 @@ class BackupManagerImpl(
                     }
                 }
 
+                fullBackupStores.tgCloudSettingsStore?.let { store ->
+                    coroutineContext.ensureActive()
+                    reachedTgCloud = true
+                    store.restoreFromBackup(
+                        backup = prepared.tgCloudBackup,
+                        replaceExisting = replaceExisting,
+                    )
+                }
+
                 // Commit point: remove the rollback journal now that ALL local stores have succeeded.
                 withContext(NonCancellable) {
                     restoreJournalStore.clear()
+                    runCatching { fullBackupStores.tgCloudSettingsStore?.clearRollbackSnapshot() }
                 }
                 dbResult
             } catch (t: Throwable) {
@@ -777,6 +811,8 @@ class BackupManagerImpl(
                         rollbackBaselines = reachedBaselines,
                         rollbackAlertForwarding = reachedAlertForwarding,
                         rollbackRemotePushOverride = reachedRemotePushOverride,
+                        rollbackTgCloud = reachedTgCloud,
+                        preRestoreTgCloud = preRestoreTgCloud,
                         primaryError = t,
                     )
                 }
@@ -842,6 +878,7 @@ class BackupManagerImpl(
         val envelope: EncryptedBackupEnvelope,
         val fullBundle: NodePulseFullBackupBundle,
         val core: PreparedBackupPlan,
+        val tgCloudBackup: TgCloudBackupDto? = null,
     )
 
     private fun decryptAndPrepareFullBundle(
@@ -866,8 +903,16 @@ class BackupManagerImpl(
             )
         }
 
-        val bundle = try {
-            backupJson.decodeFromString<NodePulseFullBackupBundle>(decrypted.plaintextUtf8)
+        val (bundle, rawTgCloudBackup) = try {
+            val rootObj = backupJson.parseToJsonElement(decrypted.plaintextUtf8).jsonObject
+            val parsedBundle = backupJson.decodeFromJsonElement(
+                NodePulseFullBackupBundle.serializer(),
+                rootObj,
+            )
+            val parsedTgCloud = rootObj[TG_CLOUD_MONITOR_JSON_KEY]?.let { element ->
+                backupJson.decodeFromJsonElement(TgCloudBackupDto.serializer(), element).normalized()
+            }
+            parsedBundle to parsedTgCloud
         } catch (e: SerializationException) {
             return Result.failure(
                 EncryptedBackupException(
@@ -996,6 +1041,15 @@ class BackupManagerImpl(
             }
         }
 
+        rawTgCloudBackup?.let { tgCloudDto ->
+            val proxyUrl = tgCloudDto.secrets.outboundProxyUrl.trim()
+            if (proxyUrl.isNotEmpty() && !TgCloudSettingsStore.isValidOutboundProxyUrl(proxyUrl)) {
+                return Result.failure(
+                    IllegalArgumentException("备份文件包含无效的 Telegram 云托管出口代理地址（请使用 http/https/socks5/socks5h 格式）"),
+                )
+            }
+        }
+
         val normalizedBundle = bundle.copy(
             settings = corePlan.settings,
             trust = bundle.trust.copy(
@@ -1010,6 +1064,7 @@ class BackupManagerImpl(
                 envelope = decrypted.envelope,
                 fullBundle = normalizedBundle,
                 core = corePlan,
+                tgCloudBackup = rawTgCloudBackup,
             ),
         )
     }
@@ -1138,6 +1193,9 @@ class BackupManagerImpl(
         rollbackBaselines: Boolean = false,
         rollbackAlertForwarding: Boolean = false,
         rollbackRemotePushOverride: Boolean = false,
+        rollbackTgCloud: Boolean = false,
+        rollbackTgCloudFromSidecar: Boolean = false,
+        preRestoreTgCloud: TgCloudBackupDto? = null,
         primaryError: Throwable?,
     ): Boolean {
         val coreClean = rollbackCoreStoresOnlyLocked(
@@ -1307,6 +1365,21 @@ class BackupManagerImpl(
             }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
         }
 
+        val tgCloudStore = fullBackupStores.tgCloudSettingsStore
+        val tgCloudClean = when {
+            tgCloudStore == null -> true
+            rollbackTgCloudFromSidecar -> runCatching {
+                tgCloudStore.recoverRollbackSnapshotIfPresent()
+            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
+            rollbackTgCloud -> runCatching {
+                tgCloudStore.restoreFromBackup(
+                    backup = preRestoreTgCloud,
+                    replaceExisting = true,
+                )
+            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
+            else -> true
+        }
+
         val allClean = coreClean &&
             fleetClean &&
             restockClean &&
@@ -1321,10 +1394,13 @@ class BackupManagerImpl(
             valuationClean &&
             baselinesClean &&
             alertForwardingClean &&
-            remotePushOverrideClean
+            remotePushOverrideClean &&
+            tgCloudClean
 
         if (allClean) {
             runCatching { restoreJournalStore.clear() }
+                .onFailure { primaryError?.addSuppressed(it) }
+            runCatching { tgCloudStore?.clearRollbackSnapshot() }
                 .onFailure { primaryError?.addSuppressed(it) }
         }
         return allClean
@@ -1492,7 +1568,13 @@ class BackupManagerImpl(
             throw ce
         } catch (t: Throwable) {
             return Result.failure(t)
-        } ?: return Result.success(false)
+        }
+        if (pending == null) {
+            // Primary WAL journal is absent: any leftover sidecar belongs to an already-committed
+            // or pre-mutation aborted restore and must be cleaned up without rolling back state.
+            runCatching { fullBackupStores.tgCloudSettingsStore?.clearRollbackSnapshot() }
+            return Result.success(false)
+        }
 
         val snapshot = pending.preRestoreSnapshot
         val fullSnapshot = pending.preRestoreFullSnapshot
@@ -1521,6 +1603,7 @@ class BackupManagerImpl(
                         rollbackBaselines = true,
                         rollbackAlertForwarding = true,
                         rollbackRemotePushOverride = true,
+                        rollbackTgCloudFromSidecar = true,
                         primaryError = null,
                     )
                 } else {
@@ -2063,7 +2146,29 @@ class BackupManagerImpl(
         return deduped.values.toList()
     }
 
+    private fun encodeFullBackupBundleJson(
+        bundle: NodePulseFullBackupBundle,
+        tgCloudBackup: TgCloudBackupDto?,
+    ): String {
+        if (tgCloudBackup == null) {
+            return backupJson.encodeToString(bundle)
+        }
+        val baseObj = backupJson.encodeToJsonElement(
+            NodePulseFullBackupBundle.serializer(),
+            bundle,
+        ).jsonObject
+        val merged = JsonObject(
+            baseObj + (TG_CLOUD_MONITOR_JSON_KEY to backupJson.encodeToJsonElement(
+                TgCloudBackupDto.serializer(),
+                tgCloudBackup.normalized(),
+            )),
+        )
+        return backupJson.encodeToString(JsonObject.serializer(), merged)
+    }
+
     companion object {
+        private const val TG_CLOUD_MONITOR_JSON_KEY = "tgCloudMonitor"
+
         val backupJson: Json = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true

@@ -78,6 +78,8 @@ import com.nodeseek.app.data.restock.remote.RemoteRestockGatewayExecutionAdapter
 import com.nodeseek.app.data.restock.remote.RemoteRestockSshManager
 import com.nodeseek.app.data.ssh.JSchSshTransport
 import com.nodeseek.app.data.ssh.SshServerVault
+import com.nodeseek.app.data.tgcloud.TgCloudCoordinator
+import com.nodeseek.app.data.tgcloud.TgCloudSettingsStore
 import com.nodeseek.app.data.trust.OfficialTradeRepositoryImpl
 import com.nodeseek.app.data.trust.SellerTrustRepositoryImpl
 import com.nodeseek.app.data.update.AndroidApkUpdateInstaller
@@ -125,6 +127,9 @@ import com.nodeseek.app.domain.restock.remote.RemoteRestockGateway
 import com.nodeseek.app.domain.ssh.SshExecutionRecord
 import com.nodeseek.app.domain.ssh.SshRunStatus
 import com.nodeseek.app.domain.ssh.SshVaultRepository
+import com.nodeseek.app.domain.tgcloud.NoOpTgCloudExecutionPort
+import com.nodeseek.app.domain.tgcloud.TgCloudCoordinatorContract
+import com.nodeseek.app.domain.tgcloud.TgCloudExecutionPort
 import com.nodeseek.app.domain.trust.OfficialTradeRepository
 import com.nodeseek.app.domain.trust.SellerTrustRepository
 import com.nodeseek.app.domain.update.AppUpdateManager
@@ -138,9 +143,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
@@ -448,11 +456,50 @@ class DefaultAppContainer(
         AlertForwardingStore.forContext(appContext)
     }
 
+    val tgCloudSettingsStore: TgCloudSettingsStore by lazy {
+        TgCloudSettingsStore.forContext(appContext)
+    }
+
+    // Note for @integrator: swap NoOpTgCloudExecutionPort with TgCloudGatewayExecutionAdapter
+    // backed by TgCloudSshManager once swarm/daemon is merged into main.
+    val tgCloudExecutionPort: TgCloudExecutionPort by lazy {
+        NoOpTgCloudExecutionPort
+    }
+
+    val tgCloudCoordinatorImpl: TgCloudCoordinator by lazy {
+        TgCloudCoordinator(
+            settingsStore = tgCloudSettingsStore,
+            alertForwarder = alertForwarder,
+            sshVaultRepository = sshVaultRepository,
+            sessionRepository = sessionRepository,
+            sessionCookieStore = cookieBridge,
+            accountCookieVault = accountCookieVault,
+            userAgentProvider = userAgentProvider,
+            radarRepository = radarRepository,
+            radarWatermarkStore = radarPreferencesStore,
+            fleetRepository = fleetRepository,
+            overseasIntelRepository = overseasIntelRepository,
+            overseasPromoMonitorController = overseasPromoMonitorController,
+            overseasPromoPreferencesStore = overseasPromoPreferencesStore,
+            activityMonitorController = activityMonitorController,
+            activityPreferencesStore = activityPreferencesStore,
+            settingsRepository = settingsRepository,
+            executionPort = tgCloudExecutionPort,
+            scope = applicationScope,
+        )
+    }
+
+    override val tgCloudCoordinator: TgCloudCoordinatorContract
+        get() = tgCloudCoordinatorImpl
+
     override val alertForwarder: AlertForwarder by lazy {
         AlertForwarderImpl(
             store = alertForwardingStore,
             baseHttpClient = apiHttpClient,
             allowLoopbackTargets = false,
+            shouldSuppressCloudHostedEvent = { event ->
+                tgCloudCoordinatorImpl.isTypeActivelyCloudHosted(event.telegramType)
+            },
         )
     }
 
@@ -505,23 +552,40 @@ class DefaultAppContainer(
     }
 
     fun startBackgroundRadarScheduling() {
+        val cloudAwareRadarSettingsFlow = flow {
+            runCatching { tgCloudSettingsStore.ensureLoaded() }
+            runCatching { alertForwardingStore.ensureLoaded() }
+            emitAll(
+                combine(
+                    radarRepository.pollingSettingsFlow,
+                    tgCloudCoordinatorImpl.stateFlow,
+                    alertForwarder.configFlow,
+                ) { pollingSettings, _, _ ->
+                    tgCloudCoordinatorImpl.effectiveRadarPollingSettingsForWorkManager(pollingSettings)
+                },
+            )
+        }
         radarWorkScheduler.observePollingSettings(
             scope = applicationScope,
-            pollingSettingsFlow = radarRepository.pollingSettingsFlow,
+            pollingSettingsFlow = cloudAwareRadarSettingsFlow,
         )
     }
 
     fun onAppEnteredForeground() {
         radarWorkScheduler.onAppEnteredForeground()
         awayDigestRepository.onAppForegrounded()
+        tgCloudCoordinatorImpl.onAppForegrounded()
     }
 
     fun onAppEnteredBackground() {
         appUpdateManager.onAppBackgrounded()
         awayDigestRepository.onAppBackgrounded()
         radarWorkScheduler.onAppEnteredBackgroundAsync(applicationScope) {
-            runCatching { radarRepository.getPollingSettings() }
+            runCatching { tgCloudSettingsStore.ensureLoaded() }
+            runCatching { alertForwardingStore.ensureLoaded() }
+            val raw = runCatching { radarRepository.getPollingSettings() }
                 .getOrDefault(RadarPollingSettings())
+            tgCloudCoordinatorImpl.effectiveRadarPollingSettingsForWorkManager(raw)
         }
     }
 
@@ -567,7 +631,11 @@ class DefaultAppContainer(
             sessionRepository = sessionRepository,
             blockedUsersCache = blockedUsersCache,
             contentFilterBackupBridge = ContentFilterRepositoryBackupBridge(contentFilterRepository),
-            onRadarSettingsRestored = { restored -> radarWorkScheduler.sync(restored) },
+            onRadarSettingsRestored = { restored ->
+                radarWorkScheduler.sync(
+                    tgCloudCoordinatorImpl.effectiveRadarPollingSettingsForWorkManager(restored),
+                )
+            },
             transactionRunner = com.nodeseek.app.data.backup.RoomLocalRestoreTransactionRunner(database),
             restoreJournalStore = com.nodeseek.app.data.backup.FileBackupRestoreJournalStore(
                 journalFile = backupRestoreJournalFile,
@@ -587,6 +655,7 @@ class DefaultAppContainer(
                 exchangeRateRepository = exchangeRateRepository,
                 benchmarkBaselineRepository = benchmarkBaselineRepository,
                 alertForwardingStore = alertForwardingStore,
+                tgCloudSettingsStore = tgCloudSettingsStore,
             ),
             remotePushOverrideStore = remotePushOverrideStore,
         )
@@ -884,12 +953,19 @@ class DefaultAppContainer(
             runCatching { notificationDispatcher.ensureChannels() }
             runCatching { otpWatchNotificationHelper.ensureChannel() }
             runCatching { alertForwardingStore.ensureLoaded() }
+            runCatching { tgCloudSettingsStore.ensureLoaded() }
             runCatching { remotePushOverrideStore.ensureLoaded() }
             runCatching { userAgentProvider.initFromContext(appContext) }
+            runCatching { tgCloudCoordinatorImpl.start() }
             runCatching { startBackgroundRadarScheduling() }
             runCatching { startBackgroundFeatureSchedulers() }
             runCatching { startWidgetSnapshotObserver() }
             val inForeground = isForegroundProvider()
+            runCatching {
+                if (inForeground) {
+                    tgCloudCoordinatorImpl.onAppForegrounded()
+                }
+            }
             runCatching {
                 radarMonitorController.onForegroundChanged(inForeground)
                 radarMonitorController.start()
@@ -933,12 +1009,20 @@ class DefaultAppContainer(
                 onAppEnteredBackground()
                 restockMonitorController.onForegroundChanged(false)
                 overseasPromoMonitorController.onForegroundChanged(false)
+                runCatching { tgCloudSettingsStore.ensureLoaded() }
+                runCatching { alertForwardingStore.ensureLoaded() }
+                runCatching { overseasPromoPreferencesStore.ensureLoaded() }
                 overseasPromoWorkScheduler.onAppEnteredBackground(
-                    overseasPromoMonitorController.settingsFlow.value,
+                    tgCloudCoordinatorImpl.effectiveOverseasPromoSettingsForWorkManager(
+                        overseasPromoMonitorController.settingsFlow.value,
+                    ),
                 )
                 activityMonitorController.onForegroundChanged(false)
+                runCatching { activityPreferencesStore.ensureLoaded() }
                 activityWorkScheduler.onAppEnteredBackground(
-                    activityMonitorController.settingsFlow.value,
+                    tgCloudCoordinatorImpl.effectiveActivitySettingsForWorkManager(
+                        activityMonitorController.settingsFlow.value,
+                    ),
                 )
             }
         }
@@ -956,17 +1040,75 @@ class DefaultAppContainer(
             settingsFlow = restockRepository.settingsFlow,
             watchItemsFlow = restockRepository.watchItemsFlow,
         )
+        val cloudAwareOverseasSettingsFlow = flow {
+            runCatching { overseasPromoPreferencesStore.ensureLoaded() }
+            runCatching { tgCloudSettingsStore.ensureLoaded() }
+            runCatching { alertForwardingStore.ensureLoaded() }
+            emitAll(
+                combine(
+                    overseasPromoMonitorController.settingsFlow,
+                    tgCloudCoordinatorImpl.stateFlow,
+                    alertForwarder.configFlow,
+                ) { settings, _, _ ->
+                    tgCloudCoordinatorImpl.effectiveOverseasPromoSettingsForWorkManager(settings)
+                },
+            )
+        }
         overseasPromoWorkScheduler.observe(
             scope = applicationScope,
-            settingsFlow = overseasPromoMonitorController.settingsFlow,
+            settingsFlow = cloudAwareOverseasSettingsFlow,
         )
+        val cloudAwareActivitySettingsFlow = flow {
+            runCatching { activityPreferencesStore.ensureLoaded() }
+            runCatching { tgCloudSettingsStore.ensureLoaded() }
+            runCatching { alertForwardingStore.ensureLoaded() }
+            emitAll(
+                combine(
+                    activityMonitorController.settingsFlow,
+                    tgCloudCoordinatorImpl.stateFlow,
+                    alertForwarder.configFlow,
+                ) { settings, _, _ ->
+                    tgCloudCoordinatorImpl.effectiveActivitySettingsForWorkManager(settings)
+                },
+            )
+        }
         activityWorkScheduler.observe(
             scope = applicationScope,
-            settingsFlow = activityMonitorController.settingsFlow,
+            settingsFlow = cloudAwareActivitySettingsFlow,
         )
-        fleetWorkScheduler.observeRepository(
+        applicationScope.launch {
+            runCatching { fleetRepository.loadPersistedState() }
+        }
+        val cloudAwareFleetSettingsFlow = flow {
+            runCatching { tgCloudSettingsStore.ensureLoaded() }
+            runCatching { alertForwardingStore.ensureLoaded() }
+            emitAll(
+                combine(
+                    fleetRepository.monitorSettingsFlow,
+                    fleetRepository.panelsFlow,
+                    fleetRepository.assetsFlow,
+                    tgCloudCoordinatorImpl.stateFlow,
+                    alertForwarder.configFlow,
+                ) { settings, panels, assets, _, _ ->
+                    tgCloudCoordinatorImpl.effectiveFleetMonitorSettingsForWorkManager(
+                        settings = settings,
+                        panels = panels,
+                        assets = assets,
+                    )
+                },
+            )
+        }
+        val fleetHasActiveTargetsFlow = combine(
+            fleetRepository.panelsFlow,
+            fleetRepository.assetsFlow,
+        ) { panels, assets ->
+            FleetWorkScheduler.hasActiveTargets(panels, assets)
+        }
+        fleetWorkScheduler.observeMonitorSettings(
             scope = applicationScope,
-            repository = fleetRepository,
+            settingsFlow = cloudAwareFleetSettingsFlow,
+            hasActiveTargetsFlow = fleetHasActiveTargetsFlow,
+            isPersistedStateLoadedFlow = fleetRepository.isPersistedStateLoadedFlow,
         )
     }
 
