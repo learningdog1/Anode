@@ -16,6 +16,7 @@ import com.nodeseek.app.data.repository.RadarRepositoryImpl
 import com.nodeseek.app.data.repository.SessionRepositoryImpl
 import com.nodeseek.app.data.repository.SessionSnapshotStore
 import com.nodeseek.app.domain.model.AccountSession
+import com.nodeseek.app.domain.radar.InAppMessageKind
 import com.nodeseek.app.domain.radar.InAppMessagePopup
 import com.nodeseek.app.domain.radar.KeywordMatchMode
 import com.nodeseek.app.domain.radar.LocalAlertKind
@@ -1848,6 +1849,244 @@ class PulseRadarMonitorTest {
         val charlieOutcome = monitor.runBackgroundPollPass()
         assertTrue("Expected Completed for Charlie, got $charlieOutcome", charlieOutcome is RadarBackgroundPollOutcome.Completed)
         assertTrue(inboxCalls > callsBeforeCharlie)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `runBackgroundPollPass skips immediately while started foreground monitor owns app so foreground inbox popups are never swallowed`() = runTest {
+        var step = 1
+        var inboxEndpointCalls = 0
+        val selfUserJson = """{"member_id":101,"member_name":"Me","coin":100}"""
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(buildFeedHtml(emptyList(), userJson = selfUserJson))
+
+                    path == "/api/notification/unread-count" -> {
+                        inboxEndpointCalls++
+                        val allCount = if (step == 1) 0 else 2
+                        MockResponse().setResponseCode(200)
+                            .setBody("""{"success":true,"unreadCount":{"all":$allCount,"reply":${if (step == 1) 0 else 1},"message":${if (step == 1) 0 else 1}}}""")
+                    }
+
+                    path == "/api/notification/reply-to-me/list" -> {
+                        inboxEndpointCalls++
+                        val body = if (step == 1) {
+                            """{"success":true,"data":[]}"""
+                        } else {
+                            """{"success":true,"data":[{"id":901,"viewed":0,"post_id":950,"title":"前台不能被Worker吞掉的回复","floor_id":4,"commenter_id":202,"commenter_name":"Alice","created_at":"2026-11-23T10:00:00Z"}]}"""
+                        }
+                        MockResponse().setResponseCode(200).setBody(body)
+                    }
+
+                    path == "/api/notification/at-me/list" -> {
+                        inboxEndpointCalls++
+                        MockResponse().setResponseCode(200).setBody("""{"success":true,"data":[]}""")
+                    }
+
+                    path == "/api/notification/message/list" -> {
+                        inboxEndpointCalls++
+                        val body = if (step == 1) {
+                            """{"success":true,"msgArray":[]}"""
+                        } else {
+                            """{"success":true,"msgArray":[{"id":902,"sender_id":888,"sender_name":"Bob","receiver_id":101,"receiver_name":"Me","content":"前台不能被Worker吞掉的私信","is_markdown":0,"created_at":"2026-11-23T10:00:00Z","viewed":0}]}"""
+                        }
+                        MockResponse().setResponseCode(200).setBody(body)
+                    }
+
+                    else -> MockResponse().setResponseCode(200).setBody("""{"success":true,"data":[],"msgArray":[]}""")
+                }
+            }
+        }
+
+        radarRepository.updatePollingSettings {
+            it.copy(
+                isEnabled = true,
+                keywordAlertsEnabled = false,
+                replyTrackingEnabled = false,
+                inboxPushEnabled = true,
+            )
+        }
+        radarRepository.getPollingSettings()
+
+        val sharedInbox = InboxRepositoryImpl(
+            apiClientProvider = { apiClient },
+            sessionRepository = sessionRepository,
+            clockMillis = { fakeClockMillis },
+            watermarkStore = preferencesStore,
+        )
+        val loopScheduler = TestCoroutineScheduler()
+        val loopScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(loopScheduler))
+        val monitor = PulseRadarMonitor(
+            appContext = ContextWrapper(null),
+            scope = loopScope,
+            apiClient = apiClient,
+            inboxRepository = sharedInbox,
+            sessionRepository = sessionRepository,
+            settingsRepository = settingsRepository,
+            radarRepository = radarRepository,
+            notificationDispatcher = dispatcher,
+            watermarkStore = preferencesStore,
+            clockMillis = { fakeClockMillis },
+            isUnmeteredNetwork = { fakeUnmeteredNetwork },
+            currentMinuteOfDay = { fakeMinuteOfDay },
+        )
+
+        val emittedPopups = mutableListOf<InAppMessagePopup>()
+        val popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            sharedInbox.inAppPopupEvents.collect { emittedPopups += it }
+        }
+        try {
+            sessionRepository.refreshSession().getOrThrow()
+            sharedInbox.syncForegroundInbox().getOrThrow()
+            assertTrue(emittedPopups.isEmpty())
+
+            // Mark monitor actively managing foreground lifecycle
+            monitor.onForegroundChanged(true)
+            monitor.start()
+
+            // New reply #901 + DM #902 arrive on server while WorkManager fires runBackgroundPollPass() in foreground
+            step = 2
+            val callsBeforeWorker = inboxEndpointCalls
+            val workerOutcome = monitor.runBackgroundPollPass()
+            assertTrue(workerOutcome is RadarBackgroundPollOutcome.Completed)
+            assertEquals("Background worker must skip without hitting inbox while foreground owns app", callsBeforeWorker, inboxEndpointCalls)
+            assertTrue("Background worker must not dispatch OS notifications while foreground owns app", dispatcher.interactions.isEmpty() && dispatcher.directMessages.isEmpty())
+
+            // Foreground sync now runs on a feature screen -> MUST emit both reply #901 and DM #902 popups!
+            fakeClockMillis += 15_000L
+            sharedInbox.syncForegroundInbox(forceListSync = false).getOrThrow()
+            assertEquals("Expected both foreground popups, got $emittedPopups", 2, emittedPopups.size)
+            assertTrue(emittedPopups.any { it.kind == InAppMessageKind.REPLY && it.itemId == 901L })
+            assertTrue(emittedPopups.any { it.kind == InAppMessageKind.DIRECT_MESSAGE && it.itemId == 902L })
+
+            // Once app backgrounds, runBackgroundPollPass() resumes executing normally
+            monitor.onForegroundChanged(false)
+            val callsBeforeRealBg = inboxEndpointCalls
+            val realBgOutcome = monitor.runBackgroundPollPass()
+            assertTrue(realBgOutcome is RadarBackgroundPollOutcome.Completed)
+            assertTrue("Background worker should execute once app is backgrounded", inboxEndpointCalls > callsBeforeRealBg)
+            monitor.stop()
+        } finally {
+            popupJob.cancel()
+            loopScope.cancel()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `foreground radar poll emits keyword hit and tracked reply inAppPopupEvents while background pass emits none`() = runTest {
+        val selfUserJson = """{"member_id":101,"member_name":"SelfTester","coin":400}"""
+        radarRepository.addKeywordRule(keyword = "DMIT", matchMode = KeywordMatchMode.CONTAINS).getOrThrow()
+        radarRepository.trackTopic(
+            topicId = 777L,
+            title = "追更主题弹窗测试",
+            categorySlug = "tech",
+            categoryName = "技术",
+            authorName = "TopicAuthor",
+            currentMaxFloor = 1,
+            totalPages = 1,
+        )
+        radarRepository.updatePollingSettings {
+            it.copy(
+                keywordAlertsEnabled = true,
+                replyTrackingEnabled = true,
+                inboxPushEnabled = false,
+            )
+        }
+
+        var phase = 1
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/" -> MockResponse().setResponseCode(200)
+                        .setBody(buildFeedHtml(emptyList(), userJson = selfUserJson))
+
+                    path.contains("sortBy=postTime") -> {
+                        val topics = when (phase) {
+                            1 -> listOf(Triple(499L, "trade", "DMIT 历史基线帖"))
+                            2 -> listOf(
+                                Triple(500L, "trade", "DMIT LAX 前台补货"),
+                                Triple(499L, "trade", "DMIT 历史基线帖"),
+                            )
+                            else -> listOf(
+                                Triple(501L, "trade", "DMIT HKG 后台补货"),
+                                Triple(500L, "trade", "DMIT LAX 前台补货"),
+                            )
+                        }
+                        MockResponse().setResponseCode(200).setBody(buildFeedHtml(topics, userJson = selfUserJson))
+                    }
+
+                    path.contains("sortBy=replyTime") -> MockResponse().setResponseCode(200).setBody(
+                        buildFeedHtml(
+                            topics = listOf(Triple(777L, "tech", "追更主题弹窗测试")),
+                            userJson = selfUserJson,
+                        ),
+                    )
+
+                    path == "/post-777-1" -> {
+                        val comments = when (phase) {
+                            1 -> """{"commentId":1,"floorIndex":1,"poster":{"uid":11,"name":"UserA"},"markdown":"一楼"}"""
+                            2 -> """{"commentId":1,"floorIndex":1,"poster":{"uid":11,"name":"UserA"},"markdown":"一楼"},{"commentId":2,"floorIndex":2,"poster":{"uid":12,"name":"ReplyBob"},"markdown":"前台新回复内容"}"""
+                            else -> """{"commentId":1,"floorIndex":1,"poster":{"uid":11,"name":"UserA"},"markdown":"一楼"},{"commentId":2,"floorIndex":2,"poster":{"uid":12,"name":"ReplyBob"},"markdown":"前台新回复内容"},{"commentId":3,"floorIndex":3,"poster":{"uid":13,"name":"BgCarol"},"markdown":"后台新回复内容"}"""
+                        }
+                        MockResponse().setResponseCode(200).setBody(
+                            buildThreadHtml(
+                                topicId = 777L,
+                                title = "追更主题弹窗测试",
+                                currentPage = 1,
+                                totalPages = 1,
+                                commentsJson = comments,
+                                userJson = selfUserJson,
+                            ),
+                        )
+                    }
+
+                    else -> MockResponse().setResponseCode(200).setBody("""{"success":true,"data":[],"msgArray":[]}""")
+                }
+            }
+        }
+
+        sessionRepository.refreshSession().getOrThrow()
+        val monitor = createMonitor(this)
+        val radarPopups = mutableListOf<InAppMessagePopup>()
+        val popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            monitor.inAppPopupEvents.collect { radarPopups += it }
+        }
+        try {
+            // Phase 1: Baseline initialization -> 0 popups
+            assertTrue(monitor.runPollCycle())
+            assertTrue(radarPopups.isEmpty())
+
+            // Phase 2: Foreground poll cycle -> emits BOTH RADAR_KEYWORD_HIT and RADAR_TRACKED_REPLY popups
+            phase = 2
+            fakeClockMillis += 60_000L
+            assertTrue(monitor.runPollCycle())
+            assertEquals("Expected 2 foreground radar popups, got $radarPopups", 2, radarPopups.size)
+            val kwPopup = radarPopups.first { it.kind == InAppMessageKind.RADAR_KEYWORD_HIT }
+            assertEquals(500L, kwPopup.topicId)
+            assertEquals("kw:500", kwPopup.alertDedupKey)
+            val replyPopup = radarPopups.first { it.kind == InAppMessageKind.RADAR_TRACKED_REPLY }
+            assertEquals(777L, replyPopup.topicId)
+            assertEquals(2, replyPopup.targetFloor)
+            assertEquals("reply:777:2", replyPopup.alertDedupKey)
+
+            // Phase 3: Background poll pass -> persists alerts + OS notifications, emits 0 new in-app popups
+            phase = 3
+            fakeClockMillis += 60_000L
+            val bgOutcome = monitor.runBackgroundPollPass()
+            assertTrue(bgOutcome is RadarBackgroundPollOutcome.Completed)
+            assertEquals(2, dispatcher.keywordHits.size)
+            assertEquals(2, dispatcher.trackedReplies.size)
+            assertEquals("Background pass must NOT emit in-app radar popups", 2, radarPopups.size)
+        } finally {
+            popupJob.cancel()
+        }
     }
 }
 

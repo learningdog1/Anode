@@ -24,6 +24,8 @@ import com.nodeseek.app.domain.model.FeedSort
 import com.nodeseek.app.domain.model.NotificationKind
 import com.nodeseek.app.domain.model.TopicAccessException
 import com.nodeseek.app.domain.model.TopicDetailPage
+import com.nodeseek.app.domain.radar.InAppMessageKind
+import com.nodeseek.app.domain.radar.InAppMessagePopup
 import com.nodeseek.app.domain.radar.InboxTargetResolver
 import com.nodeseek.app.domain.radar.KeywordMatchMode
 import com.nodeseek.app.domain.radar.KeywordWatchRule
@@ -45,10 +47,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
@@ -216,6 +222,13 @@ class PulseRadarMonitor(
 
     private val _runtimeStatus = MutableStateFlow(RadarRuntimeStatus())
     override val runtimeStatus: StateFlow<RadarRuntimeStatus> = _runtimeStatus.asStateFlow()
+
+    private val _inAppPopupEvents = MutableSharedFlow<InAppMessagePopup>(
+        replay = 0,
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    override val inAppPopupEvents: Flow<InAppMessagePopup> = _inAppPopupEvents.asSharedFlow()
 
     private val pendingManualTrigger = AtomicBoolean(false)
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
@@ -502,6 +515,12 @@ class PulseRadarMonitor(
      */
     override suspend fun runBackgroundPollPass(): RadarBackgroundPollOutcome {
         return pollMutex.withLock {
+            val foregroundLoopManagingApp = synchronized(lifecycleLock) {
+                isStarted && _runtimeStatus.value.isRunningInForeground
+            }
+            if (foregroundLoopManagingApp) {
+                return@withLock RadarBackgroundPollOutcome.Completed()
+            }
             resetInboxBackoffOnUidChange(sessionRepository.sessionState.value?.uid)
             val now = clockMillis()
             val settings = radarRepository.getPollingSettings()
@@ -642,6 +661,7 @@ class PulseRadarMonitor(
                     preferRss = appSettings.preferRssFallback,
                     includeBlocked = includeBlocked,
                     quietHoursActive = quietHoursActive,
+                    isBackgroundPass = isBackgroundPass,
                 )
                 keywordAlertsTriggered += outcome.triggeredCount
                 outcome.errorMessage?.let { cycleError = it }
@@ -660,6 +680,7 @@ class PulseRadarMonitor(
                 val outcome = runTrackedRepliesPhase(
                     includeBlocked = includeBlocked,
                     quietHoursActive = quietHoursActive,
+                    isBackgroundPass = isBackgroundPass,
                 )
                 trackedReplyAlertsTriggered += outcome.triggeredCount
                 if (cycleError == null) cycleError = outcome.errorMessage
@@ -805,6 +826,7 @@ class PulseRadarMonitor(
         preferRss: Boolean,
         includeBlocked: Boolean,
         quietHoursActive: Boolean,
+        isBackgroundPass: Boolean = true,
     ): PhaseOutcome {
         val activeRules = radarRepository.keywordRulesFlow.first().filter { it.isEnabled }
         if (activeRules.isEmpty()) {
@@ -906,6 +928,35 @@ class PulseRadarMonitor(
             val inserted = radarRepository.recordAlertIfAbsent(record)
             if (inserted) {
                 insertedCount++
+                if (!isBackgroundPass && insertedCount <= MAX_NOTIFICATIONS_PER_CYCLE) {
+                    val kwPreview = buildString {
+                        if (record.matchedKeyword.isNotBlank()) {
+                            append("命中「")
+                            append(record.matchedKeyword)
+                            append("」")
+                        }
+                        if (record.summarySnippet.isNotBlank()) {
+                            if (isNotEmpty()) append(" · ")
+                            append(record.summarySnippet)
+                        }
+                    }.ifBlank { "点击查看命中主题详情" }
+                    _inAppPopupEvents.tryEmit(
+                        InAppMessagePopup(
+                            dedupKey = record.dedupKey,
+                            kind = InAppMessageKind.RADAR_KEYWORD_HIT,
+                            itemId = record.topicId,
+                            senderUid = 0L,
+                            senderName = record.actorName.ifBlank { record.categoryName.ifBlank { "关键词雷达" } },
+                            title = record.topicTitle,
+                            previewText = kwPreview,
+                            topicId = record.topicId,
+                            targetFloor = 0,
+                            targetPage = 1,
+                            emittedAtEpochMillis = record.createdAtEpochMillis,
+                            alertDedupKey = record.dedupKey,
+                        ),
+                    )
+                }
                 try {
                     alertForwarder.forward(
                         ForwardableAlertEvent.RadarKeywordHit(
@@ -944,6 +995,7 @@ class PulseRadarMonitor(
     private suspend fun runTrackedRepliesPhase(
         includeBlocked: Boolean,
         quietHoursActive: Boolean,
+        isBackgroundPass: Boolean = true,
     ): PhaseOutcome {
         val trackedTopics = radarRepository.trackedTopicsFlow.first().filter { it.isActive }
         if (trackedTopics.isEmpty()) {
@@ -1013,6 +1065,7 @@ class PulseRadarMonitor(
                     currentUsername = currentUsername,
                     includeBlocked = includeBlocked,
                     quietHoursActive = quietHoursActive,
+                    isBackgroundPass = isBackgroundPass,
                 )
                 succeededTopicChecks++
                 if (alerted) triggeredCount++
@@ -1062,6 +1115,7 @@ class PulseRadarMonitor(
         currentUsername: String?,
         includeBlocked: Boolean,
         quietHoursActive: Boolean,
+        isBackgroundPass: Boolean = true,
     ): Boolean {
         val now = clockMillis()
         val startPage = tracked.lastKnownTotalPages.coerceAtLeast(1)
@@ -1184,6 +1238,33 @@ class PulseRadarMonitor(
         )
 
         if (inserted) {
+            if (!isBackgroundPass) {
+                val replyCountPrefix = if (peerComments.size > 1) {
+                    "新增 ${peerComments.size} 条回复 · "
+                } else {
+                    ""
+                }
+                _inAppPopupEvents.tryEmit(
+                    InAppMessagePopup(
+                        dedupKey = record.dedupKey,
+                        kind = InAppMessageKind.RADAR_TRACKED_REPLY,
+                        itemId = record.topicId,
+                        senderUid = 0L,
+                        senderName = record.actorName.ifBlank { "追更帖子" },
+                        title = record.topicTitle,
+                        previewText = "$replyCountPrefix${record.summarySnippet}",
+                        topicId = record.topicId,
+                        targetFloor = record.targetFloor,
+                        targetPage = if (record.targetFloor > 0) {
+                            TopicDetailPage.pageForFloor(record.targetFloor)
+                        } else {
+                            1
+                        },
+                        emittedAtEpochMillis = record.createdAtEpochMillis,
+                        alertDedupKey = record.dedupKey,
+                    ),
+                )
+            }
             try {
                 alertForwarder.forward(
                     ForwardableAlertEvent.RadarTrackedReply(

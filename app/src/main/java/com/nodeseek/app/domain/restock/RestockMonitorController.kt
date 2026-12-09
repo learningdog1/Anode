@@ -1,6 +1,9 @@
 package com.nodeseek.app.domain.restock
 
+import com.nodeseek.app.domain.radar.InAppMessagePopup
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 
 /**
  * Coordinates foreground fast-polling, on-demand URL probing, single/batch manual inspection,
@@ -8,6 +11,8 @@ import kotlinx.coroutines.flow.StateFlow
  */
 interface RestockMonitorController {
     val runtimeStatus: StateFlow<RestockRuntimeStatus>
+    val inAppPopupEvents: Flow<InAppMessagePopup>
+        get() = emptyFlow()
 
     fun start()
     fun stop()

@@ -737,6 +737,8 @@ open class PulseNotificationDispatcher(
         private const val KIND_DM = "dm"
         private const val KIND_ALERTS = "radar_alerts"
         private const val KIND_LITE_SSH = "lite_ssh"
+        private const val KIND_SEEK_MAIL_OTP = "seek_mail_otp"
+        private const val KIND_RESTOCK_MONITOR = "restock_monitor"
 
         private const val BASE_ID_KEYWORD = 10_000
         private const val BASE_ID_TRACKED = 20_000
@@ -792,6 +794,14 @@ open class PulseNotificationDispatcher(
                     NotificationTapTarget.OpenLiteSsh -> {
                         putExtra(EXTRA_TARGET_KIND, KIND_LITE_SSH)
                     }
+
+                    is NotificationTapTarget.OpenSeekMailOtp -> {
+                        putExtra(EXTRA_TARGET_KIND, KIND_SEEK_MAIL_OTP)
+                    }
+
+                    is NotificationTapTarget.OpenRestockMonitor -> {
+                        putExtra(EXTRA_TARGET_KIND, KIND_RESTOCK_MONITOR)
+                    }
                 }
             }
         }
@@ -825,6 +835,8 @@ open class PulseNotificationDispatcher(
 
                 KIND_ALERTS -> NotificationTapTarget.OpenRadarAlerts
                 KIND_LITE_SSH -> NotificationTapTarget.OpenLiteSsh
+                KIND_SEEK_MAIL_OTP -> NotificationTapTarget.OpenSeekMailOtp()
+                KIND_RESTOCK_MONITOR -> NotificationTapTarget.OpenRestockMonitor()
                 else -> null
             }
         }
@@ -880,6 +892,22 @@ open class PulseNotificationDispatcher(
 
                 NotificationTapTarget.OpenRadarAlerts -> "nodepulse://radar/alerts"
                 NotificationTapTarget.OpenLiteSsh -> "nodepulse://radar/lite_ssh"
+                is NotificationTapTarget.OpenSeekMailOtp -> {
+                    val params = buildList {
+                        add("mailId=${target.mailId.coerceAtLeast(0L)}")
+                        if (target.otpCode.isNotBlank()) {
+                            add("otp=${urlEncode(target.otpCode)}")
+                        }
+                    }
+                    "nodepulse://radar/seek_mail_otp?${params.joinToString("&")}"
+                }
+                is NotificationTapTarget.OpenRestockMonitor -> {
+                    if (target.eventId.isNotBlank()) {
+                        "nodepulse://radar/restock?eventId=${urlEncode(target.eventId)}"
+                    } else {
+                        "nodepulse://radar/restock"
+                    }
+                }
             }
         }
 
@@ -927,6 +955,13 @@ open class PulseNotificationDispatcher(
 
                 "alerts" -> NotificationTapTarget.OpenRadarAlerts
                 "lite_ssh" -> NotificationTapTarget.OpenLiteSsh
+                "seek_mail_otp" -> NotificationTapTarget.OpenSeekMailOtp(
+                    mailId = params["mailId"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+                    otpCode = params["otp"].orEmpty(),
+                )
+                "restock" -> NotificationTapTarget.OpenRestockMonitor(
+                    eventId = params["eventId"].orEmpty(),
+                )
                 else -> null
             }
         }

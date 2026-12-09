@@ -2,15 +2,18 @@ package com.nodeseek.app.data.repository
 
 import com.nodeseek.app.data.local.RadarWatermarkStore
 import com.nodeseek.app.data.local.RadarWatermarks
+import com.nodeseek.app.data.network.CloudflareChallengeException
 import com.nodeseek.app.data.network.ConversationResponseDto
 import com.nodeseek.app.data.network.DirectMessageRowDto
 import com.nodeseek.app.data.network.NodeSeekApiClient
 import com.nodeseek.app.data.network.NodeSeekApiException
+import com.nodeseek.app.data.network.UnreadNotificationCountResponseDto
 import com.nodeseek.app.data.parser.NodeSeekHtmlParser
 import com.nodeseek.app.domain.model.DirectMessage
 import com.nodeseek.app.domain.model.DirectMessageSummary
 import com.nodeseek.app.domain.model.NotificationItem
 import com.nodeseek.app.domain.model.NotificationKind
+import com.nodeseek.app.domain.model.TopicAccessException
 import com.nodeseek.app.domain.radar.InAppMessageKind
 import com.nodeseek.app.domain.radar.InAppMessagePopup
 import com.nodeseek.app.domain.radar.InboxTargetResolver
@@ -160,6 +163,11 @@ class InboxRepositoryImpl(
     private var lastDmListSyncMs: Long = 0L
     private var foregroundRateLimitUntilMs: Long = 0L
     private var foregroundBackoffUntilMs: Long = 0L
+    private var foregroundCfBackoffUntilMs: Long = 0L
+    private var consecutiveForegroundCfFailures: Int = 0
+    private var lastServerReplyCount: Int = 0
+    private var lastServerAtCount: Int = 0
+    private var lastServerMessageCount: Int = 0
 
     private var trackedUid: Long = (sessionRepository.sessionState.value?.uid ?: 0L).coerceAtLeast(0L)
     private var trackedAccountKey: String = accountKeyForUid(trackedUid)
@@ -233,6 +241,8 @@ class InboxRepositoryImpl(
                 return
             }
             val previousTotal = _unreadTotalCount.value
+            foregroundCfBackoffUntilMs = 0L
+            consecutiveForegroundCfFailures = 0
             reconcileServerUnreadCountLocked(
                 count = sanitized,
                 now = now,
@@ -253,7 +263,10 @@ class InboxRepositoryImpl(
         }
     }
 
-    override suspend fun refreshUnreadCount(): Result<Int> {
+    override suspend fun refreshUnreadCount(): Result<Int> =
+        refreshUnreadCountBreakdown().map { it.first }
+
+    private suspend fun refreshUnreadCountBreakdown(): Result<Pair<Int, UnreadNotificationCountResponseDto.UnreadCountObjectDto?>> {
         var capturedToken: RequestSessionToken? = null
         return runSessionDomainCatching(capturedTokenProvider = { capturedToken }) {
             val (requestToken, genBeforeRequest) = synchronized(stateLock) {
@@ -262,25 +275,29 @@ class InboxRepositoryImpl(
                 capturedToken = token
                 if (!token.isAuthenticated) {
                     clearAllStateLocked(resetTotalToZero = true)
-                    return@runSessionDomainCatching 0
+                    return@runSessionDomainCatching 0 to null
                 }
                 token to readMutationGeneration
             }
-            val count = apiClientProvider().getUnreadNotificationCount().coerceAtLeast(0)
+            val breakdown = apiClientProvider().getUnreadNotificationBreakdown()
+            val count = breakdown.effectiveAll().coerceAtLeast(0)
             synchronized(stateLock) {
                 syncAccountLocked()
                 if (!isRequestTokenValidLocked(requestToken, requireAuthenticated = true)) {
-                    return@synchronized _unreadTotalCount.value
+                    return@synchronized _unreadTotalCount.value to null
                 }
                 if (genBeforeRequest != readMutationGeneration) {
-                    return@synchronized _unreadTotalCount.value
+                    return@synchronized _unreadTotalCount.value to null
                 }
+                lastServerReplyCount = breakdown.reply.coerceAtLeast(0)
+                lastServerAtCount = breakdown.at.coerceAtLeast(0)
+                lastServerMessageCount = breakdown.message.coerceAtLeast(0)
                 reconcileServerUnreadCountLocked(
                     count = count,
                     now = clockMillis(),
                     source = CountSource.API,
                 )
-                _unreadTotalCount.value
+                _unreadTotalCount.value to breakdown
             }
         }
     }
@@ -298,7 +315,9 @@ class InboxRepositoryImpl(
                         return@runSessionDomainCatching
                     }
                     val rateLimited =
-                        now < foregroundRateLimitUntilMs || (!forceListSync && now < foregroundBackoffUntilMs)
+                        now < foregroundRateLimitUntilMs ||
+                            now < foregroundCfBackoffUntilMs ||
+                            (!forceListSync && now < foregroundBackoffUntilMs)
                     if (rateLimited) {
                         return@runSessionDomainCatching
                     }
@@ -423,6 +442,8 @@ class InboxRepositoryImpl(
                                 lastFullListSyncMs = ts
                                 lastDmListSyncMs = ts
                                 foregroundBackoffUntilMs = 0L
+                                foregroundCfBackoffUntilMs = 0L
+                                consecutiveForegroundCfFailures = 0
                             }
                         }
                         return@runSessionDomainCatching
@@ -434,9 +455,17 @@ class InboxRepositoryImpl(
                     if (!isRequestTokenValidLocked(requestToken, requireAuthenticated = true)) {
                         return@runSessionDomainCatching
                     }
+                    val snapNow = clockMillis()
                     ForegroundSyncStateSnapshot(
                         countBeforeCheck = _unreadTotalCount.value,
-                        knownLocalUnread = knownListFloorLocked(clockMillis()),
+                        knownLocalUnread = knownListFloorLocked(snapNow),
+                        localUnreadReplies = repliesLedger.effectiveUnreadCount(snapNow),
+                        localUnreadMentions = mentionsLedger.effectiveUnreadCount(snapNow),
+                        localUnreadDmThreads = rawThreads.count { !isThreadReadLocked(it, snapNow) },
+                        localUnreadDmMessages = effectiveUnreadDmMessagesCountLocked(snapNow),
+                        lastServerReplyCount = lastServerReplyCount,
+                        lastServerAtCount = lastServerAtCount,
+                        lastServerMessageCount = lastServerMessageCount,
                         lastFullSync = lastFullListSyncMs,
                         lastDmSync = lastDmListSyncMs,
                         repliesLoaded = repliesLedger.loaded,
@@ -445,11 +474,11 @@ class InboxRepositoryImpl(
                     )
                 }
 
-                val effectiveCount = try {
+                val (effectiveCount, breakdown) = try {
                     if (forceListSync) {
-                        syncState.countBeforeCheck
+                        syncState.countBeforeCheck to null
                     } else {
-                        refreshUnreadCount().getOrThrow()
+                        refreshUnreadCountBreakdown().getOrThrow()
                     }
                 } catch (c: CancellationException) {
                     throw c
@@ -462,16 +491,37 @@ class InboxRepositoryImpl(
                 }
 
                 val checkTime = clockMillis()
+                val replyBreakdownIncreased = breakdown != null &&
+                    breakdown.reply > 0 &&
+                    (breakdown.reply > syncState.lastServerReplyCount ||
+                        breakdown.reply > syncState.localUnreadReplies)
+                val mentionBreakdownIncreased = breakdown != null &&
+                    breakdown.at > 0 &&
+                    (breakdown.at > syncState.lastServerAtCount ||
+                        breakdown.at > syncState.localUnreadMentions)
+                val dmBreakdownIncreased = breakdown != null &&
+                    breakdown.message > 0 &&
+                    (breakdown.message > syncState.lastServerMessageCount ||
+                        (syncState.localUnreadDmMessages == 0 && syncState.localUnreadDmThreads == 0))
+
                 val shouldSyncAllLists = forceListSync ||
                     !syncState.repliesLoaded ||
                     !syncState.mentionsLoaded ||
                     effectiveCount > syncState.countBeforeCheck ||
                     effectiveCount > syncState.knownLocalUnread ||
+                    replyBreakdownIncreased ||
+                    mentionBreakdownIncreased ||
                     (effectiveCount == 0 && syncState.knownLocalUnread > 0) ||
-                    (effectiveCount > 0 && (checkTime - syncState.lastFullSync) >= PERIODIC_NONZERO_LIST_SYNC_MS)
+                    (effectiveCount > 0 && (checkTime - syncState.lastFullSync) >= PERIODIC_NONZERO_LIST_SYNC_MS) ||
+                    (effectiveCount == 0 &&
+                        syncState.lastFullSync > 0L &&
+                        (checkTime - syncState.lastFullSync) >= PERIODIC_ZERO_COUNT_FULL_SYNC_MS)
 
-                val shouldSyncDmOnly = !shouldSyncAllLists &&
-                    (!syncState.threadsLoaded || (checkTime - syncState.lastDmSync) >= PERIODIC_NONZERO_LIST_SYNC_MS)
+                val shouldSyncDmOnly = !shouldSyncAllLists && (
+                    !syncState.threadsLoaded ||
+                        dmBreakdownIncreased ||
+                        (checkTime - syncState.lastDmSync) >= PERIODIC_NONZERO_LIST_SYNC_MS
+                    )
 
                 synchronized(stateLock) {
                     syncAccountLocked()
@@ -480,6 +530,8 @@ class InboxRepositoryImpl(
                     }
                     lastForegroundCheckMs = checkTime
                     foregroundBackoffUntilMs = 0L
+                    foregroundCfBackoffUntilMs = 0L
+                    consecutiveForegroundCfFailures = 0
                 }
 
                 if (shouldSyncAllLists) {
@@ -563,9 +615,6 @@ class InboxRepositoryImpl(
                 val now = clockMillis()
                 val viewerUid = requestToken.uid
                 val allowEmit = !suppressPopups && _inAppPopupEvents.subscriptionCount.value > 0
-                if (!allowEmit) {
-                    nonEmittingFetchGeneration += 1L
-                }
                 val ledger = ledgerFor(kind)
                 ledger.prune(now)
                 raw.forEach { item ->
@@ -576,6 +625,15 @@ class InboxRepositoryImpl(
                 ledger.loaded = true
                 ledger.rawItems = raw
                 val resolvedEffective = ledger.effectiveItems(now)
+                if (suppressPopups &&
+                    resolvedEffective.any { item ->
+                        !item.isRead &&
+                            item.id > ledger.popupWatermarkId &&
+                            (viewerUid <= 0L || item.senderUid != viewerUid)
+                    }
+                ) {
+                    nonEmittingFetchGeneration += 1L
+                }
                 ledger.flow.value = resolvedEffective
                 raiseTotalToKnownFloorLocked(now)
                 popupsToEmit = detectNotificationPopupsLocked(
@@ -804,7 +862,7 @@ class InboxRepositoryImpl(
                 _messageThreads.value = resolvedEffective
                 raiseTotalToKnownFloorLocked(now)
                 val allowEmit = !suppressPopups && _inAppPopupEvents.subscriptionCount.value > 0
-                if (!allowEmit) {
+                if (suppressPopups && hasUnseenUnreadDmForSuppressedPassLocked(resolvedEffective, viewerUid, now)) {
                     nonEmittingFetchGeneration += 1L
                 }
                 popupsToEmit = detectDmPopupsLocked(
@@ -1442,6 +1500,9 @@ class InboxRepositoryImpl(
             apiCountGuardUntilMs = 0L
             staleApiCeiling = 0
             apiCountConfirmed = true
+            foregroundBackoffUntilMs = 0L
+            foregroundCfBackoffUntilMs = 0L
+            consecutiveForegroundCfFailures = 0
         }
         return true
     }
@@ -1489,6 +1550,11 @@ class InboxRepositoryImpl(
         lastDmListSyncMs = 0L
         foregroundRateLimitUntilMs = 0L
         foregroundBackoffUntilMs = 0L
+        foregroundCfBackoffUntilMs = 0L
+        consecutiveForegroundCfFailures = 0
+        lastServerReplyCount = 0
+        lastServerAtCount = 0
+        lastServerMessageCount = 0
         readMutationGeneration += 1L
         inFlightMarkReadOps = 0
         piggybackGuardUntilMs = 0L
@@ -2276,9 +2342,46 @@ class InboxRepositoryImpl(
         val dmWatermarks: Map<Long, Long>,
     )
 
+    private fun hasUnseenUnreadDmForSuppressedPassLocked(
+        effectiveThreads: List<DirectMessageSummary>,
+        viewerUid: Long,
+        now: Long,
+    ): Boolean = effectiveThreads.any { thread ->
+        if (thread.isSystem || thread.peerUid <= 0L || thread.isRead) return@any false
+        val prevWatermark = dmPopupWatermarkByPeer[thread.peerUid] ?: 0L
+        val prevSignature = dmPopupSignatureByPeer[thread.peerUid]
+        val peerRows = cachedListMessagesByPeer[thread.peerUid].orEmpty()
+        val newestIncomingUnread = peerRows
+            .asSequence()
+            .filter { row ->
+                row.senderId != viewerUid &&
+                    !row.viewed &&
+                    !isMessageLocallyReadLocked(thread.peerUid, row.id, now)
+            }
+            .maxByOrNull { it.id }
+        val triggerId = newestIncomingUnread?.id ?: (thread.latestMessageId ?: 0L)
+        if (triggerId > 0L) {
+            triggerId > prevWatermark
+        } else {
+            val rawPreview = newestIncomingUnread?.effectiveContent() ?: thread.previewText
+            val createdAt = newestIncomingUnread?.createdAt?.ifBlank { thread.updatedAtIso } ?: thread.updatedAtIso
+            val sig = buildDmThreadSignature(createdAt, rawPreview)
+            val synthetic = RadarWatermarks.encodeSignatureHashWatermark(sig)
+            val persistedSynthetic = dmPopupPersistedSyntheticByPeer[thread.peerUid] ?: 0L
+            sig.isNotEmpty() && sig != prevSignature && synthetic != persistedSynthetic
+        }
+    }
+
     private data class ForegroundSyncStateSnapshot(
         val countBeforeCheck: Int,
         val knownLocalUnread: Int,
+        val localUnreadReplies: Int,
+        val localUnreadMentions: Int,
+        val localUnreadDmThreads: Int,
+        val localUnreadDmMessages: Int,
+        val lastServerReplyCount: Int,
+        val lastServerAtCount: Int,
+        val lastServerMessageCount: Int,
         val lastFullSync: Long,
         val lastDmSync: Long,
         val repliesLoaded: Boolean,
@@ -2325,6 +2428,13 @@ class InboxRepositoryImpl(
                 return@synchronized
             }
             when (t) {
+                is TopicAccessException.CloudflareChallengeRequired,
+                is CloudflareChallengeException,
+                -> {
+                    consecutiveForegroundCfFailures = (consecutiveForegroundCfFailures + 1).coerceAtMost(4)
+                    val backoffSec = (60L * (1 shl (consecutiveForegroundCfFailures - 1))).coerceAtMost(600L)
+                    foregroundCfBackoffUntilMs = maxOf(foregroundCfBackoffUntilMs, now + backoffSec * 1000L)
+                }
                 is NodeSeekApiException -> if (t.statusCode == 429) {
                     val safeSeconds = (t.retryAfterSeconds ?: 60L).coerceIn(15L, 600L)
                     foregroundRateLimitUntilMs = now + safeSeconds * 1000L
@@ -2427,7 +2537,8 @@ class InboxRepositoryImpl(
         private const val PIGGYBACK_STALE_GUARD_MS = 15_000L
         private const val API_STALE_GUARD_MS = 10_000L
         private const val FOREGROUND_CHECK_MIN_GAP_MS = 12_000L
-        private const val PERIODIC_NONZERO_LIST_SYNC_MS = 45_000L
+        private const val PERIODIC_NONZERO_LIST_SYNC_MS = 30_000L
+        private const val PERIODIC_ZERO_COUNT_FULL_SYNC_MS = 90_000L
         private const val FOREGROUND_TRANSIENT_BACKOFF_MS = 20_000L
         private const val INTERACTION_FLOOR_DEDUP_RETENTION_MS = 10 * 60_000L
         private const val MAX_TRACKED_INTERACTION_FLOORS = 200

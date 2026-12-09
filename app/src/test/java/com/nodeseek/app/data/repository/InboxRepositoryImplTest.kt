@@ -6,6 +6,7 @@ import com.nodeseek.app.data.network.NodeSeekApiClient
 import com.nodeseek.app.data.network.UserAgentProvider
 import com.nodeseek.app.data.network.WebViewCookieBridge
 import com.nodeseek.app.domain.model.NotificationKind
+import com.nodeseek.app.domain.radar.InAppMessageKind
 import com.nodeseek.app.domain.radar.InAppMessagePopup
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
@@ -20,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import okhttp3.mockwebserver.Dispatcher as MockWebDispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -859,5 +861,429 @@ class InboxRepositoryImplTest {
             "Expected CloudflareChallengeRequired, got: ${result.exceptionOrNull()}",
             result.exceptionOrNull() is com.nodeseek.app.domain.model.TopicAccessException.CloudflareChallengeRequired,
         )
+    }
+
+    @Test
+    fun `syncForegroundInbox detects same-total category swap via unread breakdown and pops DM immediately on feature screens`() = runTest {
+        val unreadBody = AtomicReference("""{"success":true,"unreadCount":{"all":1,"reply":1,"at":0,"message":0}}""")
+        val dmBody = AtomicReference("""{"success":true,"msgArray":[]}""")
+        val replyBody = AtomicReference(
+            """
+            {
+              "success": true,
+              "data": [
+                {"id": 100, "viewed": 0, "post_id": 900, "title": "旧回复主题", "floor_id": 2, "commenter_id": 301, "commenter_name": "Peer301", "created_at": "2026-11-21T10:00:00Z"}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val dmCalls = AtomicInteger(0)
+
+        server.dispatcher = object : MockWebDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/" -> MockResponse().setResponseCode(200)
+                        .setBody(htmlWithConfig(uid = 101L, name = "Alice", unreadAll = 1))
+                    "/api/notification/unread-count" -> MockResponse().setResponseCode(200).setBody(unreadBody.get())
+                    "/api/notification/reply-to-me/list" -> MockResponse().setResponseCode(200).setBody(replyBody.get())
+                    "/api/notification/at-me/list" -> MockResponse().setResponseCode(200).setBody("""{"success":true,"data":[]}""")
+                    "/api/notification/message/list" -> {
+                        dmCalls.incrementAndGet()
+                        MockResponse().setResponseCode(200).setBody(dmBody.get())
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val popups = mutableListOf<InAppMessagePopup>()
+        val popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            inboxRepository.inAppPopupEvents.collect { popups += it }
+        }
+        try {
+            sessionRepository.refreshSession().getOrThrow()
+            inboxRepository.syncForegroundInbox().getOrThrow()
+            assertTrue("Baseline sync should not emit popups", popups.isEmpty())
+            val dmCallsAfterBaseline = dmCalls.get()
+
+            // Total stays all=1, but reply became 0 (read on web) and a new DM arrived (message=1).
+            // Only 15s elapsed (< 30s periodic DM timer), yet breakdown change must immediately sync DM!
+            unreadBody.set("""{"success":true,"unreadCount":{"all":1,"reply":0,"at":0,"message":1}}""")
+            dmBody.set(
+                """
+                {
+                  "success": true,
+                  "msgArray": [
+                    {"id": 501, "sender_id": 606, "sender_name": "SwapPeer", "receiver_id": 101, "receiver_name": "Alice", "content": "同总数切类私信弹窗", "is_markdown": false, "viewed": 0, "created_at": "2026-11-21T10:01:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            fakeClockMs.addAndGet(15_000L)
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+
+            assertEquals(dmCallsAfterBaseline + 1, dmCalls.get())
+            assertEquals(1, popups.size)
+            assertEquals(InAppMessageKind.DIRECT_MESSAGE, popups.single().kind)
+            assertEquals(501L, popups.single().itemId)
+            assertEquals("同总数切类私信弹窗", popups.single().previewText)
+        } finally {
+            popupJob.cancel()
+        }
+    }
+
+    @Test
+    fun `syncForegroundInbox on zero-count feature screen catches DM at 30s and sweeps replies at 90s`() = runTest {
+        val dmBody = AtomicReference("""{"success":true,"msgArray":[]}""")
+        val replyBody = AtomicReference("""{"success":true,"data":[]}""")
+
+        server.dispatcher = object : MockWebDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/" -> MockResponse().setResponseCode(200)
+                        .setBody(htmlWithConfig(uid = 101L, name = "Alice", unreadAll = 0))
+                    "/api/notification/unread-count" -> MockResponse().setResponseCode(200)
+                        .setBody("""{"success":true,"unreadCount":{"all":0,"reply":0,"at":0,"message":0}}""")
+                    "/api/notification/reply-to-me/list" -> MockResponse().setResponseCode(200).setBody(replyBody.get())
+                    "/api/notification/at-me/list" -> MockResponse().setResponseCode(200).setBody("""{"success":true,"data":[]}""")
+                    "/api/notification/message/list" -> MockResponse().setResponseCode(200).setBody(dmBody.get())
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val popups = mutableListOf<InAppMessagePopup>()
+        val popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            inboxRepository.inAppPopupEvents.collect { popups += it }
+        }
+        try {
+            sessionRepository.refreshSession().getOrThrow()
+            inboxRepository.syncForegroundInbox().getOrThrow()
+            assertTrue(popups.isEmpty())
+
+            // DM arrives while /unread-count remains 0 -> caught at 31s (PERIODIC_NONZERO_LIST_SYNC_MS = 30s)
+            dmBody.set(
+                """
+                {
+                  "success": true,
+                  "msgArray": [
+                    {"id": 601, "sender_id": 707, "sender_name": "FeatureDmPeer", "receiver_id": 101, "receiver_name": "Alice", "content": "功能页30秒私信", "is_markdown": false, "viewed": 0, "created_at": "2026-11-21T11:00:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            fakeClockMs.addAndGet(31_000L)
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+            assertEquals(1, popups.size)
+            assertEquals(InAppMessageKind.DIRECT_MESSAGE, popups[0].kind)
+            assertEquals(601L, popups[0].itemId)
+
+            // Reply arrives while /unread-count still lags at 0 -> caught once 90s elapsed since last full sync
+            replyBody.set(
+                """
+                {
+                  "success": true,
+                  "data": [
+                    {"id": 701, "viewed": 0, "post_id": 910, "title": "零计数补偿回复", "floor_id": 5, "commenter_id": 302, "commenter_name": "SweepUser", "created_at": "2026-11-21T11:02:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            fakeClockMs.addAndGet(60_000L) // 91s total since baseline full sync
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+            assertEquals(2, popups.size)
+            assertEquals(InAppMessageKind.REPLY, popups[1].kind)
+            assertEquals(701L, popups[1].itemId)
+        } finally {
+            popupJob.cancel()
+        }
+    }
+
+    @Test
+    fun `brief pause fetch and foreground TgCloud watermark write do not swallow pending foreground reply or DM popups`() = runTest {
+        val replyBody = AtomicReference(
+            """
+            {
+              "success": true,
+              "data": [
+                {"id": 10, "viewed": 1, "post_id": 800, "title": "基线回复", "floor_id": 1, "commenter_id": 301, "commenter_name": "Peer301", "created_at": "2026-11-21T09:00:00Z"}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val dmBody = AtomicReference(
+            """
+            {
+              "success": true,
+              "msgArray": [
+                {"id": 100, "sender_id": 606, "sender_name": "Peer606", "receiver_id": 101, "receiver_name": "Alice", "content": "基线私信", "is_markdown": false, "viewed": 1, "created_at": "2026-11-21T09:00:00Z"}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val unreadAll = AtomicInteger(0)
+
+        server.dispatcher = object : MockWebDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/" -> MockResponse().setResponseCode(200)
+                        .setBody(htmlWithConfig(uid = 101L, name = "Alice", unreadAll = unreadAll.get()))
+                    "/api/notification/unread-count" -> MockResponse().setResponseCode(200)
+                        .setBody("""{"success":true,"unreadCount":{"all":${unreadAll.get()}}}""")
+                    "/api/notification/reply-to-me/list" -> MockResponse().setResponseCode(200).setBody(replyBody.get())
+                    "/api/notification/at-me/list" -> MockResponse().setResponseCode(200).setBody("""{"success":true,"data":[]}""")
+                    "/api/notification/message/list" -> MockResponse().setResponseCode(200).setBody(dmBody.get())
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val popups = mutableListOf<InAppMessagePopup>()
+        var popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            inboxRepository.inAppPopupEvents.collect { popups += it }
+        }
+        try {
+            sessionRepository.refreshSession().getOrThrow()
+            inboxRepository.syncForegroundInbox().getOrThrow()
+            assertTrue(popups.isEmpty())
+
+            // Simulate brief ON_PAUSE (collector unsubscribed, NOT SuppressInAppPopupsElement)
+            popupJob.cancel()
+
+            // New reply #11 and new DM #101 arrive and get loaded while collector is momentarily paused
+            unreadAll.set(2)
+            replyBody.set(
+                """
+                {
+                  "success": true,
+                  "data": [
+                    {"id": 11, "viewed": 0, "post_id": 801, "title": "暂停期间回复", "floor_id": 3, "commenter_id": 302, "commenter_name": "Bob", "created_at": "2026-11-21T09:05:00Z"},
+                    {"id": 10, "viewed": 1, "post_id": 800, "title": "基线回复", "floor_id": 1, "commenter_id": 301, "commenter_name": "Peer301", "created_at": "2026-11-21T09:00:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            dmBody.set(
+                """
+                {
+                  "success": true,
+                  "msgArray": [
+                    {"id": 101, "sender_id": 606, "sender_name": "Peer606", "receiver_id": 101, "receiver_name": "Alice", "content": "暂停期间私信", "is_markdown": false, "viewed": 0, "created_at": "2026-11-21T09:05:00Z"},
+                    {"id": 100, "sender_id": 606, "sender_name": "Peer606", "receiver_id": 101, "receiver_name": "Alice", "content": "基线私信", "is_markdown": false, "viewed": 1, "created_at": "2026-11-21T09:00:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            inboxRepository.getNotifications(NotificationKind.REPLIES).getOrThrow()
+            inboxRepository.getMessageThreads().getOrThrow()
+            assertTrue(popups.isEmpty())
+
+            // Simulate TgCloudCoordinator foreground backfill advancing RadarWatermarkStore
+            watermarkStore.updateWatermarks {
+                it.copy(
+                    inboxAccountUid = 101L,
+                    lastNotifiedReplyId = 11L,
+                    dmInitialized = true,
+                    lastNotifiedDmMap = mapOf(606L to 101L),
+                )
+            }
+
+            // Collector reattaches (ON_RESUME) -> syncForegroundInbox must STILL flush both #11 and #101!
+            popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+                inboxRepository.inAppPopupEvents.collect { popups += it }
+            }
+            fakeClockMs.addAndGet(15_000L)
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+
+            assertEquals("Expected both reply #11 and DM #101 popups, got $popups", 2, popups.size)
+            assertTrue(popups.any { it.kind == InAppMessageKind.REPLY && it.itemId == 11L })
+            assertTrue(popups.any { it.kind == InAppMessageKind.DIRECT_MESSAGE && it.itemId == 101L })
+        } finally {
+            popupJob.cancel()
+        }
+    }
+
+    @Test
+    fun `empty suppressed background pass does not let later foreground watermark write swallow new reply while real background push deduplicates`() = runTest {
+        val replyBody = AtomicReference(
+            """
+            {
+              "success": true,
+              "data": [
+                {"id": 10, "viewed": 1, "post_id": 800, "title": "基线回复", "floor_id": 1, "commenter_id": 301, "commenter_name": "Peer301", "created_at": "2026-11-21T09:00:00Z"}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val unreadAll = AtomicInteger(0)
+
+        server.dispatcher = object : MockWebDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/" -> MockResponse().setResponseCode(200)
+                        .setBody(htmlWithConfig(uid = 101L, name = "Alice", unreadAll = unreadAll.get()))
+                    "/api/notification/unread-count" -> MockResponse().setResponseCode(200)
+                        .setBody("""{"success":true,"unreadCount":{"all":${unreadAll.get()}}}""")
+                    "/api/notification/reply-to-me/list" -> MockResponse().setResponseCode(200).setBody(replyBody.get())
+                    "/api/notification/at-me/list" -> MockResponse().setResponseCode(200).setBody("""{"success":true,"data":[]}""")
+                    "/api/notification/message/list" -> MockResponse().setResponseCode(200).setBody("""{"success":true,"msgArray":[]}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val popups = mutableListOf<InAppMessagePopup>()
+        val popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            inboxRepository.inAppPopupEvents.collect { popups += it }
+        }
+        try {
+            sessionRepository.refreshSession().getOrThrow()
+            inboxRepository.syncForegroundInbox().getOrThrow()
+            assertTrue(popups.isEmpty())
+
+            // 1. Background suppressed pass sees NO unseen unread items -> must NOT bump nonEmittingFetchGeneration
+            withContext(SuppressInAppPopupsElement) {
+                inboxRepository.getNotifications(NotificationKind.REPLIES).getOrThrow()
+            }
+
+            // Later in foreground, TgCloud writes reply watermark 20 and reply #20 arrives
+            watermarkStore.updateWatermarks { it.copy(inboxAccountUid = 101L, lastNotifiedReplyId = 20L) }
+            unreadAll.set(1)
+            replyBody.set(
+                """
+                {
+                  "success": true,
+                  "data": [
+                    {"id": 20, "viewed": 0, "post_id": 820, "title": "前台回复不应被空后台吞掉", "floor_id": 4, "commenter_id": 302, "commenter_name": "Bob", "created_at": "2026-11-21T09:10:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            fakeClockMs.addAndGet(15_000L)
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+            assertEquals(1, popups.size)
+            assertEquals(20L, popups.single().itemId)
+
+            // 2. Real background suppressed pass DOES observe unseen unread reply #25 and advances store to 25
+            unreadAll.set(2)
+            replyBody.set(
+                """
+                {
+                  "success": true,
+                  "data": [
+                    {"id": 25, "viewed": 0, "post_id": 825, "title": "后台已推系统通知", "floor_id": 6, "commenter_id": 303, "commenter_name": "Carol", "created_at": "2026-11-21T09:20:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            withContext(SuppressInAppPopupsElement) {
+                inboxRepository.getNotifications(NotificationKind.REPLIES).getOrThrow()
+            }
+            watermarkStore.updateWatermarks { it.copy(inboxAccountUid = 101L, lastNotifiedReplyId = 25L) }
+
+            // Returning to foreground must absorb watermark 25 and NOT duplicate-pop #25
+            fakeClockMs.addAndGet(15_000L)
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+            assertEquals(1, popups.size)
+        } finally {
+            popupJob.cancel()
+        }
+    }
+
+    @Test
+    fun `HTML challengeRequired does not block JSON inbox popups and inbox CF 403 enters backoff cleared on auth verification`() = runTest {
+        val unreadMode = AtomicReference("ok_0")
+        val replyBody = AtomicReference("""{"success":true,"data":[]}""")
+        val unreadCalls = AtomicInteger(0)
+
+        server.dispatcher = object : MockWebDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/" -> MockResponse().setResponseCode(200)
+                        .setBody(htmlWithConfig(uid = 101L, name = "Alice", unreadAll = 0))
+                    "/api/notification/unread-count" -> {
+                        unreadCalls.incrementAndGet()
+                        when (unreadMode.get()) {
+                            "cf403" -> MockResponse()
+                                .setResponseCode(403)
+                                .addHeader("cf-mitigated", "challenge")
+                                .setBody("<html><title>Just a moment...</title></html>")
+                            "ok_1" -> MockResponse().setResponseCode(200)
+                                .setBody("""{"success":true,"unreadCount":{"all":1,"reply":1}}""")
+                            "ok_2" -> MockResponse().setResponseCode(200)
+                                .setBody("""{"success":true,"unreadCount":{"all":2,"reply":2}}""")
+                            else -> MockResponse().setResponseCode(200)
+                                .setBody("""{"success":true,"unreadCount":{"all":0}}""")
+                        }
+                    }
+                    "/api/notification/reply-to-me/list" -> MockResponse().setResponseCode(200).setBody(replyBody.get())
+                    "/api/notification/at-me/list" -> MockResponse().setResponseCode(200).setBody("""{"success":true,"data":[]}""")
+                    "/api/notification/message/list" -> MockResponse().setResponseCode(200).setBody("""{"success":true,"msgArray":[]}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val popups = mutableListOf<InAppMessagePopup>()
+        val popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            inboxRepository.inAppPopupEvents.collect { popups += it }
+        }
+        try {
+            sessionRepository.refreshSession().getOrThrow()
+            inboxRepository.syncForegroundInbox().getOrThrow()
+
+            // HTML route hits CF challenge, but JSON /api/notification/* still succeeds -> must pop #301!
+            sessionRepository.reportChallengeRequired()
+            assertTrue(sessionRepository.challengeRequired.value)
+            unreadMode.set("ok_1")
+            replyBody.set(
+                """
+                {
+                  "success": true,
+                  "data": [
+                    {"id": 301, "viewed": 0, "post_id": 950, "title": "HTML遇盾但JSON正常", "floor_id": 2, "commenter_id": 401, "commenter_name": "Dave", "created_at": "2026-11-21T12:00:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            fakeClockMs.addAndGet(15_000L)
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+            assertEquals(1, popups.size)
+            assertEquals(301L, popups.single().itemId)
+
+            // Now JSON /api/notification/unread-count itself hits CF 403 -> enters 60s exponential CF backoff
+            unreadMode.set("cf403")
+            fakeClockMs.addAndGet(15_000L)
+            val cfResult = inboxRepository.syncForegroundInbox(forceListSync = false)
+            assertTrue(cfResult.isFailure)
+            val callsAfterCf = unreadCalls.get()
+
+            // 20s later (inside 60s CF backoff), both normal and forceListSync calls skip cleanly
+            fakeClockMs.addAndGet(20_000L)
+            assertTrue(inboxRepository.syncForegroundInbox(forceListSync = false).isSuccess)
+            assertTrue(inboxRepository.syncForegroundInbox(forceListSync = true).isSuccess)
+            assertEquals(callsAfterCf, unreadCalls.get())
+
+            // User solves CF -> authVerifiedEpoch rotates -> CF backoff resets immediately without waiting 60s!
+            unreadMode.set("ok_2")
+            replyBody.set(
+                """
+                {
+                  "success": true,
+                  "data": [
+                    {"id": 302, "viewed": 0, "post_id": 951, "title": "过盾后立刻弹出", "floor_id": 3, "commenter_id": 402, "commenter_name": "Eve", "created_at": "2026-11-21T12:01:00Z"},
+                    {"id": 301, "viewed": 0, "post_id": 950, "title": "HTML遇盾但JSON正常", "floor_id": 2, "commenter_id": 401, "commenter_name": "Dave", "created_at": "2026-11-21T12:00:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            sessionRepository.onWebViewAuthCompleted().getOrThrow()
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+            assertTrue("Expected CF backoff reset after auth verification", unreadCalls.get() > callsAfterCf)
+            assertEquals("Expected reply #302 to pop immediately after CF verification", 2, popups.size)
+            assertEquals(302L, popups[1].itemId)
+        } finally {
+            popupJob.cancel()
+        }
     }
 }

@@ -688,11 +688,14 @@ class NodeSeekApiClient(
     // 7. Notifications & Direct Messages
     // =========================================================================
 
-    suspend fun getUnreadNotificationCount(): Int =
+    suspend fun getUnreadNotificationBreakdown(): UnreadNotificationCountResponseDto.UnreadCountObjectDto =
         executeJsonGet(
             path = "/api/notification/unread-count",
             responseSerializer = UnreadNotificationCountResponseDto.serializer(),
-        ).unreadCount.effectiveAll()
+        ).unreadCount
+
+    suspend fun getUnreadNotificationCount(): Int =
+        getUnreadNotificationBreakdown().effectiveAll()
 
     suspend fun listReplyNotifications(): NoticeListResponseDto =
         executeJsonGet("/api/notification/reply-to-me/list", NoticeListResponseDto.serializer())

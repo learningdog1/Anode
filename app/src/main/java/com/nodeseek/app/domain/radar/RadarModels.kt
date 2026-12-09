@@ -482,6 +482,15 @@ sealed interface NotificationTapTarget {
     data object OpenRadarAlerts : NotificationTapTarget
 
     data object OpenLiteSsh : NotificationTapTarget
+
+    data class OpenSeekMailOtp(
+        val mailId: Long = 0L,
+        val otpCode: String = "",
+    ) : NotificationTapTarget
+
+    data class OpenRestockMonitor(
+        val eventId: String = "",
+    ) : NotificationTapTarget
 }
 
 enum class InAppMessageKind {
@@ -489,6 +498,10 @@ enum class InAppMessageKind {
     MENTION,
     DIRECT_MESSAGE,
     SSH_BENCHMARK_COMPLETED,
+    RADAR_KEYWORD_HIT,
+    RADAR_TRACKED_REPLY,
+    SEEK_MAIL_OTP,
+    RESTOCK_AVAILABLE,
 }
 
 data class InAppMessagePopup(
@@ -507,6 +520,10 @@ data class InAppMessagePopup(
     val peerUid: Long = 0L,
     val peerName: String = "",
     val emittedAtEpochMillis: Long = System.currentTimeMillis(),
+    val alertDedupKey: String = "",
+    val otpCode: String = "",
+    val mailId: Long = 0L,
+    val restockEventId: String = "",
 )
 
 data class ResolvedTopicLocation(
@@ -628,23 +645,36 @@ object InboxTargetResolver {
     fun toTapTarget(popup: InAppMessagePopup): NotificationTapTarget? = when (popup.kind) {
         InAppMessageKind.REPLY,
         InAppMessageKind.MENTION,
+        InAppMessageKind.RADAR_KEYWORD_HIT,
+        InAppMessageKind.RADAR_TRACKED_REPLY,
         -> {
             if (popup.topicId <= 0L) {
-                null
+                if (popup.kind == InAppMessageKind.RADAR_KEYWORD_HIT ||
+                    popup.kind == InAppMessageKind.RADAR_TRACKED_REPLY
+                ) {
+                    NotificationTapTarget.OpenRadarAlerts
+                } else {
+                    null
+                }
             } else {
                 val notificationKind = when (popup.kind) {
                     InAppMessageKind.REPLY -> NotificationKind.REPLIES
                     InAppMessageKind.MENTION -> NotificationKind.MENTIONS
-                    InAppMessageKind.DIRECT_MESSAGE,
-                    InAppMessageKind.SSH_BENCHMARK_COMPLETED,
-                    -> null
+                    else -> null
+                }
+                val resolvedAlertDedupKey = when (popup.kind) {
+                    InAppMessageKind.RADAR_KEYWORD_HIT,
+                    InAppMessageKind.RADAR_TRACKED_REPLY,
+                    -> popup.alertDedupKey.ifBlank { popup.dedupKey }.takeIf { it.isNotBlank() }
+                    else -> null
                 }
                 NotificationTapTarget.OpenTopic(
                     topicId = popup.topicId,
                     initialFloor = popup.targetFloor.coerceAtLeast(0),
                     titleHint = popup.title,
+                    alertDedupKey = resolvedAlertDedupKey,
                     notificationKind = notificationKind,
-                    notificationId = popup.itemId,
+                    notificationId = if (notificationKind != null) popup.itemId else 0L,
                 )
             }
         }
@@ -662,6 +692,15 @@ object InboxTargetResolver {
         }
 
         InAppMessageKind.SSH_BENCHMARK_COMPLETED -> NotificationTapTarget.OpenLiteSsh
+
+        InAppMessageKind.SEEK_MAIL_OTP -> NotificationTapTarget.OpenSeekMailOtp(
+            mailId = popup.mailId.coerceAtLeast(0L),
+            otpCode = popup.otpCode.trim(),
+        )
+
+        InAppMessageKind.RESTOCK_AVAILABLE -> NotificationTapTarget.OpenRestockMonitor(
+            eventId = popup.restockEventId.trim(),
+        )
     }
 
     private fun normalizeCandidateUrl(rawUrl: String): String? {

@@ -19,6 +19,8 @@ import com.nodeseek.app.data.restock.RestockRepositoryImpl
 import com.nodeseek.app.data.restock.RestockWorkManagerGateway
 import com.nodeseek.app.data.restock.RestockWorkScheduler
 import com.nodeseek.app.data.restock.StockPageAnalyzer
+import com.nodeseek.app.domain.radar.InAppMessageKind
+import com.nodeseek.app.domain.radar.InAppMessagePopup
 import com.nodeseek.app.domain.restock.MerchantPanelType
 import com.nodeseek.app.domain.restock.RestockBackgroundPollOutcome
 import com.nodeseek.app.domain.restock.RestockEventRecord
@@ -27,12 +29,19 @@ import com.nodeseek.app.domain.restock.RestockMonitorSettings
 import com.nodeseek.app.domain.restock.RestockStockStatus
 import com.nodeseek.app.domain.restock.RestockWatchItem
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -553,5 +562,94 @@ class RestockMonitorControllerAndWorkerTest {
         assertTrue(gateway.cancelCalls.isEmpty())
         assertEquals(1, gateway.enqueueCalls.size)
         scheduler.stopObserving()
+    }
+
+    @Test
+    fun `foreground polling loop emits RESTOCK_AVAILABLE inAppPopupEvents while background pass and manual check emit none`() = runTest {
+        val inStockHtml = """
+            <html><body>
+              <div id="order-standard_cart">
+                <form id="frmConfigureProduct" action="cart.php?a=confproduct">
+                  <div class="product-info"><p class="product-title">Popup VPS</p></div>
+                  <select name="billingcycle"><option selected>$19.99 USD Annually</option></select>
+                  <button type="submit" id="btnCompleteProductConfig">Continue</button>
+                </form>
+              </div>
+            </body></html>
+        """.trimIndent()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(200).setBody(inStockHtml)
+        }
+
+        val url = server.url("/cart.php?a=add&pid=321").toString()
+        val armedWatch = RestockWatchItem(
+            id = "popup-watch-1",
+            title = "Foreground Watch",
+            rawUrl = url,
+            resolvedOrderUrl = url,
+            panelType = MerchantPanelType.WHMCS,
+            pollIntervalMinutes = 1,
+            stockStatus = RestockStockStatus.OUT_OF_STOCK,
+            alertWaveArmed = true,
+            lastCheckedEpochMillis = 0L,
+        )
+        repository.addOrUpdateWatch(armedWatch)
+        repository.updateSettings { it.copy(isMonitorEnabled = true, urgentNotificationsEnabled = true) }
+
+        val loopScheduler = TestCoroutineScheduler()
+        val loopScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(loopScheduler))
+        val controller = RestockMonitorControllerImpl(
+            repository = repository,
+            analyzer = analyzer,
+            notificationHelper = notificationSpy,
+            scope = loopScope,
+            clockMillis = { fakeClockMillis },
+            isUnmeteredNetwork = { true },
+        )
+
+        val emittedPopups = mutableListOf<InAppMessagePopup>()
+        val popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            controller.inAppPopupEvents.collect { emittedPopups += it }
+        }
+        try {
+            // 1. Background pass triggers OS notification, NOT in-app popup
+            val bgOutcome = controller.runBackgroundPollPass()
+            assertTrue(bgOutcome is RestockBackgroundPollOutcome.Completed)
+            assertEquals(1, notificationSpy.postedEvents.size)
+            assertTrue("Background pass must emit 0 in-app popups", emittedPopups.isEmpty())
+
+            // 2. Manual check (on RestockMonitorScreen) triggers OS notification, NOT in-app popup
+            fakeClockMillis += 60_000L
+            repository.addOrUpdateWatch(armedWatch)
+            controller.checkAllNow()
+            assertEquals(2, notificationSpy.postedEvents.size)
+            assertTrue("Manual check must emit 0 in-app popups", emittedPopups.isEmpty())
+
+            // 3. Foreground polling loop DOES emit RESTOCK_AVAILABLE in-app popup
+            fakeClockMillis += 60_000L
+            repository.addOrUpdateWatch(armedWatch)
+            controller.onForegroundChanged(true)
+            controller.start()
+            loopScheduler.runCurrent()
+            loopScheduler.advanceTimeBy(15_000L)
+            repeat(100) {
+                loopScheduler.runCurrent()
+                if (emittedPopups.isNotEmpty()) return@repeat
+                withContext(Dispatchers.Default) { delay(10L) }
+            }
+            controller.stop()
+
+            assertEquals("Expected 1 foreground restock in-app popup", 1, emittedPopups.size)
+            val popup = emittedPopups.single()
+            assertEquals(InAppMessageKind.RESTOCK_AVAILABLE, popup.kind)
+            assertEquals("Foreground Watch", popup.title)
+            assertTrue(popup.dedupKey.startsWith("restock:"))
+            assertTrue(popup.restockEventId.isNotBlank())
+        } finally {
+            controller.stop()
+            popupJob.cancel()
+            loopScope.cancel()
+        }
     }
 }

@@ -6,6 +6,8 @@ import android.net.NetworkCapabilities
 import com.nodeseek.app.domain.alerts.AlertForwarder
 import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
+import com.nodeseek.app.domain.radar.InAppMessageKind
+import com.nodeseek.app.domain.radar.InAppMessagePopup
 import com.nodeseek.app.domain.restock.CloudFlareSolverrMode
 import com.nodeseek.app.domain.restock.NoOpRemoteRestockExecutionPort
 import com.nodeseek.app.domain.restock.RemoteRestockExecutionPort
@@ -24,11 +26,15 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
@@ -85,6 +91,13 @@ class RestockMonitorControllerImpl(
 
     private val _runtimeStatus = MutableStateFlow(RestockRuntimeStatus())
     override val runtimeStatus: StateFlow<RestockRuntimeStatus> = _runtimeStatus.asStateFlow()
+
+    private val _inAppPopupEvents = MutableSharedFlow<InAppMessagePopup>(
+        replay = 0,
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    override val inAppPopupEvents: Flow<InAppMessagePopup> = _inAppPopupEvents.asSharedFlow()
 
     private val lifecycleLock = Any()
     private val pollMutex = Mutex()
@@ -406,6 +419,7 @@ class RestockMonitorControllerImpl(
                         inspectBatchLocked(
                             items = dueItems,
                             urgentNotificationsEnabled = latestSettings.urgentNotificationsEnabled,
+                            emitInAppPopups = true,
                         )
                     }
                 }
@@ -475,6 +489,7 @@ class RestockMonitorControllerImpl(
     private suspend fun inspectBatchLocked(
         items: List<RestockWatchItem>,
         urgentNotificationsEnabled: Boolean,
+        emitInAppPopups: Boolean = false,
     ): List<ItemCheckOutcome> {
         val ids = items.map { it.id }.toSet()
         _runtimeStatus.update {
@@ -521,6 +536,25 @@ class RestockMonitorControllerImpl(
                             )
                             if (event != null) {
                                 batchTriggeredEvents.add(event)
+                                if (emitInAppPopups) {
+                                    val pricePrefix = event.priceHint.trim().takeIf { it.isNotEmpty() }
+                                        ?.let { "$it · " }
+                                        .orEmpty()
+                                    val summary = "$pricePrefix${event.evidenceSummary.ifBlank { "检测到商品有货，点击查看补货动态" }}"
+                                    _inAppPopupEvents.tryEmit(
+                                        InAppMessagePopup(
+                                            dedupKey = "restock:${event.id}",
+                                            kind = InAppMessageKind.RESTOCK_AVAILABLE,
+                                            itemId = event.detectedAtEpochMillis,
+                                            senderUid = 0L,
+                                            senderName = event.panelType.displayName.ifBlank { "补货监控" },
+                                            title = event.watchTitle.ifBlank { "VPS 监控已补货" },
+                                            previewText = summary,
+                                            emittedAtEpochMillis = event.detectedAtEpochMillis,
+                                            restockEventId = event.id,
+                                        ),
+                                    )
+                                }
                                 if (urgentNotificationsEnabled &&
                                     individualNotifiedCount.incrementAndGet() <=
                                     RestockNotificationHelper.MAX_INDIVIDUAL_RESTOCK_NOTIFICATIONS

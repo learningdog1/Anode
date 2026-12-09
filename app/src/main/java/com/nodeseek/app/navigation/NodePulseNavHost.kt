@@ -68,6 +68,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.movableContentOf
@@ -84,9 +85,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelStore
@@ -110,15 +113,18 @@ import com.nodeseek.app.di.DefaultAppContainer
 import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.activity.LuckyDrawSpec
 import com.nodeseek.app.domain.fleet.RestockAssetPrefill
+import com.nodeseek.app.domain.mail.OtpWatchState
 import com.nodeseek.app.domain.model.AppSettings
 import com.nodeseek.app.domain.model.FeedSort
 import com.nodeseek.app.domain.model.NotificationKind
 import com.nodeseek.app.domain.model.ThemeMode
 import com.nodeseek.app.domain.radar.InAppMessageKind
+import com.nodeseek.app.domain.radar.InAppMessagePopup
 import com.nodeseek.app.domain.radar.InboxTargetResolver
 import com.nodeseek.app.domain.radar.NotificationTapTarget
 import com.nodeseek.app.domain.radar.RadarPollingSettings
 import com.nodeseek.app.domain.ssh.LiteSshExecutor
+import com.nodeseek.app.notifications.CopyOtpBroadcastReceiver
 import com.nodeseek.app.ui.adaptive.AdaptivePostureTransition
 import com.nodeseek.app.ui.adaptive.DualPaneDestinationKind
 import com.nodeseek.app.ui.adaptive.LocalPulseAdaptiveLayout
@@ -137,7 +143,9 @@ import com.nodeseek.app.ui.components.PulseNavTab
 import com.nodeseek.app.ui.components.PulseSnackbarHost
 import com.nodeseek.app.ui.components.LocalAvatarCacheCoordinator
 import com.nodeseek.app.ui.components.WebViewSessionSheet
+import com.nodeseek.app.ui.components.isAccountScopedInAppPopup
 import com.nodeseek.app.ui.components.rememberInAppMessagePopupState
+import com.nodeseek.app.ui.components.resolveInAppPopupOverlayPaused
 import com.nodeseek.app.ui.activity.ActivityScreen
 import com.nodeseek.app.ui.activity.openActivityAppNotificationSettings
 import com.nodeseek.app.ui.activity.rememberActivityNotificationBinding
@@ -186,7 +194,7 @@ import kotlinx.coroutines.launch
 private const val SIGN_IN_URL = "https://www.nodeseek.com/signIn.html"
 private const val CHALLENGE_VERIFY_URL = "https://www.nodeseek.com/"
 private const val EDITED_TOPIC_REFRESH_KEY = "edited_topic_refresh"
-private const val FOREGROUND_UNREAD_POLL_INTERVAL_MS = 20_000L
+private const val FOREGROUND_UNREAD_POLL_INTERVAL_MS = 15_000L
 
 private data class WebViewAuthRequest(
     val url: String,
@@ -342,12 +350,34 @@ fun NodePulseNavHost(
         }
     }
     val latestActiveDmPeerUid by rememberUpdatedState(activeDmPeerUid)
-    val latestChallengeRequired by rememberUpdatedState(challengeRequired)
     val latestWebViewActive by rememberUpdatedState(activeWebViewRequest != null)
     val isOnLiteSshRoute = remember(currentBackStackEntry) {
         currentBackStackEntry?.destination?.hasRoute<LiteSshRoute>() == true
     }
     val latestIsOnLiteSshRoute by rememberUpdatedState(isOnLiteSshRoute)
+    val isOnSeekMailRoute = remember(currentBackStackEntry) {
+        currentBackStackEntry?.destination?.hasRoute<SeekMailRoute>() == true
+    }
+    val latestIsOnSeekMailRoute by rememberUpdatedState(isOnSeekMailRoute)
+    val isOnRestockMonitorRoute = remember(currentBackStackEntry) {
+        currentBackStackEntry?.destination?.hasRoute<RestockMonitorRoute>() == true
+    }
+    val latestIsOnRestockMonitorRoute by rememberUpdatedState(isOnRestockMonitorRoute)
+    val activeTopicId = remember(currentBackStackEntry, adaptiveLayout.isDualPane, selectedPaneTopic) {
+        val routeTopicId = currentBackStackEntry
+            ?.takeIf { it.destination.hasRoute<TopicDetailRoute>() }
+            ?.let { entry -> runCatching { entry.toRoute<TopicDetailRoute>().topicId }.getOrNull() }
+        routeTopicId ?: if (adaptiveLayout.isDualPane) selectedPaneTopic?.topicId else null
+    }
+    val latestActiveTopicId by rememberUpdatedState(activeTopicId)
+
+    val isHostWindowFocused = LocalWindowInfo.current.isWindowFocused
+    var hasObservedHostWindowFocus by remember { mutableStateOf(isHostWindowFocused) }
+    SideEffect {
+        if (isHostWindowFocused && !hasObservedHostWindowFocus) {
+            hasObservedHostWindowFocus = true
+        }
+    }
 
     LaunchedEffect(container) {
         container.sshSessionManager.attachFleetIntegration(
@@ -356,6 +386,60 @@ fun NodePulseNavHost(
         container.sshSessionManager.completionPopupEvents.collect { popup ->
             if (!latestIsOnLiteSshRoute) {
                 inAppPopupState.enqueue(popup)
+            }
+        }
+    }
+
+    var lastEmittedOtpPopupKey by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(lifecycleOwner, container) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            launch {
+                container.radarMonitorController.inAppPopupEvents.collect { popup ->
+                    val suppressedByActiveTopic = popup.kind == InAppMessageKind.RADAR_TRACKED_REPLY &&
+                        popup.topicId > 0L &&
+                        latestActiveTopicId == popup.topicId
+                    if (!suppressedByActiveTopic) {
+                        inAppPopupState.enqueue(popup)
+                    }
+                }
+            }
+            launch {
+                container.restockMonitorController.inAppPopupEvents.collect { popup ->
+                    if (!latestIsOnRestockMonitorRoute) {
+                        inAppPopupState.enqueue(popup)
+                    }
+                }
+            }
+            launch {
+                container.seekMailOtpWatcher.state.collect { otpState ->
+                    if (otpState is OtpWatchState.Found) {
+                        val otpKey = "otp:${otpState.mailId}:${otpState.code}:${otpState.foundAtMillis}"
+                        if (otpKey != lastEmittedOtpPopupKey) {
+                            lastEmittedOtpPopupKey = otpKey
+                            if (!latestIsOnSeekMailRoute) {
+                                val senderLabel = otpState.fromDisplay.trim().ifBlank { "Seek 邮箱" }
+                                val subjectSuffix = otpState.subject.trim()
+                                    .takeIf { it.isNotEmpty() }
+                                    ?.let { " · $it" }
+                                    .orEmpty()
+                                inAppPopupState.enqueue(
+                                    InAppMessagePopup(
+                                        dedupKey = otpKey,
+                                        kind = InAppMessageKind.SEEK_MAIL_OTP,
+                                        itemId = otpState.mailId,
+                                        senderUid = 0L,
+                                        senderName = senderLabel,
+                                        title = "验证码 ${otpState.code}",
+                                        previewText = "点击复制验证码 ${otpState.code}$subjectSuffix",
+                                        emittedAtEpochMillis = otpState.foundAtMillis,
+                                        otpCode = otpState.code,
+                                        mailId = otpState.mailId,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -382,9 +466,11 @@ fun NodePulseNavHost(
     // Cold-start background session fallback only when not immediately served by Explore's "/" fetch
     LaunchedEffect(container) {
         delay(1_500L)
+        val isOnExploreFeed = selectedTab == PulseNavTab.EXPLORE &&
+            navController.currentBackStackEntry?.destination?.hasRoute<ExploreRoute>() == true
         if (container.sessionRepository.sessionState.value == null &&
             !container.sessionRepository.challengeRequired.value &&
-            selectedTab != PulseNavTab.EXPLORE
+            !isOnExploreFeed
         ) {
             container.sessionRepository.refreshSession()
         }
@@ -411,7 +497,7 @@ fun NodePulseNavHost(
         }
     }
 
-    // Keep pending check-in dot, dual-pane selection & popup queue synchronized with active session
+    // Keep pending check-in dot, dual-pane selection & account-scoped popup queue synchronized with active session
     var lastObservedSessionUidForPane by rememberSaveable { mutableStateOf(session?.uid) }
     LaunchedEffect(session?.uid) {
         val currentUid = session?.uid
@@ -419,8 +505,8 @@ fun NodePulseNavHost(
             lastObservedSessionUidForPane = currentUid
             selectedPaneTopic = null
             isDetailPaneMaximized = false
+            inAppPopupState.removeWhere(::isAccountScopedInAppPopup)
         }
-        inAppPopupState.clear()
         val currentSession = session
         if (currentSession == null) {
             container.checkInRepository.clearCachedStatus()
@@ -480,7 +566,7 @@ fun NodePulseNavHost(
         }
     }
 
-    // Clear queued DM popups for a peer as soon as the user opens that peer's 1v1 chat screen
+    // Clear queued DM / feature popups once the user navigates directly to their destination screen
     LaunchedEffect(activeDmPeerUid) {
         val peer = activeDmPeerUid
         if (peer != null && peer > 0L) {
@@ -489,10 +575,30 @@ fun NodePulseNavHost(
             }
         }
     }
+    LaunchedEffect(activeTopicId) {
+        val topicId = activeTopicId
+        if (topicId != null && topicId > 0L) {
+            inAppPopupState.removeWhere {
+                it.kind == InAppMessageKind.RADAR_TRACKED_REPLY && it.topicId == topicId
+            }
+        }
+    }
+    LaunchedEffect(isOnSeekMailRoute) {
+        if (isOnSeekMailRoute) {
+            inAppPopupState.removeWhere { it.kind == InAppMessageKind.SEEK_MAIL_OTP }
+        }
+    }
+    LaunchedEffect(isOnRestockMonitorRoute) {
+        if (isOnRestockMonitorRoute) {
+            inAppPopupState.removeWhere { it.kind == InAppMessageKind.RESTOCK_AVAILABLE }
+        }
+    }
 
     // Foreground lightweight unread polling, piggyback wake, and in-app popup collection.
     // Scoped to RESUMED so pressing Home / locking screen immediately unsubscribes popups and
     // never consumes unread watermarks during onPause -> onStop background transitions.
+    // JSON `/api/notification/*` polling stays active even if HTML routes hit Cloudflare (`challengeRequired`),
+    // relying on InboxRepositoryImpl's dedicated inbox CF exponential backoff when `/api/notification/*` itself is blocked.
     LaunchedEffect(lifecycleOwner, container, session?.uid) {
         val currentUid = session?.uid ?: 0L
         if (currentUid <= 0L) return@LaunchedEffect
@@ -511,14 +617,14 @@ fun NodePulseNavHost(
             }
             launch {
                 container.inboxRepository.unreadIncreaseEvents.collect {
-                    if (!latestChallengeRequired && !latestWebViewActive) {
+                    if (!latestWebViewActive) {
                         container.inboxRepository.syncForegroundInbox(forceListSync = true)
                     }
                 }
             }
             delay(500L)
             while (isActive) {
-                if (!latestChallengeRequired && !latestWebViewActive) {
+                if (!latestWebViewActive) {
                     container.inboxRepository.syncForegroundInbox(forceListSync = false)
                 }
                 delay(FOREGROUND_UNREAD_POLL_INTERVAL_MS)
@@ -526,10 +632,19 @@ fun NodePulseNavHost(
         }
     }
 
-    // Re-arm challenge banner if challenge state clears and later triggers again
+    // Re-arm challenge banner if challenge state clears and trigger an immediate inbox sync once verified
+    var previousChallengeRequired by remember { mutableStateOf(challengeRequired) }
     LaunchedEffect(challengeRequired) {
+        val wasChallengeRequired = previousChallengeRequired
+        previousChallengeRequired = challengeRequired
         if (!challengeRequired) {
             challengeBannerDismissed = false
+            if (wasChallengeRequired &&
+                !latestWebViewActive &&
+                (container.sessionRepository.sessionState.value?.uid ?: 0L) > 0L
+            ) {
+                container.inboxRepository.syncForegroundInbox(forceListSync = false)
+            }
         }
     }
 
@@ -999,6 +1114,27 @@ fun NodePulseNavHost(
                 NotificationTapTarget.OpenLiteSsh -> {
                     isDetailPaneMaximized = false
                     openLiteSsh()
+                }
+
+                is NotificationTapTarget.OpenSeekMailOtp -> {
+                    isDetailPaneMaximized = false
+                    if (target.otpCode.isNotBlank()) {
+                        CopyOtpBroadcastReceiver.copyOtpToClipboard(context, target.otpCode)
+                        appScope.launch {
+                            rootSnackbarHostState.showSnackbar("已复制验证码：${target.otpCode}")
+                        }
+                    }
+                    openSeekMail(0L, target.mailId)
+                }
+
+                is NotificationTapTarget.OpenRestockMonitor -> {
+                    isDetailPaneMaximized = false
+                    if (target.eventId.isNotBlank()) {
+                        appScope.launch {
+                            container.restockRepository.markEventRead(target.eventId)
+                        }
+                    }
+                    openRestockMonitor("", "", 1)
                 }
             }
         }
@@ -2006,14 +2142,29 @@ fun NodePulseNavHost(
             )
         }
 
-        // Floating top in-app message popup overlay for newly arrived replies, @mentions, and DMs
+        // Floating top in-app message popup overlay for newly arrived replies, @mentions, DMs, and foreground alerts.
+        // Paused & held cleanly whenever any ModalBottomSheet, Dialog, WebView auth sheet, or system window
+        // takes focus above the Activity window so popups never silently expire behind a modal scrim.
+        val isPopupOverlayPaused = resolveInAppPopupOverlayPaused(
+            explicitPaused = activeWebViewRequest != null ||
+                pendingLuckyDrawSpec != null ||
+                (updateState.showUpdatePrompt && updateState.latestRelease != null),
+            hasObservedHostWindowFocus = hasObservedHostWindowFocus,
+            isHostWindowFocused = isHostWindowFocused,
+        )
         InAppMessagePopupOverlay(
             state = inAppPopupState,
-            paused = activeWebViewRequest != null,
+            paused = isPopupOverlayPaused,
             onPopupClick = { popup ->
                 inAppPopupState.removeCurrentAndMatching(popup)
                 when (val target = InboxTargetResolver.toTapTarget(popup)) {
                     is NotificationTapTarget.OpenTopic -> {
+                        val dedupKey = target.alertDedupKey
+                        if (!dedupKey.isNullOrBlank()) {
+                            appScope.launch {
+                                container.radarRepository.markAlertReadByDedupKey(dedupKey)
+                            }
+                        }
                         val nKind = target.notificationKind
                         val nId = target.notificationId
                         if (nKind != null && nId > 0L) {
@@ -2049,11 +2200,38 @@ fun NodePulseNavHost(
                         openLiteSsh()
                     }
 
-                    NotificationTapTarget.OpenRadarAlerts, null -> Unit
+                    NotificationTapTarget.OpenRadarAlerts -> {
+                        isDetailPaneMaximized = false
+                        openRadar(0)
+                    }
+
+                    is NotificationTapTarget.OpenSeekMailOtp -> {
+                        isDetailPaneMaximized = false
+                        if (target.otpCode.isNotBlank()) {
+                            CopyOtpBroadcastReceiver.copyOtpToClipboard(context, target.otpCode)
+                            appScope.launch {
+                                rootSnackbarHostState.showSnackbar("已复制验证码：${target.otpCode}")
+                            }
+                        }
+                        openSeekMail(0L, target.mailId)
+                    }
+
+                    is NotificationTapTarget.OpenRestockMonitor -> {
+                        isDetailPaneMaximized = false
+                        if (target.eventId.isNotBlank()) {
+                            appScope.launch {
+                                container.restockRepository.markEventRead(target.eventId)
+                            }
+                        }
+                        openRestockMonitor("", "", 1)
+                    }
+
+                    null -> Unit
                 }
             },
             modifier = Modifier
                 .align(Alignment.TopCenter)
+                .zIndex(100f)
                 .statusBarsPadding()
                 .padding(
                     start = 14.dp,

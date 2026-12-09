@@ -39,7 +39,11 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Mail
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Pin
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -152,6 +156,34 @@ class InAppMessagePopupState {
 fun rememberInAppMessagePopupState(): InAppMessagePopupState =
     remember { InAppMessagePopupState() }
 
+/**
+ * Resolves whether [InAppMessagePopupOverlay] should defer display and pause auto-dismiss
+ * because an explicit overlay (`WebViewSessionSheet`, `AppUpdateDialog`, `LuckyDrawSheet`)
+ * OR any modal `Dialog`/`ModalBottomSheet` window currently occludes the host Activity window.
+ *
+ * Guarded by [hasObservedHostWindowFocus] so headless Compose tests / previews where
+ * `LocalWindowInfo.current.isWindowFocused` never transitions to `true` still display popups.
+ */
+internal fun resolveInAppPopupOverlayPaused(
+    explicitPaused: Boolean,
+    hasObservedHostWindowFocus: Boolean,
+    isHostWindowFocused: Boolean,
+): Boolean = explicitPaused || (hasObservedHostWindowFocus && !isHostWindowFocused)
+
+internal fun isAccountScopedInAppPopup(popup: InAppMessagePopup): Boolean = when (popup.kind) {
+    InAppMessageKind.REPLY,
+    InAppMessageKind.MENTION,
+    InAppMessageKind.DIRECT_MESSAGE,
+    -> true
+
+    InAppMessageKind.SSH_BENCHMARK_COMPLETED,
+    InAppMessageKind.RADAR_KEYWORD_HIT,
+    InAppMessageKind.RADAR_TRACKED_REPLY,
+    InAppMessageKind.SEEK_MAIL_OTP,
+    InAppMessageKind.RESTOCK_AVAILABLE,
+    -> false
+}
+
 private data class PopupSemanticStyle(
     val accentColor: Color,
     val secondaryAccentColor: Color,
@@ -217,6 +249,50 @@ private fun rememberPopupSemanticStyle(
                 icon = Icons.Rounded.Terminal,
                 actionLabel = "看报告",
             )
+
+            InAppMessageKind.RADAR_KEYWORD_HIT -> PopupSemanticStyle(
+                accentColor = colorScheme.tertiary,
+                secondaryAccentColor = blendColor(colorScheme.tertiary, colorScheme.primary, 0.35f),
+                badgeContainerColor = colorScheme.tertiaryContainer,
+                badgeContentColor = colorScheme.onTertiaryContainer,
+                badgeBorderColor = colorScheme.tertiary.copy(alpha = borderAlpha),
+                badgeLabel = "关键词命中",
+                icon = Icons.Rounded.Radar,
+                actionLabel = "直达",
+            )
+
+            InAppMessageKind.RADAR_TRACKED_REPLY -> PopupSemanticStyle(
+                accentColor = colorScheme.primary,
+                secondaryAccentColor = blendColor(colorScheme.primary, colorScheme.tertiary, 0.35f),
+                badgeContainerColor = colorScheme.primaryContainer,
+                badgeContentColor = colorScheme.onPrimaryContainer,
+                badgeBorderColor = colorScheme.primary.copy(alpha = borderAlpha),
+                badgeLabel = "追更新回复",
+                icon = Icons.Rounded.Visibility,
+                actionLabel = "直达",
+            )
+
+            InAppMessageKind.SEEK_MAIL_OTP -> PopupSemanticStyle(
+                accentColor = techSpec.spineColor,
+                secondaryAccentColor = blendColor(techSpec.spineColor, colorScheme.primary, 0.32f),
+                badgeContainerColor = techSpec.containerColor,
+                badgeContentColor = techSpec.contentColor,
+                badgeBorderColor = techSpec.spineColor.copy(alpha = borderAlpha),
+                badgeLabel = "验证码",
+                icon = Icons.Rounded.Pin,
+                actionLabel = "复制查看",
+            )
+
+            InAppMessageKind.RESTOCK_AVAILABLE -> PopupSemanticStyle(
+                accentColor = if (isDark) ext.drumstickGoldEnd else ext.onDrumstickContainer,
+                secondaryAccentColor = ext.drumstickGoldStart,
+                badgeContainerColor = ext.drumstickContainer,
+                badgeContentColor = ext.onDrumstickContainer,
+                badgeBorderColor = ext.drumstickGoldEnd.copy(alpha = if (isDark) 0.44f else 0.30f),
+                badgeLabel = "监控补货",
+                icon = Icons.Rounded.NotificationsActive,
+                actionLabel = "去查看",
+            )
         }
     }
 }
@@ -235,13 +311,14 @@ fun InAppMessagePopupOverlay(
 ) {
     val currentPopup = state.currentPopup
     val queuedCount = state.queuedCount
+    val displayedPopup = if (paused) null else currentPopup
 
     Box(
         modifier = modifier.fillMaxWidth(),
         contentAlignment = Alignment.TopCenter,
     ) {
         AnimatedContent(
-            targetState = currentPopup,
+            targetState = displayedPopup,
             contentKey = { it?.dedupKey ?: "__empty__" },
             transitionSpec = {
                 val enter = slideInVertically(
@@ -487,6 +564,24 @@ private fun InAppMessagePopupCard(
 
             InAppMessageKind.SSH_BENCHMARK_COMPLETED ->
                 popup.previewText.takeIf { it.isNotBlank() } ?: "测机完成，点击返回测机界面查看报告"
+
+            InAppMessageKind.RADAR_KEYWORD_HIT ->
+                popup.previewText.takeIf { it.isNotBlank() } ?: "命中关键词监控规则，点击前往查看主题"
+
+            InAppMessageKind.RADAR_TRACKED_REPLY ->
+                popup.previewText.takeIf { it.isNotBlank() } ?: when {
+                    popup.targetFloor > 0 && popup.targetPage > 1 ->
+                        "追更帖子有新回复，点击直达第 ${popup.targetPage} 页 #${popup.targetFloor} 楼"
+                    popup.targetFloor > 0 ->
+                        "追更帖子有新回复，点击直达 #${popup.targetFloor} 楼"
+                    else -> "追更帖子有新回复，点击查看详情"
+                }
+
+            InAppMessageKind.SEEK_MAIL_OTP ->
+                popup.previewText.takeIf { it.isNotBlank() } ?: "收到新验证码邮件，点击复制并打开邮箱"
+
+            InAppMessageKind.RESTOCK_AVAILABLE ->
+                popup.previewText.takeIf { it.isNotBlank() } ?: "检测到监控目标有货，点击查看补货动态"
         }
     }
 
