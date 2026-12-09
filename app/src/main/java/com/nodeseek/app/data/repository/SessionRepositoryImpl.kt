@@ -97,6 +97,7 @@ class SessionRepositoryImpl(
     var embeddedCategoriesListener: ((List<CategoryDto>, Long) -> Unit)? = null
     var activeUidChangedListener: ((Long) -> Unit)? = null
     var onVerifiedCallback: (() -> Unit)? = null
+    var onAuthVerifiedListener: ((Long) -> Unit)? = null
     var onChallengeClearedOrAuthenticated: (() -> Unit)? = null
     var onSignedOutCallback: (() -> Unit)? = null
     var onSignedOutWithUidCallback: ((Long) -> Unit)? = null
@@ -110,6 +111,7 @@ class SessionRepositoryImpl(
 
     private fun bumpAuthVerifiedEpoch() {
         _authVerifiedEpoch.update { prev -> maxOf(prev + 1L, System.currentTimeMillis()) }
+        onAuthVerifiedListener?.invoke((_sessionState.value?.uid ?: 0L).coerceAtLeast(0L))
     }
 
     internal fun notifyAuthContextChanged() {

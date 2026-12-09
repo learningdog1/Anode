@@ -39,6 +39,7 @@ import com.nodeseek.app.data.mail.SeekMailRepositoryImpl
 import com.nodeseek.app.data.mail.VpsMailAutoIngestServiceImpl
 import java.io.File
 import com.nodeseek.app.data.netbench.NetBenchHistoryStore
+import com.nodeseek.app.data.network.AvatarCacheCoordinator
 import com.nodeseek.app.data.network.CoilHttpClientFactory
 import com.nodeseek.app.data.network.CsrfTokenStore
 import com.nodeseek.app.data.network.NodeSeekApiClient
@@ -195,6 +196,10 @@ class DefaultAppContainer(
         )
     }
 
+    override val avatarCacheCoordinator: AvatarCacheCoordinator by lazy {
+        AvatarCacheCoordinator()
+    }
+
     val sameOriginActionRunner: WebViewSameOriginActionRunner by lazy {
         WebViewSameOriginActionRunner(
             context = appContext,
@@ -253,11 +258,23 @@ class DefaultAppContainer(
             }
             sessionRepo.activeUidChangedListener = { uid ->
                 settingsRepository.onActiveAccountChanged(uid)
+                if (uid > 0L) {
+                    avatarCacheCoordinator.invalidateAvatarForUid(uid)
+                }
             }
-            settingsRepository.onActiveAccountChanged(sessionRepo.sessionState.value?.uid ?: 0L)
+            val initialUid = sessionRepo.sessionState.value?.uid ?: 0L
+            settingsRepository.onActiveAccountChanged(initialUid)
+            if (initialUid > 0L) {
+                avatarCacheCoordinator.invalidateAvatarForUid(initialUid)
+            }
             sessionRepo.onVerifiedCallback = {
                 sameOriginActionRunner.markVerifiedByUser()
                 forumRepositoryImpl.clearRssFallbackCache()
+            }
+            sessionRepo.onAuthVerifiedListener = { uid ->
+                if (uid > 0L) {
+                    avatarCacheCoordinator.invalidateAvatarForUid(uid)
+                }
             }
             sessionRepo.onChallengeClearedOrAuthenticated = {
                 forumRepositoryImpl.clearRssFallbackCache()
@@ -590,11 +607,15 @@ class DefaultAppContainer(
         radarWorkScheduler.onAppEnteredForeground()
         awayDigestRepository.onAppForegrounded()
         tgCloudCoordinatorImpl.onAppForegrounded()
+        avatarCacheCoordinator.onAppEnteredForeground(
+            activeUid = sessionRepository.sessionState.value?.uid,
+        )
     }
 
     fun onAppEnteredBackground() {
         appUpdateManager.onAppBackgrounded()
         awayDigestRepository.onAppBackgrounded()
+        avatarCacheCoordinator.onAppEnteredBackground()
         radarWorkScheduler.onAppEnteredBackgroundAsync(applicationScope) {
             runCatching { tgCloudSettingsStore.ensureLoaded() }
             runCatching { alertForwardingStore.ensureLoaded() }

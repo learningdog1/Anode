@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.nodeseek.app.data.local.BlockedUsersCache
+import com.nodeseek.app.data.network.AvatarCacheCoordinator
 import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.domain.digest.AwayDigestRepository
 import com.nodeseek.app.domain.digest.AwayDigestState
@@ -169,6 +170,7 @@ class ExploreViewModel(
     initialCategorySlug: String = "",
     private val awayDigestRepository: AwayDigestRepository = NoOpAwayDigestRepository,
     private val blockedUsersCache: BlockedUsersCache? = null,
+    private val avatarCacheCoordinator: AvatarCacheCoordinator? = null,
 ) : ViewModel() {
 
     private val _streamState = MutableStateFlow(
@@ -829,6 +831,10 @@ class ExploreViewModel(
     fun refresh(categorySlug: String = _streamState.value.selectedCategorySlug) {
         val normalized = categorySlug.trim()
         val sort = effectiveSortForCategory(normalized, _streamState.value.selectedSort)
+        avatarCacheCoordinator?.refreshStaleAvatars()
+        sessionRepository.sessionState.value?.uid?.takeIf { it > 0L }?.let { activeUid ->
+            avatarCacheCoordinator?.invalidateAvatarForUid(activeUid)
+        }
         loadFeed(key = FeedSliceKey(normalized, sort), reset = true, isPullRefresh = true)
     }
 
@@ -1420,6 +1426,7 @@ class ExploreViewModel(
                     initialCategorySlug = initialCategorySlug,
                     awayDigestRepository = container.awayDigestRepository,
                     blockedUsersCache = blockedUsersCache,
+                    avatarCacheCoordinator = runCatching { container.avatarCacheCoordinator }.getOrNull(),
                 )
             }
         }

@@ -379,6 +379,17 @@ class PulseHubViewModel(
             try {
                 container.sessionRepository.refreshSession()
                 val currentSession = container.sessionRepository.sessionState.value
+                val uidsToRefresh = buildSet {
+                    initialUid?.takeIf { it > 0L }?.let(::add)
+                    currentSession?.uid?.takeIf { it > 0L }?.let(::add)
+                    multiAccountManager.accountsFlow.value.forEach { slot ->
+                        if (slot.uid > 0L) add(slot.uid)
+                    }
+                }
+                if (uidsToRefresh.isNotEmpty()) {
+                    runCatching { container.avatarCacheCoordinator }.getOrNull()
+                        ?.invalidateAvatarsForUids(uidsToRefresh)
+                }
                 if (currentSession != null) {
                     val targetUid = currentSession.uid
                     val targetGen = if (targetUid == initialUid && telemetryGeneration == initialGen) {

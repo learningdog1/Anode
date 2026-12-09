@@ -735,6 +735,12 @@ class TopicDetailViewModel(
         appendNextPageJob?.cancel()
         prependPreviousPageJob?.cancel()
         pageWindowGeneration++
+        runCatching { container.avatarCacheCoordinator }.getOrNull()?.let { coordinator ->
+            coordinator.refreshStaleAvatars()
+            container.sessionRepository.sessionState.value?.uid?.takeIf { it > 0L }?.let { activeUid ->
+                coordinator.invalidateAvatarForUid(activeUid)
+            }
+        }
         val page = internalState.value.loadedStartPage.coerceAtLeast(1)
         internalState.update { state ->
             val retained = state.pagesCache[page]?.let { mapOf(page to it) } ?: emptyMap()

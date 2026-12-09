@@ -5,6 +5,7 @@ import com.nodeseek.app.data.fleet.DomainRdapClient
 import com.nodeseek.app.data.fleet.FleetWorkScheduler
 import com.nodeseek.app.data.fleet.JvmTlsCertificateInspector
 import com.nodeseek.app.data.netbench.NetBenchHistoryStore
+import com.nodeseek.app.data.network.AvatarCacheCoordinator
 import com.nodeseek.app.data.restock.FlareSolverrClient
 import com.nodeseek.app.data.restock.RemotePushOverrideStore
 import com.nodeseek.app.data.restock.RemoteRestockCoordinator
@@ -137,8 +138,14 @@ interface AppContainer {
         get() = NoOpWidgetSnapshotRepository
     val coilOkHttpClient: OkHttpClient
         get() = DefaultCoilOkHttpHolder.instance
+    val avatarCacheCoordinator: AvatarCacheCoordinator
+        get() = DefaultAvatarCacheCoordinatorHolder.instance
     val multiAccountManager: MultiAccountManager
         get() = NoOpMultiAccountManager
+}
+
+private object DefaultAvatarCacheCoordinatorHolder {
+    val instance: AvatarCacheCoordinator by lazy { AvatarCacheCoordinator() }
 }
 
 private object DefaultCoilOkHttpHolder {

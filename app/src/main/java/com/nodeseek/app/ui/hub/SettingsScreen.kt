@@ -829,6 +829,7 @@ class SettingsViewModel(
             }
             result
                 .onSuccess {
+                    runCatching { container.avatarCacheCoordinator }.getOrNull()?.invalidateAllAvatars()
                     _events.trySend("图片内存与磁盘缓存已清理")
                 }
                 .onFailure { error ->
@@ -839,6 +840,7 @@ class SettingsViewModel(
     }
 
     fun notifyImageCacheCleared() {
+        runCatching { container.avatarCacheCoordinator }.getOrNull()?.invalidateAllAvatars()
         _events.trySend("图片内存与磁盘缓存已清理")
     }
 

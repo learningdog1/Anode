@@ -149,7 +149,7 @@ class UserProfileViewModel(
     )
 
     init {
-        refresh()
+        refreshInternal(forceAvatarRevalidate = false)
         viewModelScope.launch {
             container.sessionRepository.sessionState
                 .map { it?.uid ?: 0L }
@@ -172,7 +172,7 @@ class UserProfileViewModel(
                             isLoadingConnections = false,
                         )
                     }
-                    refresh()
+                    refreshInternal(forceAvatarRevalidate = false)
                 }
         }
         viewModelScope.launch {
@@ -185,7 +185,7 @@ class UserProfileViewModel(
                         current.errorMessage != null ||
                         container.sessionRepository.sessionState.value?.uid == uid
                     ) {
-                        refresh()
+                        refreshInternal(forceAvatarRevalidate = false)
                     }
                 }
         }
@@ -221,7 +221,13 @@ class UserProfileViewModel(
         }
     }
 
-    fun refresh() {
+    fun refresh() = refreshInternal(forceAvatarRevalidate = true)
+
+    private fun refreshInternal(forceAvatarRevalidate: Boolean) {
+        if (forceAvatarRevalidate && uid > 0L) {
+            runCatching { container.avatarCacheCoordinator }.getOrNull()
+                ?.invalidateAvatarForUid(uid)
+        }
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             internalState.update {

@@ -11,13 +11,16 @@ import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.toBitmap
 import com.nodeseek.app.data.network.CoilHttpClientFactory
+import com.nodeseek.app.data.network.NodeSeekAvatarCachePolicy
 import com.nodeseek.app.data.network.NodeSeekUrlNormalizer
+import com.nodeseek.app.data.network.isHtmlChallengeContentType
 import com.nodeseek.app.ui.components.MdBlock
 import com.nodeseek.app.ui.components.MdInlineToken
 import com.nodeseek.app.ui.components.NodeSeekStickerCatalog
 import com.nodeseek.app.ui.components.normalizeMarkdownImageUrl
 import com.nodeseek.app.ui.components.parseNodeSeekMarkdownDocument
 import com.nodeseek.app.ui.components.tokenizeMarkdownInline
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -243,13 +246,32 @@ object TopicLongImageAssetFetcher {
         url: String,
         client: OkHttpClient,
     ): Bitmap? {
-        // 1. Check Coil 3 disk cache first
+        val isAvatar = NodeSeekAvatarCachePolicy.isNodeSeekAvatarUrl(url)
+        var staleAvatarDiskFallback: ByteArray? = null
+
+        // 1. Check Coil 3 disk cache first (respecting avatar freshness TTL so shared cards
+        //    do not freeze on stale avatars while still keeping offline fallback).
         val diskHit = runCatching {
             val loader = SingletonImageLoader.get(context)
             loader.diskCache?.openSnapshot(url)?.use { snapshot ->
-                val file = File(snapshot.data.toString())
-                if (file.isFile && file.length() in 1L..MAX_IMAGE_BYTES.toLong()) {
-                    file.readBytes()
+                val dataFile = File(snapshot.data.toString())
+                if (dataFile.isFile && dataFile.length() in 1L..MAX_IMAGE_BYTES.toLong()) {
+                    val bytes = dataFile.readBytes()
+                    if (isAvatar) {
+                        val metadataMtime = File(snapshot.metadata.toString()).lastModified()
+                            .takeIf { it > 0L } ?: dataFile.lastModified()
+                        val ageMillis = System.currentTimeMillis() - metadataMtime
+                        val isFresh = metadataMtime > 0L &&
+                            ageMillis in 0L until NodeSeekAvatarCachePolicy.DEFAULT_AVATAR_FRESHNESS_TTL_MILLIS
+                        if (isFresh) {
+                            bytes
+                        } else {
+                            staleAvatarDiskFallback = bytes
+                            null
+                        }
+                    } else {
+                        bytes
+                    }
                 } else {
                     null
                 }
@@ -257,27 +279,37 @@ object TopicLongImageAssetFetcher {
         }.getOrNull()
 
         val rawBytes = diskHit ?: run {
-            val parsed = url.toHttpUrlOrNull() ?: return null
+            val parsed = url.toHttpUrlOrNull() ?: return@run staleAvatarDiskFallback
             val req = Request.Builder()
                 .url(parsed)
                 .get()
                 .header("Referer", "${NodeSeekUrlNormalizer.ORIGIN}/")
                 .header("Accept", CoilHttpClientFactory.IMAGE_ACCEPT_HEADER)
                 .build()
-            client.newCall(req).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body ?: return null
-                if (body.contentLength() > MAX_IMAGE_BYTES) return null
-                val contentType = body.contentType()?.toString().orEmpty()
-                val loadedBytes = readBoundedBytes(body.byteStream(), MAX_IMAGE_BYTES) ?: return null
-                if (contentType.contains("svg", ignoreCase = true) ||
-                    url.substringBefore('?').endsWith(".svg", ignoreCase = true)
-                ) {
-                    return rasterizeSvgViaCoil(context, url)
+            val networkBytes = try {
+                client.newCall(req).execute().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    val body = response.body
+                    if (body.contentLength() > MAX_IMAGE_BYTES) return@use null
+                    val contentType = body.contentType()?.toString().orEmpty()
+                    if (isAvatar && isHtmlChallengeContentType(contentType)) {
+                        return@use null
+                    }
+                    val loadedBytes = readBoundedBytes(body.byteStream(), MAX_IMAGE_BYTES) ?: return@use null
+                    if (contentType.contains("svg", ignoreCase = true) ||
+                        url.substringBefore('?').endsWith(".svg", ignoreCase = true)
+                    ) {
+                        return rasterizeSvgViaCoil(context, url)
+                    }
+                    loadedBytes
                 }
-                loadedBytes
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
             }
-        }
+            networkBytes ?: staleAvatarDiskFallback
+        } ?: return null
 
         if (rawBytes.isEmpty()) return null
         val head = String(rawBytes, 0, minOf(rawBytes.size, 256), Charsets.UTF_8).trimStart()

@@ -135,6 +135,7 @@ import com.nodeseek.app.ui.components.InAppMessagePopupOverlay
 import com.nodeseek.app.ui.components.PulseBottomDockOverlay
 import com.nodeseek.app.ui.components.PulseNavTab
 import com.nodeseek.app.ui.components.PulseSnackbarHost
+import com.nodeseek.app.ui.components.LocalAvatarCacheCoordinator
 import com.nodeseek.app.ui.components.WebViewSessionSheet
 import com.nodeseek.app.ui.components.rememberInAppMessagePopupState
 import com.nodeseek.app.ui.activity.ActivityScreen
@@ -212,6 +213,7 @@ fun NodePulseRootShell(
 ) {
     CompositionLocalProvider(
         LocalAppContainer provides container,
+        LocalAvatarCacheCoordinator provides runCatching { container.avatarCacheCoordinator }.getOrNull(),
         LocalSellerTrustRepository provides container.sellerTrustRepository,
     ) {
         val settings by container.settingsRepository.settings.collectAsStateWithLifecycle(

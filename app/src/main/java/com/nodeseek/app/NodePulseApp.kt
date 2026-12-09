@@ -1,3 +1,5 @@
+@file:OptIn(coil3.annotation.ExperimentalCoilApi::class)
+
 package com.nodeseek.app
 
 import android.app.Activity
@@ -12,10 +14,15 @@ import coil3.disk.directory
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
 import coil3.memory.MemoryCache
-import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.network.ConnectivityChecker
+import coil3.network.DeDupeConcurrentRequestStrategy
+import coil3.network.NetworkFetcher
+import coil3.network.okhttp.asNetworkClient
 import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import com.nodeseek.app.data.activity.ActivityMonitorHost
+import com.nodeseek.app.data.network.AvatarRevalidationNetworkClient
+import com.nodeseek.app.data.network.NodeSeekAvatarCacheStrategy
 import com.nodeseek.app.data.overseas.OverseasPromoMonitorHost
 import com.nodeseek.app.data.radar.AppContainerHost
 import com.nodeseek.app.data.restock.RestockMonitorHost
@@ -109,8 +116,20 @@ class NodePulseApp :
         return ImageLoader.Builder(context)
             .components {
                 add(
-                    OkHttpNetworkFetcherFactory(
-                        callFactory = { container.coilOkHttpClient },
+                    NetworkFetcher.Factory(
+                        networkClient = {
+                            AvatarRevalidationNetworkClient(
+                                delegate = container.coilOkHttpClient.asNetworkClient(),
+                                coordinator = container.avatarCacheCoordinator,
+                            )
+                        },
+                        cacheStrategy = {
+                            NodeSeekAvatarCacheStrategy(
+                                coordinator = container.avatarCacheCoordinator,
+                            )
+                        },
+                        connectivityChecker = ::ConnectivityChecker,
+                        concurrentRequestStrategy = { DeDupeConcurrentRequestStrategy() },
                     ),
                 )
                 add(SvgDecoder.Factory())

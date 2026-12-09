@@ -37,16 +37,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.nodeseek.app.data.network.AvatarCacheCoordinator
+import com.nodeseek.app.data.network.NodeSeekAvatarCachePolicy
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseBrushes
 import com.nodeseek.app.ui.theme.pulsePressScale
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 private const val NODESEEK_ORIGIN = "https://www.nodeseek.com"
+private const val AVATAR_MEMORY_CACHE_EPOCH_EXTRA = "anode_avatar_epoch"
+private val ZERO_AVATAR_EPOCH_FLOW: StateFlow<Long> = MutableStateFlow(0L)
 
 val LocalPreviewAvatarResResolver = staticCompositionLocalOf<((String) -> Int?)?> { null }
+val LocalAvatarCacheCoordinator = staticCompositionLocalOf<AvatarCacheCoordinator?> { null }
 
 private data class MonogramTint(
     val lightStart: Color,
@@ -147,20 +157,54 @@ fun PulseAvatar(
 ) {
     val previewDrawableRes = LocalPreviewAvatarResResolver.current?.invoke(username)
     val resolvedUrl = remember(avatarUrl) { normalizeNodeSeekAssetUrl(avatarUrl) }
+    val avatarCoordinator = LocalAvatarCacheCoordinator.current
+    val avatarBucketKey = remember(resolvedUrl) {
+        NodeSeekAvatarCachePolicy.avatarCacheBucketKey(resolvedUrl)
+    }
+    val avatarEpochFlow = remember(avatarCoordinator, avatarBucketKey) {
+        if (avatarCoordinator != null && avatarBucketKey != null) {
+            avatarCoordinator.epochFlowForBucket(avatarBucketKey)
+        } else {
+            ZERO_AVATAR_EPOCH_FLOW
+        }
+    }
+    val initialAvatarEpoch = remember(avatarCoordinator, avatarBucketKey) {
+        if (avatarCoordinator != null && avatarBucketKey != null) {
+            avatarCoordinator.currentEpochForBucket(avatarBucketKey)
+        } else {
+            0L
+        }
+    }
+    val avatarCacheEpoch by avatarEpochFlow.collectAsStateWithLifecycle(initialValue = initialAvatarEpoch)
     val context = LocalContext.current
     val density = LocalDensity.current
     val isDark = NodePulseThemeTokens.isDark
     val sizePx = remember(size, density) { with(density) { size.roundToPx().coerceAtLeast(32) } }
-    val imageRequest = remember(context, resolvedUrl, sizePx) {
+    var imageLoadedSuccessfully by remember(resolvedUrl) { mutableStateOf(false) }
+    var lastSuccessMemoryCacheKey by remember(resolvedUrl) { mutableStateOf<MemoryCache.Key?>(null) }
+    val imageRequest = remember(context, resolvedUrl, sizePx, avatarBucketKey, avatarCacheEpoch) {
         resolvedUrl?.let { url ->
+            val previousKey = lastSuccessMemoryCacheKey
             ImageRequest.Builder(context)
                 .data(url)
                 .size(sizePx)
                 .crossfade(false)
+                .apply {
+                    if (avatarBucketKey != null) {
+                        diskCacheKey(url)
+                        memoryCacheKey(url)
+                        memoryCacheKeyExtra(AVATAR_MEMORY_CACHE_EPOCH_EXTRA, avatarCacheEpoch.toString())
+                        if (previousKey != null) {
+                            placeholderMemoryCacheKey(previousKey)
+                            error {
+                                SingletonImageLoader.get(context).memoryCache?.get(previousKey)?.image
+                            }
+                        }
+                    }
+                }
                 .build()
         }
     }
-    var imageLoadedSuccessfully by remember(resolvedUrl) { mutableStateOf(false) }
 
     val rankSpec = rankLevel?.let { NodePulseThemeTokens.rankSpec(it) }
     val ringBrush = if (rankSpec != null && ringWidth > 0.dp) {
@@ -272,8 +316,15 @@ fun PulseAvatar(
                         model = imageRequest,
                         contentDescription = "$username 头像",
                         contentScale = ContentScale.Crop,
-                        onSuccess = { imageLoadedSuccessfully = true },
-                        onError = { imageLoadedSuccessfully = false },
+                        onSuccess = { state ->
+                            imageLoadedSuccessfully = true
+                            lastSuccessMemoryCacheKey = state.result.memoryCacheKey
+                        },
+                        onError = { state ->
+                            if (state.painter == null) {
+                                imageLoadedSuccessfully = false
+                            }
+                        },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
