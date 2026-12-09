@@ -55,6 +55,8 @@ import com.nodeseek.app.domain.restock.RemoteRestockExecutionPort
 import com.nodeseek.app.domain.restock.RestockMonitorController
 import com.nodeseek.app.domain.restock.RestockRepository
 import com.nodeseek.app.domain.ssh.SshVaultRepository
+import com.nodeseek.app.domain.tgcloud.NoOpTgCloudCoordinator
+import com.nodeseek.app.domain.tgcloud.TgCloudCoordinatorContract
 import com.nodeseek.app.domain.trust.NoOpOfficialTradeRepository
 import com.nodeseek.app.domain.trust.OfficialTradeRepository
 import com.nodeseek.app.domain.trust.SellerTrustRepository
@@ -129,6 +131,8 @@ interface AppContainer {
         get() = NoOpTradeMarketReferenceRepository
     val alertForwarder: AlertForwarder
         get() = NoOpAlertForwarder
+    val tgCloudCoordinator: TgCloudCoordinatorContract
+        get() = NoOpTgCloudCoordinator
     val widgetSnapshotRepository: WidgetSnapshotRepository
         get() = NoOpWidgetSnapshotRepository
     val coilOkHttpClient: OkHttpClient
