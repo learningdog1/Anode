@@ -65,6 +65,7 @@ class AlertForwarderImpl(
     private val allowLoopbackTargets: Boolean = true,
     private val allowPrivateNetworkTargets: Boolean = true,
     private val dnsResolver: Dns = Dns.SYSTEM,
+    private val shouldSuppressCloudHostedEvent: (ForwardableAlertEvent) -> Boolean = { false },
 ) : AlertForwarder {
 
     internal val httpClient: OkHttpClient = createIsolatedHttpClient(
@@ -84,6 +85,9 @@ class AlertForwarderImpl(
     override suspend fun forward(event: ForwardableAlertEvent): List<ChannelDeliveryResult> {
         val config = runCatching { store.ensureLoaded() }.getOrElse { store.configFlow.value }
         if (!config.enabled) {
+            return emptyList()
+        }
+        if (shouldSuppressCloudHostedEvent(event)) {
             return emptyList()
         }
         val includeTelegram = config.telegram.acceptsEvent(event, config.enabledEvents)

@@ -9,8 +9,17 @@ interface AlertForwarder {
 
     suspend fun updateConfig(transform: (AlertForwardingConfig) -> AlertForwardingConfig)
 
+    /**
+     * Forwards a live [event] to configured external channels (Telegram Bot, Bark, Webhook).
+     *
+     * Implementations may skip local dispatch when the event's [ForwardableAlertEvent.telegramType]
+     * is currently hosted and healthy on the 24/7 VPS Telegram Cloud Monitor to avoid duplicate pushes.
+     */
     suspend fun forward(event: ForwardableAlertEvent): List<ChannelDeliveryResult>
 
+    /**
+     * Dispatches a manual test alert to enabled channels; never suppressed by cloud hosting.
+     */
     suspend fun sendTestAlert(): List<ChannelDeliveryResult>
 
     suspend fun verifyTelegramBot(

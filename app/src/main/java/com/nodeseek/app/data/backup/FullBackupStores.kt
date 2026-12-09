@@ -4,6 +4,7 @@ import com.nodeseek.app.data.activity.ActivityPreferencesStore
 import com.nodeseek.app.data.alerts.AlertForwardingStore
 import com.nodeseek.app.data.netbench.NetBenchHistoryStore
 import com.nodeseek.app.data.overseas.OverseasPromoPreferencesStore
+import com.nodeseek.app.data.tgcloud.TgCloudSettingsStore
 import com.nodeseek.app.data.valuation.ExchangeRateRepository
 import com.nodeseek.app.domain.baseline.BenchmarkBaselineRepository
 import com.nodeseek.app.domain.fleet.FleetRepository
@@ -34,4 +35,5 @@ data class FullBackupV2Stores(
     val exchangeRateRepository: ExchangeRateRepository? = null,
     val benchmarkBaselineRepository: BenchmarkBaselineRepository? = null,
     val alertForwardingStore: AlertForwardingStore? = null,
+    val tgCloudSettingsStore: TgCloudSettingsStore? = null,
 )
