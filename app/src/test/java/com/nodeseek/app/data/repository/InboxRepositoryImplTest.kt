@@ -1286,4 +1286,82 @@ class InboxRepositoryImplTest {
             popupJob.cancel()
         }
     }
+
+    @Test
+    fun `zero-count 90s safety full sync still arms when replies and mentions were preloaded before first syncForegroundInbox`() = runTest {
+        // Simulate normal relaunch where RadarWatermarkStore already holds persisted baselines (needsBaselineInit == false)
+        watermarkStore.updateWatermarks {
+            RadarWatermarks(
+                inboxAccountUid = 101L,
+                lastNotifiedReplyId = 50L,
+                lastNotifiedMentionId = 50L,
+                dmInitialized = true,
+                lastNotifiedDmMap = emptyMap(),
+            )
+        }
+
+        val replyBody = AtomicReference("""{"success":true,"data":[]}""")
+        val replyCalls = AtomicInteger(0)
+
+        server.dispatcher = object : MockWebDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/" -> MockResponse().setResponseCode(200)
+                        .setBody(htmlWithConfig(uid = 101L, name = "Alice", unreadAll = 0))
+                    "/api/notification/unread-count" -> MockResponse().setResponseCode(200)
+                        .setBody("""{"success":true,"unreadCount":{"all":0,"reply":0,"at":0,"message":0}}""")
+                    "/api/notification/reply-to-me/list" -> {
+                        replyCalls.incrementAndGet()
+                        MockResponse().setResponseCode(200).setBody(replyBody.get())
+                    }
+                    "/api/notification/at-me/list" -> MockResponse().setResponseCode(200)
+                        .setBody("""{"success":true,"data":[]}""")
+                    "/api/notification/message/list" -> MockResponse().setResponseCode(200)
+                        .setBody("""{"success":true,"msgArray":[]}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val popups = mutableListOf<InAppMessagePopup>()
+        val popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            inboxRepository.inAppPopupEvents.collect { popups += it }
+        }
+        try {
+            sessionRepository.refreshSession().getOrThrow()
+
+            // Preload replies & mentions directly (e.g. InboxScreen / PulseRadarMonitor) BEFORE first syncForegroundInbox
+            inboxRepository.getNotifications(NotificationKind.REPLIES).getOrThrow()
+            inboxRepository.getNotifications(NotificationKind.MENTIONS).getOrThrow()
+            inboxRepository.getMessageThreads().getOrThrow()
+            val callsAfterPreload = replyCalls.get()
+            assertEquals(1, callsAfterPreload)
+
+            // First syncForegroundInbox at t=0 with unreadCount=0 should NOT redundantly refetch replies
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+            assertEquals(callsAfterPreload, replyCalls.get())
+            assertTrue(popups.isEmpty())
+
+            // New reply #51 arrives while /unread-count lags at 0 -> 91s later, 90s safety full sync MUST fire and pop #51!
+            replyBody.set(
+                """
+                {
+                  "success": true,
+                  "data": [
+                    {"id": 51, "viewed": 0, "post_id": 960, "title": "预加载后的90秒补偿回复", "floor_id": 2, "commenter_id": 405, "commenter_name": "Frank", "created_at": "2026-11-21T13:00:00Z"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+            fakeClockMs.addAndGet(91_000L)
+            inboxRepository.syncForegroundInbox(forceListSync = false).getOrThrow()
+
+            assertEquals("Expected 90s zero-count safety full sync to fetch replies", callsAfterPreload + 1, replyCalls.get())
+            assertEquals("Expected reply #51 popup to fire", 1, popups.size)
+            assertEquals(InAppMessageKind.REPLY, popups.single().kind)
+            assertEquals(51L, popups.single().itemId)
+        } finally {
+            popupJob.cancel()
+        }
+    }
 }

@@ -184,6 +184,26 @@ internal fun isAccountScopedInAppPopup(popup: InAppMessagePopup): Boolean = when
     -> false
 }
 
+/**
+ * Resolves the topic ID currently visible to the user for tracked-reply popup suppression.
+ *
+ * In dual-pane tablet/foldable layouts, `selectedPaneTopic` persists across tab switches and
+ * feature-route pushes (`FeatureHub`, `MyServers`, `LiteSsh`, `SeekMail`, `RestockMonitor`, etc.),
+ * so we only treat [selectedPaneTopicId] as active when the current destination is actually a
+ * dual-pane list host displaying the right detail pane.
+ */
+internal fun resolveVisibleActiveTopicId(
+    routeTopicId: Long?,
+    isDualPane: Boolean,
+    isDualPaneListHostVisible: Boolean,
+    selectedPaneTopicId: Long?,
+): Long? = routeTopicId?.takeIf { it > 0L }
+    ?: if (isDualPane && isDualPaneListHostVisible) {
+        selectedPaneTopicId?.takeIf { it > 0L }
+    } else {
+        null
+    }
+
 private data class PopupSemanticStyle(
     val accentColor: Color,
     val secondaryAccentColor: Color,

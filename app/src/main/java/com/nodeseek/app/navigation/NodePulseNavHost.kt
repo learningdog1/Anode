@@ -146,6 +146,7 @@ import com.nodeseek.app.ui.components.WebViewSessionSheet
 import com.nodeseek.app.ui.components.isAccountScopedInAppPopup
 import com.nodeseek.app.ui.components.rememberInAppMessagePopupState
 import com.nodeseek.app.ui.components.resolveInAppPopupOverlayPaused
+import com.nodeseek.app.ui.components.resolveVisibleActiveTopicId
 import com.nodeseek.app.ui.activity.ActivityScreen
 import com.nodeseek.app.ui.activity.openActivityAppNotificationSettings
 import com.nodeseek.app.ui.activity.rememberActivityNotificationBinding
@@ -363,11 +364,24 @@ fun NodePulseNavHost(
         currentBackStackEntry?.destination?.hasRoute<RestockMonitorRoute>() == true
     }
     val latestIsOnRestockMonitorRoute by rememberUpdatedState(isOnRestockMonitorRoute)
-    val activeTopicId = remember(currentBackStackEntry, adaptiveLayout.isDualPane, selectedPaneTopic) {
+    val activeTopicId = remember(
+        currentBackStackEntry,
+        selectedTab,
+        adaptiveLayout.isDualPane,
+        selectedPaneTopic,
+    ) {
         val routeTopicId = currentBackStackEntry
             ?.takeIf { it.destination.hasRoute<TopicDetailRoute>() }
             ?.let { entry -> runCatching { entry.toRoute<TopicDetailRoute>().topicId }.getOrNull() }
-        routeTopicId ?: if (adaptiveLayout.isDualPane) selectedPaneTopic?.topicId else null
+        resolveVisibleActiveTopicId(
+            routeTopicId = routeTopicId,
+            isDualPane = adaptiveLayout.isDualPane,
+            isDualPaneListHostVisible = resolveDestinationKind(
+                currentBackStackEntry,
+                selectedTab,
+            ).isDualPaneListHost(),
+            selectedPaneTopicId = selectedPaneTopic?.topicId,
+        )
     }
     val latestActiveTopicId by rememberUpdatedState(activeTopicId)
 

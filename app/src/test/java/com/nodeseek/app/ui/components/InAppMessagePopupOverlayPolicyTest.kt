@@ -6,6 +6,8 @@ import com.nodeseek.app.domain.radar.InAppMessagePopup
 import com.nodeseek.app.domain.radar.InboxTargetResolver
 import com.nodeseek.app.domain.radar.NotificationTapTarget
 import com.nodeseek.app.notifications.PulseNotificationDispatcher
+import com.nodeseek.app.ui.adaptive.DualPaneDestinationKind
+import com.nodeseek.app.ui.adaptive.isDualPaneListHost
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -236,5 +238,68 @@ class InAppMessagePopupOverlayPolicyTest {
         assertEquals(NotificationKind.REPLIES, replyTarget.notificationKind)
         assertEquals(replyPopup.itemId, replyTarget.notificationId)
         assertNull(replyTarget.alertDedupKey)
+    }
+
+    @Test
+    fun `resolveVisibleActiveTopicId hides stale dual-pane topic when on feature tabs or pushed feature routes`() {
+        // Explicit TopicDetailRoute always wins regardless of dual-pane state
+        assertEquals(
+            888L,
+            resolveVisibleActiveTopicId(
+                routeTopicId = 888L,
+                isDualPane = true,
+                isDualPaneListHostVisible = false,
+                selectedPaneTopicId = 777L,
+            ),
+        )
+
+        // Dual-pane list hosts (Explore feed, Inbox, Pulse Radar, Search) actually display the right detail pane
+        assertEquals(
+            777L,
+            resolveVisibleActiveTopicId(
+                routeTopicId = null,
+                isDualPane = true,
+                isDualPaneListHostVisible = DualPaneDestinationKind.EXPLORE_FEED.isDualPaneListHost(),
+                selectedPaneTopicId = 777L,
+            ),
+        )
+        assertEquals(
+            777L,
+            resolveVisibleActiveTopicId(
+                routeTopicId = null,
+                isDualPane = true,
+                isDualPaneListHostVisible = DualPaneDestinationKind.INBOX.isDualPaneListHost(),
+                selectedPaneTopicId = 777L,
+            ),
+        )
+
+        // Switching to FeatureHub / PulseHub tab (EXPLORE_OTHER_TAB) or pushing MyServers/LiteSsh/SeekMail/Restock (OTHER)
+        // hides the right detail pane -> must NOT suppress tracked-reply popups for stale selectedPaneTopicId!
+        assertNull(
+            resolveVisibleActiveTopicId(
+                routeTopicId = null,
+                isDualPane = true,
+                isDualPaneListHostVisible = DualPaneDestinationKind.EXPLORE_OTHER_TAB.isDualPaneListHost(),
+                selectedPaneTopicId = 777L,
+            ),
+        )
+        assertNull(
+            resolveVisibleActiveTopicId(
+                routeTopicId = null,
+                isDualPane = true,
+                isDualPaneListHostVisible = DualPaneDestinationKind.OTHER.isDualPaneListHost(),
+                selectedPaneTopicId = 777L,
+            ),
+        )
+
+        // Compact phone layout ignores selectedPaneTopicId
+        assertNull(
+            resolveVisibleActiveTopicId(
+                routeTopicId = null,
+                isDualPane = false,
+                isDualPaneListHostVisible = DualPaneDestinationKind.EXPLORE_FEED.isDualPaneListHost(),
+                selectedPaneTopicId = 777L,
+            ),
+        )
     }
 }

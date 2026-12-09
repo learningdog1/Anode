@@ -529,6 +529,9 @@ class InboxRepositoryImpl(
                         return@runSessionDomainCatching
                     }
                     lastForegroundCheckMs = checkTime
+                    if (lastFullListSyncMs == 0L && repliesLedger.loaded && mentionsLedger.loaded) {
+                        lastFullListSyncMs = checkTime
+                    }
                     foregroundBackoffUntilMs = 0L
                     foregroundCfBackoffUntilMs = 0L
                     consecutiveForegroundCfFailures = 0
@@ -624,6 +627,9 @@ class InboxRepositoryImpl(
                 }
                 ledger.loaded = true
                 ledger.rawItems = raw
+                if (lastFullListSyncMs == 0L && repliesLedger.loaded && mentionsLedger.loaded) {
+                    lastFullListSyncMs = now
+                }
                 val resolvedEffective = ledger.effectiveItems(now)
                 if (suppressPopups &&
                     resolvedEffective.any { item ->
