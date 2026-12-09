@@ -1045,7 +1045,7 @@ class BackupManagerImpl(
             val proxyUrl = tgCloudDto.secrets.outboundProxyUrl.trim()
             if (proxyUrl.isNotEmpty() && !TgCloudSettingsStore.isValidOutboundProxyUrl(proxyUrl)) {
                 return Result.failure(
-                    IllegalArgumentException("备份文件包含无效的 Telegram 云托管出口代理地址：$proxyUrl"),
+                    IllegalArgumentException("备份文件包含无效的 Telegram 云托管出口代理地址（请使用 http/https/socks5/socks5h 格式）"),
                 )
             }
         }

@@ -712,9 +712,9 @@ class TgCloudCoordinatorTest {
                     TgCloudHitEvent(
                         id = "evt-overseas-1",
                         telegramType = TelegramNotificationType.OVERSEAS_PROMO,
-                        dedupKey = "let-offer-3",
+                        dedupKey = "let:a1b2c3d4e5f60708",
                         title = "Promo Deal",
-                        metadata = mapOf("offerId" to "let-offer-3"),
+                        targetUrl = "https://lowendtalk.com/discussion/223566/cheap-kvm-deal",
                         occurredAtEpochMillis = 4_999_600L,
                     ),
                     TgCloudHitEvent(
@@ -769,7 +769,7 @@ class TgCloudCoordinatorTest {
 
             // 4. OverseasPromoPreferencesStore & ActivityPreferencesStore baselines populated
             val seenOffers = harness.overseasPrefsStore.getSeenOfferIds()
-            assertTrue(seenOffers.containsAll(setOf("let-offer-1", "let-offer-2", "let-offer-3")))
+            assertTrue(seenOffers.containsAll(setOf("let-offer-1", "let-offer-2", "let:a1b2c3d4e5f60708", "223566")))
             assertTrue(harness.overseasPrefsStore.isBaselineInitialized())
 
             val seenActivities = harness.activityPrefsStore.getSeenActivityIds()
@@ -865,6 +865,108 @@ class TgCloudCoordinatorTest {
         assertEquals(TgCloudHealthState.UNCONFIGURED, harness.coordinator.stateFlow.value.settings.healthState)
         assertFalse(harness.coordinator.stateFlow.value.isDeploying)
     }
+
+    @Test
+    fun `pending auth or proxy retry during checkHealthNow clears stale PARTIAL_DEGRADED and strips disabled probe panel tokens`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            var fakeNow = 20_000_000L
+            val harness = TestHarness(
+                tempDir = tempDir,
+                dispatcher = dispatcher,
+                scope = backgroundScope,
+                clockMillis = { fakeNow },
+            )
+            val coord = harness.coordinator
+            harness.enableDefaultTelegramForwarding()
+
+            harness.fleetRepo.panelsFlow.value = listOf(
+                ProbePanelConfig(
+                    id = "panel-enabled",
+                    name = "Enabled Panel",
+                    baseUrl = "https://enabled.example.com",
+                    panelType = ProbePanelType.NEZHA_V1,
+                    apiToken = "enabled_live_token",
+                    enabled = true,
+                ),
+                ProbePanelConfig(
+                    id = "panel-disabled",
+                    name = "Disabled Panel",
+                    baseUrl = "https://disabled.example.com",
+                    panelType = ProbePanelType.NEZHA_V1,
+                    apiToken = "disabled_secret_token_MUST_NOT_LEAK",
+                    enabled = false,
+                ),
+            )
+
+            coord.start()
+            runCurrent()
+            assertTrue(coord.deployAndEnable(serverId = "vps-1").isSuccess)
+            runCurrent()
+
+            // Verify disabled probe panel's apiToken is stripped while enabled panel retains its token
+            val deployedPanels = harness.executionPort.deployedPayloads.single().probePanels
+            assertEquals("enabled_live_token", deployedPanels.first { it.id == "panel-enabled" }.apiToken)
+            assertEquals("", deployedPanels.first { it.id == "panel-disabled" }.apiToken)
+
+            // Daemon reports INBOX paused due to expired Cookie -> PARTIAL_DEGRADED
+            val preRetryDegradedHealth = TgCloudHealthCheckResult(
+                reachable = true,
+                daemonRunning = true,
+                keepAliveModeLabel = "systemd",
+                lastHeartbeatEpochMillis = fakeNow + 1_000L,
+                pulledSnapshot = TgCloudPulledSnapshot(
+                    daemonRunning = true,
+                    moduleSnapshots = mapOf(
+                        TgCloudModuleId.INBOX to TgCloudModuleRuntimeSnapshot(
+                            moduleId = TgCloudModuleId.INBOX,
+                            status = TgCloudModuleStatus.PAUSED_AUTH_EXPIRED,
+                            lastErrorMessage = "HTTP 401",
+                        ),
+                        TgCloudModuleId.RADAR_KEYWORD to TgCloudModuleRuntimeSnapshot(
+                            moduleId = TgCloudModuleId.RADAR_KEYWORD,
+                            status = TgCloudModuleStatus.HEALTHY,
+                        ),
+                    ),
+                ),
+            )
+            harness.executionPort.nextHealthResult = Result.success(preRetryDegradedHealth)
+            assertTrue(coord.checkHealthNow(force = true).isSuccess)
+            assertEquals(TgCloudHealthState.PARTIAL_DEGRADED, coord.stateFlow.value.settings.healthState)
+            assertFalse(coord.isTypeActivelyCloudHosted(TelegramNotificationType.FORUM_REPLY))
+
+            // User sets a fresh manual cookie + proxy, but the debounced push fails transiently (pendingRemoteSync = true)
+            harness.executionPort.nextPushResult = Result.failure(IOException("temporary ssh timeout"))
+            coord.updateSecrets {
+                TgCloudSecrets(
+                    manualCookieHeader = "session=fresh_cookie_for_retry",
+                    outboundProxyUrl = "socks5h://127.0.0.1:1080",
+                )
+            }
+            coord.updateSettings { it.copy(useManualCookieOverride = true) }
+            advanceTimeBy(3_000L)
+            runCurrent()
+            advanceUntilIdle()
+            assertEquals(1, harness.executionPort.pushedPayloads.size)
+            assertEquals(TgCloudHealthState.PARTIAL_DEGRADED, coord.stateFlow.value.settings.healthState)
+
+            // Next foreground health check retries the pending auth/proxy push (now succeeding) even though the
+            // pre-retry pulled snapshot still reported INBOX=PAUSED_AUTH_EXPIRED -> must clear stale PARTIAL_DEGRADED!
+            harness.executionPort.nextPushResult = Result.success(Unit)
+            fakeNow += 1_000L
+            val recoveredCheck = coord.checkHealthNow(force = false)
+            assertTrue(recoveredCheck.isSuccess)
+            assertEquals(2, harness.executionPort.pushedPayloads.size)
+            assertEquals("session=fresh_cookie_for_retry", harness.executionPort.pushedPayloads.last().nodeSeekAuth.resolvedCookieHeader())
+            assertEquals(TgCloudHealthState.HEALTHY, coord.stateFlow.value.settings.healthState)
+            assertEquals(
+                TgCloudModuleStatus.HEALTHY,
+                coord.stateFlow.value.moduleSnapshots[TgCloudModuleId.INBOX]?.status,
+            )
+            assertTrue(coord.isTypeActivelyCloudHosted(TelegramNotificationType.FORUM_REPLY))
+
+            coord.stop()
+        }
 
     // ────────────────────────────────────────────────────────────────────────
     // Test Harness & Fakes

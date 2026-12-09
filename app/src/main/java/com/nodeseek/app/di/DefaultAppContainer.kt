@@ -582,6 +582,7 @@ class DefaultAppContainer(
         awayDigestRepository.onAppBackgrounded()
         radarWorkScheduler.onAppEnteredBackgroundAsync(applicationScope) {
             runCatching { tgCloudSettingsStore.ensureLoaded() }
+            runCatching { alertForwardingStore.ensureLoaded() }
             val raw = runCatching { radarRepository.getPollingSettings() }
                 .getOrDefault(RadarPollingSettings())
             tgCloudCoordinatorImpl.effectiveRadarPollingSettingsForWorkManager(raw)
@@ -1009,6 +1010,7 @@ class DefaultAppContainer(
                 restockMonitorController.onForegroundChanged(false)
                 overseasPromoMonitorController.onForegroundChanged(false)
                 runCatching { tgCloudSettingsStore.ensureLoaded() }
+                runCatching { alertForwardingStore.ensureLoaded() }
                 runCatching { overseasPromoPreferencesStore.ensureLoaded() }
                 overseasPromoWorkScheduler.onAppEnteredBackground(
                     tgCloudCoordinatorImpl.effectiveOverseasPromoSettingsForWorkManager(

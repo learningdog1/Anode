@@ -1232,8 +1232,7 @@ class TgCloudCoordinator(
                             ?.maxOfOrNull { it.occurredAtEpochMillis }
                             ?: 0L
 
-                        val latestSnapshots = pulled?.moduleSnapshots ?: persisted.moduleSnapshots
-                        val degradedModules = latestSnapshots.values.filter { it.status.isDegraded }
+                        var latestSnapshots = pulled?.moduleSnapshots ?: persisted.moduleSnapshots
 
                         val needsScriptUpgrade = expectedScriptVersion != null &&
                             pulled != null &&
@@ -1241,13 +1240,41 @@ class TgCloudCoordinator(
 
                         var syncError: String? = null
                         if (pendingRemoteSync || needsScriptUpgrade) {
-                            val retryResult = syncConfigLocked(resetPausedModulesOnSuccess = false)
-                            if (retryResult.isFailure) {
+                            val currentAuth = resolveNodeSeekAuth(
+                                settings = settings,
+                                secrets = persisted.secrets,
+                            )
+                            val currentAuthAndProxy = AuthAndProxyFingerprint(
+                                useManualCookieOverride = settings.useManualCookieOverride,
+                                boundAccountUid = settings.boundAccountUid,
+                                cookieHeader = currentAuth.resolvedCookieHeader(),
+                                userAgent = currentAuth.userAgent,
+                                outboundProxyUrl = persisted.secrets.outboundProxyUrl.trim(),
+                            )
+                            val authOrProxyChanged = currentAuthAndProxy != lastSyncedAuthAndProxyFingerprint
+                            val retryResult = syncConfigLocked(
+                                resetPausedModulesOnSuccess = authOrProxyChanged,
+                            )
+                            if (retryResult.isSuccess && authOrProxyChanged) {
+                                latestSnapshots = latestSnapshots.mapValues { (_, snap) ->
+                                    if (snap.status.isDegraded) {
+                                        snap.copy(
+                                            status = TgCloudModuleStatus.HEALTHY,
+                                            consecutiveErrors = 0,
+                                            lastErrorMessage = null,
+                                        )
+                                    } else {
+                                        snap
+                                    }
+                                }
+                            } else if (retryResult.isFailure) {
                                 syncError = retryResult.exceptionOrNull()?.message?.trim()
                                     ?.takeIf { it.isNotEmpty() }
                                     ?: "远端配置同步失败"
                             }
                         }
+
+                        val degradedModules = latestSnapshots.values.filter { it.status.isDegraded }
 
                         val nextHealthState = if (degradedModules.isNotEmpty()) {
                             TgCloudHealthState.PARTIAL_DEGRADED
@@ -1412,6 +1439,12 @@ class TgCloudCoordinator(
 
                 TelegramNotificationType.OVERSEAS_PROMO -> {
                     event.metadata["offerId"]?.trim()?.takeIf { it.isNotEmpty() }?.let(overseasIdsFromEvents::add)
+                    LOWENDTALK_DISCUSSION_ID_REGEX.find(event.targetUrl)
+                        ?.groupValues
+                        ?.getOrNull(1)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let(overseasIdsFromEvents::add)
                     event.dedupKey.trim().takeIf { it.isNotEmpty() }?.let(overseasIdsFromEvents::add)
                     event.id.trim().takeIf { it.isNotEmpty() }?.let(overseasIdsFromEvents::add)
                 }
@@ -1709,7 +1742,7 @@ class TgCloudCoordinator(
                 name = panel.name,
                 baseUrl = panel.baseUrl,
                 panelType = panel.effectivePanelType.name,
-                apiToken = panel.apiToken.orEmpty(),
+                apiToken = if (panel.enabled) panel.apiToken.orEmpty() else "",
                 notifyOnOffline = panel.notifyOnOffline,
                 notifyOnRecovery = panel.notifyOnRecovery,
                 enabled = panel.enabled,
@@ -1863,7 +1896,7 @@ class TgCloudCoordinator(
                     name = panel.name,
                     baseUrl = panel.baseUrl,
                     panelType = panel.effectivePanelType.name,
-                    apiToken = panel.apiToken.orEmpty(),
+                    apiToken = if (panel.enabled) panel.apiToken.orEmpty() else "",
                     notifyOnOffline = panel.notifyOnOffline,
                     notifyOnRecovery = panel.notifyOnRecovery,
                     enabled = panel.enabled,
@@ -1961,6 +1994,7 @@ class TgCloudCoordinator(
     companion object {
         const val DEFAULT_SYNC_DEBOUNCE_MILLIS: Long = 2_500L
         const val DEFAULT_HEALTH_CHECK_THROTTLE_MILLIS: Long = 20L * 60_000L
+        private val LOWENDTALK_DISCUSSION_ID_REGEX = Regex("""/discussion/(\d+)""", RegexOption.IGNORE_CASE)
 
         internal fun resolveSelectedCloudTypes(
             pushConfig: AlertForwardingConfig,

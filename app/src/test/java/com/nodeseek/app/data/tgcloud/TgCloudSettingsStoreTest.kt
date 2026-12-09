@@ -303,6 +303,27 @@ class TgCloudSettingsStoreTest {
             val recovered = rollbackStore.ensureLoaded()
             assertEquals("original-vps", recovered.settings.hostedServerId)
             assertEquals("session=original_keep_me", recovered.secrets.manualCookieHeader)
+
+            // 5. Invalid proxy URL with credentials in v2 backup is rejected upfront without echoing userinfo!
+            val badProxyStore = TgCloudSettingsStore(
+                storeFile = File(tempDir, "bad_proxy_tgcloud.json"),
+                secretCipher = cipherA,
+                ioDispatcher = dispatcher,
+            )
+            badProxyStore.updateSecrets {
+                TgCloudSecrets(outboundProxyUrl = "ftp://admin:SUPER_SECRET_PROXY_PASS@10.0.0.1:21")
+            }
+            val badManager = createMinimalBackupManager(tgCloudSettingsStore = badProxyStore)
+            val badExport = badManager.exportEncryptedFullBackup(passphrase).getOrThrow()
+            val badRestore = managerB.restoreEncryptedFullBackup(
+                rawContent = badExport.rawEnvelopeJson,
+                passphrase = passphrase,
+                strategy = RestoreStrategy.OVERWRITE,
+            )
+            assertTrue(badRestore.isFailure)
+            val errMsg = badRestore.exceptionOrNull()?.message.orEmpty()
+            assertFalse("Error message leaked proxy credentials", errMsg.contains("SUPER_SECRET_PROXY_PASS"))
+            assertFalse("Error message echoed raw proxy URL", errMsg.contains("ftp://"))
         }
 
     private fun createMinimalBackupManager(
