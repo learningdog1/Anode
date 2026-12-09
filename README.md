@@ -32,7 +32,7 @@
 > 前往 [**GitHub Releases (`v3.1.0`)**](https://github.com/learningdog1/Anode/releases/latest) 下载已签名正式版 `Anode-v3.1.0-release.apk` 直接安装，后续支持在应用内检查与更新。
 
 - **包名与版本**：`com.nodeseek.app` · 当前正式版 `v3.1.0`（`versionCode = 33`）
-- **最新测试版**：[`v3.2.0-rc.2`](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.2)（`versionCode = 35`，Pre-release）— 抢先体验 **VPS 补货监控云端 7×24 秒级托管（支持直连 SSH 与哪吒 v1 / Komari 探针终端免密一键部署）**，可前往 [GitHub Releases](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.2) 下载或在应用内开启「接收测试版更新」自动获取
+- **最新测试版**：[`v3.2.0-rc.3`](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.3)（`versionCode = 36`，Pre-release）— 抢先体验 **VPS 补货监控云端 7×24 秒级托管（支持直连 SSH 单会话复用、探针终端免密一键部署与双模回退，以及 Cloudflare HTTP 200 误判修复与云端守护进程自动热升级）**，可前往 [GitHub Releases](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.3) 下载或在应用内开启「接收测试版更新」自动获取
 - **系统要求**：Android 8.0+（`minSdk = 26`，`targetSdk = 36`），适配手机、平板与折叠屏双栏浏览
 
 ---
