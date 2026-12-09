@@ -1028,9 +1028,107 @@ def load_json_file(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+_ACTIVE_REDACT_SECRETS: List[str] = []
+_TG_BOT_TOKEN_URL_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]{8,}/")
+_PROXY_USERINFO_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
+
+
+def _collect_secret_values(
+    config: Optional[Dict[str, Any]] = None,
+    state: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    vals: Set[str] = set()
+    if isinstance(config, dict):
+        ch = config.get("pushChannels") if isinstance(config.get("pushChannels"), dict) else {}
+        tg = ch.get("telegram") if isinstance(ch.get("telegram"), dict) else {}
+        bark = ch.get("bark") if isinstance(ch.get("bark"), dict) else {}
+        wh = ch.get("webhook") if isinstance(ch.get("webhook"), dict) else {}
+        for s in (
+            tg.get("botToken"),
+            bark.get("deviceKey"),
+            wh.get("secretValue"),
+        ):
+            cs = str(s or "").strip()
+            if len(cs) >= 4:
+                vals.add(cs)
+        wh_hdrs = wh.get("customHeaders")
+        if isinstance(wh_hdrs, dict):
+            for hv in wh_hdrs.values():
+                cs = str(hv or "").strip()
+                if len(cs) >= 4:
+                    vals.add(cs)
+        otp = config.get("seekMailOtpConfig") if isinstance(config.get("seekMailOtpConfig"), dict) else {}
+        ok = str(otp.get("apiKey") or "").strip()
+        if len(ok) >= 4:
+            vals.add(ok)
+        auth = config.get("nodeSeekAuth") if isinstance(config.get("nodeSeekAuth"), dict) else {}
+        chdr = str(auth.get("cookieHeader") or "").strip()
+        if len(chdr) >= 4:
+            vals.add(chdr)
+            for cv in parse_cookie_header_str(chdr).values():
+                if len(cv) >= 4:
+                    vals.add(cv)
+        if isinstance(auth.get("cookies"), dict):
+            for cv in auth["cookies"].values():
+                cs = str(cv or "").strip()
+                if len(cs) >= 4:
+                    vals.add(cs)
+        for panel in (config.get("probePanels") or []):
+            if isinstance(panel, dict):
+                pt = str(panel.get("apiToken") or "").strip()
+                if len(pt) >= 4:
+                    vals.add(pt)
+        proxy = str(config.get("outboundProxyUrl") or "").strip()
+        if proxy:
+            try:
+                pu = urllib.parse.urlparse(proxy)
+                for ppart in (pu.username, pu.password):
+                    if ppart:
+                        for cand in (ppart, urllib.parse.unquote(ppart)):
+                            if len(cand) >= 4:
+                                vals.add(cand)
+            except Exception:
+                pass
+    if isinstance(state, dict):
+        rot = state.get("_rotatedNodeSeekCookies")
+        if isinstance(rot, dict):
+            for cv in rot.values():
+                cs = str(cv or "").strip()
+                if len(cs) >= 4:
+                    vals.add(cs)
+    return sorted(vals, key=len, reverse=True)
+
+
+def set_active_redaction_context(
+    config: Optional[Dict[str, Any]] = None,
+    state: Optional[Dict[str, Any]] = None,
+) -> None:
+    global _ACTIVE_REDACT_SECRETS
+    _ACTIVE_REDACT_SECRETS = _collect_secret_values(config, state)
+
+
+def redact_secrets(
+    text: Any,
+    config: Optional[Dict[str, Any]] = None,
+    state: Optional[Dict[str, Any]] = None,
+) -> str:
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _TG_BOT_TOKEN_URL_RE.sub("/bot[REDACTED]/", s)
+    s = _PROXY_USERINFO_RE.sub("://[REDACTED]@", s)
+    s = _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", s)
+    secrets = _collect_secret_values(config, state) if (config is not None or state is not None) else _ACTIVE_REDACT_SECRETS
+    for sec in secrets:
+        if sec and sec in s:
+            s = s.replace(sec, "[REDACTED]")
+    return s
+
+
 def log_line(base_dir: str, message: str) -> None:
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    line = "[%s] %s\n" % (ts, message)
+    line = "[%s] %s\n" % (ts, redact_secrets(message))
     log_path = os.path.join(base_dir, "daemon.log")
     try:
         if os.path.isfile(log_path) and os.path.getsize(log_path) > 2 * 1024 * 1024:
@@ -1362,6 +1460,7 @@ def compute_nodeseek_auth_fingerprint(config: Dict[str, Any]) -> str:
     payload = {
         "cookies": auth.get("cookies") if isinstance(auth.get("cookies"), dict) else {},
         "cookieHeader": str(auth.get("cookieHeader") or "").strip(),
+        "userAgent": str(auth.get("userAgent") or "").strip(),
         "boundUid": auth.get("boundUid"),
         "outboundProxyUrl": str(config.get("outboundProxyUrl") or "").strip(),
     }
@@ -1499,7 +1598,7 @@ def mark_module_error_backoff(state: Dict[str, Any], mod_id: str, reason: str) -
     m["lastCheckedEpochMillis"] = now
     m["totalChecksCount"] = int(m.get("totalChecksCount") or 0) + 1
     m["consecutiveErrors"] = int(m.get("consecutiveErrors") or 0) + 1
-    m["lastErrorMessage"] = str(reason)[:240]
+    m["lastErrorMessage"] = redact_secrets(reason)[:240]
 
 
 def trip_module_circuit_breaker(
@@ -1511,12 +1610,13 @@ def trip_module_circuit_breaker(
     reason: str,
 ) -> None:
     now = now_millis()
+    safe_reason = redact_secrets(reason, config, state)[:240]
     m = get_module_state(state, mod_id)
     m["status"] = pause_status
     m["lastCheckedEpochMillis"] = now
     m["totalChecksCount"] = int(m.get("totalChecksCount") or 0) + 1
     m["consecutiveErrors"] = int(m.get("consecutiveErrors") or 0) + 1
-    m["lastErrorMessage"] = str(reason)[:240]
+    m["lastErrorMessage"] = safe_reason
     if not m.get("_pauseAlertSent"):
         m["_pauseAlertSent"] = True
         mod_label = MODULE_DISPLAY_NAMES.get(mod_id, mod_id)
@@ -1529,7 +1629,7 @@ def trip_module_circuit_breaker(
                 "原因：%s\n"
                 "说明：公开 RSS 雷达、探针、续费与海外情报等其余模块仍继续 7×24 运行。\n"
                 "处理：请在 Anode App 重新登录或更新手动 Cookie 并同步配置即可恢复。"
-            ) % (alias, mod_label, reason)
+            ) % (alias, mod_label, safe_reason)
         else:
             title = "🛡️ 云端节点触发安全验证已暂停（%s）" % mod_label
             msg = (
@@ -1538,7 +1638,7 @@ def trip_module_circuit_breaker(
                 "原因：%s\n"
                 "说明：本守护进程严格遵循合规策略，不绕过站点安全验证。公开 RSS 雷达、探针、续费与海外情报等其余模块仍继续 7×24 运行。\n"
                 "建议：可在 Anode 中配置出口代理、切换托管 VPS，或由手机端自动兜底。"
-            ) % (alias, mod_label, reason)
+            ) % (alias, mod_label, safe_reason)
         dispatch_push_all(
             config=config,
             event_key="tgcloud_circuit_breaker",
@@ -1546,9 +1646,9 @@ def trip_module_circuit_breaker(
             title=title,
             message=msg,
             target_url=None,
-            details={"moduleId": mod_id, "status": pause_status, "reason": reason},
+            details={"moduleId": mod_id, "status": pause_status, "reason": safe_reason},
         )
-        log_line(base_dir, "circuit breaker tripped for %s: %s (%s)" % (mod_id, pause_status, reason))
+        log_line(base_dir, "circuit breaker tripped for %s: %s (%s)" % (mod_id, pause_status, safe_reason))
 
 
 # ── Outbound Push Formatting & Dispatch (7x24 Immediate, Zero Quiet Hours) ───
@@ -1592,13 +1692,13 @@ def send_telegram_message(
             proxy_url=proxy_url,
         )
     except Exception as err:
-        return False, "Telegram 请求异常: %s" % str(err)[:120]
+        return False, "Telegram 请求异常: %s" % redact_secrets(err)[:120]
     if code != 200:
-        return False, "Telegram HTTP %d: %s" % (code, body[:120])
+        return False, "Telegram HTTP %d: %s" % (code, redact_secrets(body)[:120])
     try:
         parsed = json.loads(body)
         if parsed.get("ok") is False:
-            return False, "Telegram API 错误: %s" % str(parsed.get("description") or body[:120])
+            return False, "Telegram API 错误: %s" % redact_secrets(parsed.get("description") or body)[:120]
     except Exception:
         pass
     return True, "ok"
@@ -1639,9 +1739,9 @@ def send_bark_message(
             proxy_url=proxy_url,
         )
     except Exception as err:
-        return False, "Bark 请求异常: %s" % str(err)[:120]
+        return False, "Bark 请求异常: %s" % redact_secrets(err)[:120]
     if code != 200:
-        return False, "Bark HTTP %d: %s" % (code, body[:120])
+        return False, "Bark HTTP %d: %s" % (code, redact_secrets(body)[:120])
     return True, "ok"
 
 
@@ -1697,10 +1797,10 @@ def send_webhook_message(
             proxy_url=proxy_url,
         )
     except Exception as err:
-        return False, "Webhook 请求异常: %s" % str(err)[:120]
+        return False, "Webhook 请求异常: %s" % redact_secrets(err)[:120]
     if 200 <= code < 300:
         return True, "ok"
-    return False, "Webhook HTTP %d: %s" % (code, body[:120])
+    return False, "Webhook HTTP %d: %s" % (code, redact_secrets(body)[:120])
 
 
 def dispatch_push_all(
@@ -1849,7 +1949,8 @@ def _nodeseek_api_get_json(
         proxy_url=str(config.get("outboundProxyUrl") or "").strip(),
         follow_redirects=False,
     )
-    apply_set_cookie_rotation(state, set_cookies)
+    if apply_set_cookie_rotation(state, set_cookies):
+        set_active_redaction_context(config, state)
     blocked = detect_nodeseek_block_or_auth(status, resp_hdrs, body, expect_temp_script=False)
     if blocked is not None:
         return None, blocked, None
@@ -2044,9 +2145,31 @@ def run_module_inbox(base_dir: str, config: Dict[str, Any], state: Dict[str, Any
         if d_err is not None:
             mark_module_error_backoff(state, "INBOX", d_err)
             return
-        raw_dm = (d_json or {}).get("data")
+        d_obj = d_json if isinstance(d_json, dict) else {}
+        raw_dm = None
+        for dm_key in ("msgArray", "data", "messages"):
+            cand = d_obj.get(dm_key)
+            if isinstance(cand, list) and len(cand) > 0:
+                raw_dm = cand
+                break
         if raw_dm is None:
-            raw_dm = (d_json or {}).get("messages") or []
+            for dm_key in ("msgArray", "data", "messages"):
+                cand = d_obj.get(dm_key)
+                if isinstance(cand, list):
+                    raw_dm = cand
+                    break
+        if raw_dm is None:
+            raw_dm = []
+
+        def _is_system_dm(row: Dict[str, Any]) -> bool:
+            for flag_key in ("is_system", "isSystem", "sys", "system"):
+                if parse_bool_optional(row.get(flag_key)) is True:
+                    return True
+            sname = str(row.get("sender_name") or row.get("senderName") or "").strip().lower()
+            if sname in ("system", "sys", "系统", "系统消息", "系统通知", "官方通知", "通知中心"):
+                return True
+            return False
+
         dm_map = wm.setdefault("lastNotifiedDmIdByPeer", {})
         if not isinstance(dm_map, dict):
             dm_map = {}
@@ -2054,7 +2177,7 @@ def run_module_inbox(base_dir: str, config: Dict[str, Any], state: Dict[str, Any
         if isinstance(raw_dm, list):
             if not seeded and not dm_map:
                 for item in raw_dm:
-                    if not isinstance(item, dict):
+                    if not isinstance(item, dict) or _is_system_dm(item):
                         continue
                     mid = parse_int_lenient(item.get("id") or item.get("msg_id") or item.get("message_id"), 0)
                     sid = parse_int_lenient(item.get("sender_id") or item.get("senderId") or item.get("from_id"), 0)
@@ -2065,7 +2188,7 @@ def run_module_inbox(base_dir: str, config: Dict[str, Any], state: Dict[str, Any
                         dm_map[pk] = max(parse_int_lenient(dm_map.get(pk), 0), mid)
             else:
                 sorted_dm = sorted(
-                    [x for x in raw_dm if isinstance(x, dict)],
+                    [x for x in raw_dm if isinstance(x, dict) and not _is_system_dm(x)],
                     key=lambda x: parse_int_lenient(x.get("id") or x.get("msg_id") or x.get("message_id"), 0),
                 )
                 for item in sorted_dm:
@@ -2490,7 +2613,8 @@ def _fetch_post_temp_script(
         proxy_url=str(config.get("outboundProxyUrl") or "").strip(),
         follow_redirects=False,
     )
-    apply_set_cookie_rotation(state, set_cookies)
+    if apply_set_cookie_rotation(state, set_cookies):
+        set_active_redaction_context(config, state)
     blocked = detect_nodeseek_block_or_auth(status, resp_hdrs, body, expect_temp_script=True)
     if blocked is not None:
         return None, blocked, None
@@ -3739,12 +3863,59 @@ def run_module_seek_mail_otp(base_dir: str, config: Dict[str, Any], state: Dict[
     )
     max_seen = last_mail_id
     hits = 0
+    detail_backoff_reason: Optional[str] = None
+    proxy_url = str(config.get("outboundProxyUrl") or "").strip()
+    auth_hdrs = {
+        "Accept": "application/json",
+        "Cache-Control": "no-cache",
+        "Authorization": "Bearer " + api_key,
+    }
     for m in new_mails:
         mid = parse_int_lenient(m.get("id"), 0)
-        max_seen = max(max_seen, mid)
         subj = str(m.get("subject") or "")
-        body_txt = str(m.get("bodyText") or "") or strip_html_to_text(str(m.get("bodyHtml") or ""), 2000)
+        raw_body_text = str(m.get("bodyText") or "").strip()
+        raw_body_html = str(m.get("bodyHtml") or "").strip()
+        body_txt = raw_body_text or strip_html_to_text(raw_body_html, 2000) or str(m.get("snippet") or "")
         code = resolve_verification_code(m.get("verificationCode"), subj, body_txt)
+        if not code and not raw_body_text and not raw_body_html and mid > 0:
+            try:
+                d_status, d_hdrs, _, d_body = http_request(
+                    url="%s/mails/%d" % (base, mid),
+                    method="GET",
+                    headers=auth_hdrs,
+                    timeout=DEFAULT_HTTP_TIMEOUT,
+                    proxy_url=proxy_url,
+                    follow_redirects=False,
+                )
+            except Exception as err:
+                detail_backoff_reason = redact_secrets(err, config, state)[:160]
+                break
+            if d_status == 429:
+                retry_after = parse_int_lenient(d_hdrs.get("retry-after"), 60)
+                state["_seekMail429Until"] = time.time() + max(15, min(600, retry_after))
+                detail_backoff_reason = "SeekMail 详情接口 HTTP 429 限流退避 %ds" % retry_after
+                break
+            if d_status == 200:
+                try:
+                    d_parsed = json.loads(d_body)
+                    d_data = d_parsed.get("data") if isinstance(d_parsed, dict) else None
+                    d_mail = (
+                        d_data.get("mail")
+                        if isinstance(d_data, dict) and isinstance(d_data.get("mail"), dict)
+                        else (d_data if isinstance(d_data, dict) else {})
+                    )
+                    d_subj = str(d_mail.get("subject") or subj)
+                    d_body_txt = str(d_mail.get("bodyText") or "").strip() or strip_html_to_text(
+                        str(d_mail.get("bodyHtml") or ""), 2000
+                    )
+                    subj = d_subj
+                    code = resolve_verification_code(d_mail.get("verificationCode"), d_subj, d_body_txt)
+                except Exception:
+                    pass
+            elif d_status != 404:
+                detail_backoff_reason = "SeekMail 详情接口 HTTP %d" % d_status
+                break
+        max_seen = max(max_seen, mid)
         if not code:
             continue
         sender = str(m.get("fromAddress") or m.get("fromName") or "").strip()
@@ -3770,7 +3941,10 @@ def run_module_seek_mail_otp(base_dir: str, config: Dict[str, Any], state: Dict[
         hits += 1
 
     wm["lastSeekMailId"] = max_seen
-    mark_module_healthy(state, "SEEK_MAIL_OTP", hits_added=hits)
+    if detail_backoff_reason is not None:
+        mark_module_error_backoff(state, "SEEK_MAIL_OTP", detail_backoff_reason)
+    else:
+        mark_module_healthy(state, "SEEK_MAIL_OTP", hits_added=hits)
 
 
 # ── Interactive Telegram /status Command Responder (with 3x 409 Auto-Disable) ─
@@ -4104,6 +4278,7 @@ def run_once(base_dir: str, config_path: str) -> int:
     state_path = os.path.join(base_dir, "state.json")
     state = build_default_state(load_json_file(state_path))
     sync_nodeseek_cookies_from_config(config, state)
+    set_active_redaction_context(config, state)
     merge_initial_watermarks(config, state)
     selected_types = {str(x).strip().upper() for x in (config.get("selectedTelegramTypes") or []) if str(x).strip()}
     rss_cache: Dict[str, Any] = {}
@@ -4185,6 +4360,7 @@ def run_daemon(base_dir: str, config_path: str) -> int:
                     except OSError:
                         pass
                     sync_nodeseek_cookies_from_config(config, state)
+                    set_active_redaction_context(config, state)
                     merge_initial_watermarks(config, state)
                     if config.get("interactiveStatusCommandEnabled", True):
                         # Re-enable status command polling if config explicitly refreshed
@@ -4261,6 +4437,7 @@ def run_test_push(config_path: str) -> int:
     if config is None:
         sys.stdout.write("配置文件不存在或格式无效")
         return 1
+    set_active_redaction_context(config, None)
     alias = str(config.get("serverAlias") or "云端 VPS").strip()
     tier = str(config.get("pollingTier") or "standard").strip().lower()
     tier_label = TIER_LABELS.get(tier, tier)
@@ -4284,7 +4461,7 @@ def run_test_push(config_path: str) -> int:
         sys.stdout.write("未启用任何推送通道（请先配置并开启 Telegram Bot）")
         return 1
     if errors:
-        sys.stdout.write("部分推送通道失败：" + "；".join(errors))
+        sys.stdout.write("部分推送通道失败：" + redact_secrets("；".join(errors), config))
         return 1
     sys.stdout.write("已成功向 %d 个推送通道发送测试消息" % attempted)
     return 0

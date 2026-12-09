@@ -88,7 +88,7 @@ class TgCloudGatewayExecutionAdapter(
     ): Result<Unit> =
         gateway.sendRemoteTestPush(
             serverId = serverId,
-            config = payload.toRemoteConfigDto(),
+            config = payload.toRemoteTestPushConfigDto(),
         )
 
     override suspend fun migrateHost(
@@ -106,6 +106,17 @@ class TgCloudGatewayExecutionAdapter(
         gateway.uninstallAndWipe(serverId)
 
     companion object {
+        internal fun TgCloudSyncPayload.toRemoteTestPushConfigDto(): TgCloudRemoteConfigDto =
+            TgCloudRemoteConfigDto(
+                schemaVersion = TgCloudRemoteConfigDto.CURRENT_SCHEMA_VERSION,
+                serverAlias = serverAlias.trim(),
+                pollingTier = pollingTier.wireName,
+                interactiveStatusCommandEnabled = false,
+                outboundProxyUrl = outboundProxyUrl.trim(),
+                selectedTelegramTypes = effectiveCloudTelegramTypes.map { it.name }.sorted(),
+                pushChannels = toRemotePushChannelsDto(pushChannels),
+            )
+
         internal fun TgCloudSyncPayload.toRemoteConfigDto(): TgCloudRemoteConfigDto {
             val cloudTypes = effectiveCloudTelegramTypes
             val activeModules = cloudTypes.mapNotNull { it.tgCloudModuleIdOrNull() }.toSet()

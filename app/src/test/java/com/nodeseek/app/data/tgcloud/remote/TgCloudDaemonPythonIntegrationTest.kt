@@ -349,13 +349,14 @@ class TgCloudDaemonPythonIntegrationTest {
                 }
                 path == "/api/notification/message/list" -> {
                     if (phase.get() == 1) {
-                        ex.respond(200, """{"success":true,"data":[{"id":30,"sender_id":2001,"sender_name":"dave","receiver_id":900,"content":"old","viewed":true}]}""")
+                        ex.respond(200, """{"success":true,"msgArray":[{"id":30,"sender_id":2001,"sender_name":"dave","receiver_id":900,"content":"old","viewed":true}]}""")
                     } else {
                         ex.respond(
                             200,
-                            """{"success":true,"data":[
+                            """{"success":true,"msgArray":[
                               {"id":31,"sender_id":900,"sender_name":"me","receiver_id":2001,"content":"self","viewed":false},
-                              {"id":32,"sender_id":2001,"sender_name":"dave","receiver_id":900,"content":"明盘多少","viewed":false}
+                              {"id":32,"sender_id":2001,"sender_name":"dave","receiver_id":900,"content":"明盘多少","viewed":false},
+                              {"id":33,"sender_id":1,"sender_name":"系统通知","receiver_id":900,"content":"系统广播","viewed":false,"is_system":true}
                             ]}""",
                         )
                     }
@@ -412,10 +413,11 @@ class TgCloudDaemonPythonIntegrationTest {
             // Pass 2: reply(777:5), mention(888:3, deduping 777:5), DM(32, skipping self 31) => 3 pushes + cookie rotated
             phase.set(2)
             assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
-            assertEquals("Expected 3 inbox pushes (reply + distinct mention + DM): $sentTelegram", 3, sentTelegram.size)
+            assertEquals("Expected 3 inbox pushes (reply + distinct mention + DM, skipping system DM): $sentTelegram", 3, sentTelegram.size)
             assertTrue(sentTelegram.any { it.contains("帖子新回复") && it.contains("777") })
             assertTrue(sentTelegram.any { it.contains("@提及通知") && it.contains("888") })
             assertTrue(sentTelegram.any { it.contains("新私信") && it.contains("明盘多少") })
+            assertFalse("System DM row (is_system=true) must be skipped", sentTelegram.any { it.contains("系统广播") })
 
             val stateAfterRotate = json.parseToJsonElement(File(workDir, "state.json").readText()).jsonObject
             assertEquals(
@@ -777,9 +779,21 @@ class TgCloudDaemonPythonIntegrationTest {
                     } else if (phase.get() == 1) {
                         ex.respond(200, """{"data":[{"id":10,"fromAddress":"old@svc.com","toAddress":"u@seek.li","subject":"Old code 111111","bodyText":"Your verification code is 111111"}]}""")
                     } else if (phase.get() == 2) {
-                        ex.respond(200, """{"data":[{"id":11,"fromAddress":"noreply@github.com","toAddress":"u@seek.li","subject":"Sign-in verification","bodyText":"您的登录验证码为 739204 ，5分钟内有效"}]}""")
+                        // Summary omits bodyText/bodyHtml -> daemon must fall back to GET /openapi/v1/mails/11
+                        ex.respond(200, """{"data":[{"id":11,"fromAddress":"noreply@github.com","toAddress":"u@seek.li","subject":"Sign-in verification"}]}""")
                     } else {
                         ex.respond(429, """{"error":"rate_limited"}""", extraHeaders = mapOf("Retry-After" to listOf("60")))
+                    }
+                }
+                path == "/seek/openapi/v1/mails/11" -> {
+                    val auth = ex.requestHeaders.getFirst("Authorization")
+                    if (auth != "Bearer seek_key_ok") {
+                        ex.respond(401, """{"error":"unauthorized"}""")
+                    } else {
+                        ex.respond(
+                            200,
+                            """{"data":{"mail":{"id":11,"subject":"Sign-in verification","bodyText":"您的登录验证码为 739204 ，5分钟内有效"}}}""",
+                        )
                     }
                 }
                 path.endsWith("/sendMessage") -> {
@@ -910,11 +924,72 @@ class TgCloudDaemonPythonIntegrationTest {
             assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
             assertEquals(1, sentTelegram.size)
 
-            // Pass 3: user pushes fresh cookie -> circuit breaker resets and INBOX recovers to HEALTHY!
+            // Pass 3: user updates userAgent alone -> circuit breaker resets cleanly too!
+            val serverAcceptUa = AtomicBoolean(false)
+            fun writeCfgWithUa(sessionVal: String, ua: String) {
+                cfgFile.writeText(
+                    """
+                    {
+                      "schemaVersion": 1,
+                      "serverAlias": "AuthTestVPS",
+                      "interactiveStatusCommandEnabled": false,
+                      "selectedTelegramTypes": ["FORUM_REPLY"],
+                      "pushChannels": {
+                        "telegram": { "enabled": true, "botToken": "123:TEST", "chatId": "999", "apiBaseUrl": "$base" }
+                      },
+                      "nodeSeekAuth": { "cookies": {"session": "$sessionVal"}, "userAgent": "$ua" }
+                    }
+                    """.trimIndent(),
+                )
+            }
+            // Verify userAgent change resets PAUSED_AUTH_EXPIRED so the daemon retries (and if still 401, re-alerts once)
+            writeCfgWithUa("expired_v1", "Custom-UA/2.0")
+            assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
+            assertEquals("Changing userAgent should reset pause and re-attempt", 2, sentTelegram.size)
+
+            // Pass 4: user pushes fresh cookie -> circuit breaker resets and INBOX recovers to HEALTHY!
             writeCfg("valid_v2")
             assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
             val st3 = json.parseToJsonElement(File(workDir, "state.json").readText()).jsonObject
             assertEquals("HEALTHY", st3["modules"]!!.jsonObject["INBOX"]!!.jsonObject["status"]!!.jsonPrimitive.content)
+        } finally {
+            server.stop(0)
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `secret redaction scrubs botToken proxy credentials and apiKey from test push errors and state`() {
+        assumePython3Available()
+        val workDir = Files.createTempDirectory("tgcloud_redact_").toFile()
+        val server = startMockServer { ex ->
+            // Echo back the request URL & fake secret in HTTP 500 error body to simulate noisy upstream error
+            ex.respond(500, "Upstream error for botToken=999111:SECRET_TG_TOK_ABC and proxy=socks5h://alice:s3cr3tPass@127.0.0.1:9 and key=SEEK_SECRET_987")
+        }
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val scriptFile = writeDaemonScript(workDir)
+            val cfgFile = File(workDir, "config.json")
+            cfgFile.writeText(
+                """
+                {
+                  "schemaVersion": 1,
+                  "serverAlias": "RedactVPS",
+                  "outboundProxyUrl": "",
+                  "selectedTelegramTypes": ["SEEK_MAIL_OTP"],
+                  "pushChannels": {
+                    "telegram": { "enabled": true, "botToken": "999111:SECRET_TG_TOK_ABC", "chatId": "555", "apiBaseUrl": "$base" }
+                  },
+                  "seekMailOtpConfig": { "enabled": true, "apiKey": "SEEK_SECRET_987", "baseUrl": "$base/seek" }
+                }
+                """.trimIndent(),
+            )
+            val (rc, out) = runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--test-push"))
+            assertEquals("Expected test-push to fail on HTTP 500", 1, rc)
+            assertFalse("botToken must be redacted in test-push output: $out", out.contains("SECRET_TG_TOK_ABC"))
+            assertFalse("proxy password must be redacted in test-push output: $out", out.contains("s3cr3tPass"))
+            assertFalse("seekMail apiKey must be redacted in test-push output: $out", out.contains("SEEK_SECRET_987"))
+            assertTrue("Expected [REDACTED] marker in output: $out", out.contains("[REDACTED]"))
         } finally {
             server.stop(0)
             workDir.deleteRecursively()

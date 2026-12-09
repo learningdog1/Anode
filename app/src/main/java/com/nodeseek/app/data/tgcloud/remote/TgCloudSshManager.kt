@@ -28,10 +28,12 @@ import com.nodeseek.app.domain.tgcloud.TgCloudRenewalTargetPayload
 import com.nodeseek.app.domain.tgcloud.TgCloudSeekMailOtpPayload
 import com.nodeseek.app.domain.tgcloud.TgCloudWatermarksSnapshot
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -553,13 +555,25 @@ class TgCloudSshManager(
                     )
                 }
                 stageRemoteFiles(session, filesToStage)
-                session.exec(
-                    command = TgCloudDaemonScriptBuilder.buildTestPushCommand(
-                        promoteScriptTmp = true,
-                        useTempConfig = true,
-                    ),
-                    timeoutMillis = commandTimeoutMillis,
-                )
+                try {
+                    session.exec(
+                        command = TgCloudDaemonScriptBuilder.buildTestPushCommand(
+                            promoteScriptTmp = true,
+                            useTempConfig = true,
+                        ),
+                        timeoutMillis = commandTimeoutMillis,
+                    )
+                } finally {
+                    withContext(NonCancellable) {
+                        runCatching {
+                            session.withSftp(timeoutMillis = commandTimeoutMillis) { client ->
+                                val remoteTestPath =
+                                    "${resolveRemoteTgMonitorDir(client.homeDirectory)}/${TgCloudDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME}"
+                                client.delete(remoteTestPath, isDirectory = false)
+                            }
+                        }
+                    }
+                }
             } else {
                 val cleanupTrap =
                     """trap 'rm -f "${'$'}HOME/${TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/${TgCloudDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME}" 2>/dev/null || true' EXIT HUP INT TERM"""

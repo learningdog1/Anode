@@ -193,6 +193,33 @@ class TgCloudSshManagerAndAdapterTest {
         assertFalse("SeekMail must stay off when opt-in is false", dto.seekMailOtpConfig.enabled)
         assertEquals("", dto.seekMailOtpConfig.apiKey)
         assertTrue("NodeSeek cookies should not be uploaded when only public RSS is selected", dto.nodeSeekAuth.cookies.isEmpty())
+
+        // Verify sendRemoteTestPush strips all unrelated credentials (NodeSeek cookies, probe tokens, SeekMail API key)
+        val fullPayload = sampleSyncPayload(
+            selectedTypes = setOf(
+                TelegramNotificationType.FORUM_REPLY,
+                TelegramNotificationType.PROBE_OFFLINE,
+                TelegramNotificationType.SEEK_MAIL_OTP,
+            ),
+            seekMailEnabled = true,
+        ).copy(
+            probePanels = listOf(
+                com.nodeseek.app.domain.tgcloud.TgCloudProbePanelPayload(
+                    id = "p1",
+                    name = "Nezha",
+                    baseUrl = "https://probe.example.com",
+                    apiToken = "PROBE_SECRET_TOKEN",
+                ),
+            ),
+        )
+        val testPushDto = with(TgCloudGatewayExecutionAdapter) { fullPayload.toRemoteTestPushConfigDto() }
+        assertTrue(testPushDto.pushChannels.telegram.enabled)
+        assertEquals("123456:BOT_SECRET", testPushDto.pushChannels.telegram.botToken)
+        assertTrue("Test push DTO must strip NodeSeek cookies", testPushDto.nodeSeekAuth.cookies.isEmpty())
+        assertEquals("", testPushDto.nodeSeekAuth.cookieHeader)
+        assertTrue("Test push DTO must strip probePanels", testPushDto.probePanels.isEmpty())
+        assertFalse("Test push DTO must strip SeekMail OTP config", testPushDto.seekMailOtpConfig.enabled)
+        assertEquals("", testPushDto.seekMailOtpConfig.apiKey)
     }
 
     @Test
@@ -379,6 +406,31 @@ class TgCloudSshManagerAndAdapterTest {
         )
     }
 
+    @Test
+    fun `sendRemoteTestPush SFTP branch deletes temp test config in finally even when exec throws`() = runTest {
+        val vault = FakeVault(listOf(directProfile()))
+        val transport = FakeMultiplexedTransport { cmd ->
+            if (cmd.contains("--test-push")) {
+                throw java.io.IOException("simulated exec channel drop before trap")
+            }
+            FakeExec("${TgCloudDaemonScriptBuilder.PREP_MARKER_PREFIX}script_ver=1\n", 0)
+        }
+        val mgr = TgCloudSshManager(vaultRepository = vault, sshTransport = transport)
+        val adapter = TgCloudGatewayExecutionAdapter(mgr)
+
+        val res = adapter.sendRemoteTestPush("vps-1", sampleSyncPayload(seekMailEnabled = true))
+        assertTrue("Expected failure from simulated exec drop", res.isFailure)
+        val expectedRemoteTempPath =
+            "/root/${TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/${TgCloudDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME}"
+        assertTrue(
+            "Temp test config must be deleted via SFTP finally cleanup: ${transport.deletedPaths}",
+            expectedRemoteTempPath in transport.deletedPaths,
+        )
+        val uploadedTestJson = String(transport.uploadedFiles[expectedRemoteTempPath] ?: ByteArray(0), StandardCharsets.UTF_8)
+        assertFalse("Uploaded test push config must not include NodeSeek cookie", uploadedTestJson.contains("ns_cookie_val"))
+        assertFalse("Uploaded test push config must not include SeekMail key", uploadedTestJson.contains("seek_secret_key"))
+    }
+
     // ── Lightweight Fakes ─────────────────────────────────────────────────────
 
     private data class FakeExec(val output: String, val exitCode: Int)
@@ -417,6 +469,7 @@ class TgCloudSshManagerAndAdapterTest {
     ) : SshTransport, SshSftpTransport, SshMultiplexedSessionTransport {
         var muxSessionsOpened: Int = 0
         val uploadedFiles = LinkedHashMap<String, ByteArray>()
+        val deletedPaths = mutableListOf<String>()
 
         override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow {
             val res = onExec(command)
@@ -473,7 +526,9 @@ class TgCloudSshManagerAndAdapterTest {
                 return bytes.size.toLong()
             }
             override suspend fun mkdir(remotePath: String) = Unit
-            override suspend fun delete(remotePath: String, isDirectory: Boolean) = Unit
+            override suspend fun delete(remotePath: String, isDirectory: Boolean) {
+                deletedPaths += remotePath
+            }
             override fun close() = Unit
         }
     }
