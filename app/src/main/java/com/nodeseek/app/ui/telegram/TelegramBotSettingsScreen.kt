@@ -110,6 +110,15 @@ import com.nodeseek.app.domain.alerts.TelegramDetectedChat
 import com.nodeseek.app.domain.alerts.TelegramForwardConfig
 import com.nodeseek.app.domain.alerts.TelegramNotificationGroup
 import com.nodeseek.app.domain.alerts.TelegramNotificationType
+import com.nodeseek.app.domain.restock.CloudHostHealthState
+import com.nodeseek.app.domain.restock.CloudRestockHostSettings
+import com.nodeseek.app.domain.tgcloud.TgCloudCoordinatorState
+import com.nodeseek.app.domain.tgcloud.TgCloudHealthState
+import com.nodeseek.app.domain.tgcloud.TgCloudHostSettings
+import com.nodeseek.app.domain.tgcloud.TgCloudModuleId
+import com.nodeseek.app.domain.tgcloud.TgCloudModuleRuntimeSnapshot
+import com.nodeseek.app.domain.tgcloud.TgCloudModuleStatus
+import com.nodeseek.app.domain.tgcloud.TgCloudPollingTier
 import com.nodeseek.app.ui.components.PulseSnackbarHost
 import com.nodeseek.app.ui.components.PulseTextField
 import com.nodeseek.app.ui.theme.NodePulseMotion
@@ -133,6 +142,8 @@ private const val BOT_FATHER_URL = "https://t.me/BotFather"
 fun TelegramBotSettingsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenRestockMonitor: () -> Unit = {},
+    onOpenLiteSsh: () -> Unit = {},
     previewUiState: TelegramBotUiState? = null,
     viewModel: TelegramBotViewModel? = null,
 ) {
@@ -140,12 +151,15 @@ fun TelegramBotSettingsScreen(
         null
     } else {
         viewModel ?: viewModel(
-            factory = TelegramBotViewModel.factory(LocalAppContainer.current.alertForwarder),
+            factory = TelegramBotViewModel.factory(LocalAppContainer.current),
         )
     }
 
     val observedUiState = resolvedViewModel?.uiState?.collectAsStateWithLifecycle()?.value
     val uiState = previewUiState ?: observedUiState ?: TelegramBotUiState()
+    val isCloudWizardOpen = resolvedViewModel?.isCloudWizardOpen?.collectAsStateWithLifecycle()?.value ?: false
+    val cloudWizardUiState = resolvedViewModel?.cloudWizardUiState?.collectAsStateWithLifecycle()?.value
+        ?: TgCloudWizardUiState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
@@ -299,9 +313,22 @@ fun TelegramBotSettingsScreen(
                     }
                 }
 
-                // ── Card 2: Guided 3-Step Bot Setup Card ──
-                item(key = "telegram_setup_card") {
+                // ── Card 2: 24/7 VPS Telegram Cloud Monitor Hosting Status Card ──
+                item(key = "telegram_cloud_status_card") {
                     PulseStaggeredEntrance(index = 1) {
+                        TgCloudStatusCard(
+                            model = uiState.cloudStatusCardModel,
+                            onOpenWizard = { resolvedViewModel?.openCloudWizard() },
+                            onSyncNow = { resolvedViewModel?.syncCloudNow() },
+                            onCheckHealth = { resolvedViewModel?.checkCloudHealthNow(force = true) },
+                            onOpenRestockMonitor = onOpenRestockMonitor,
+                        )
+                    }
+                }
+
+                // ── Card 3: Guided 3-Step Bot Setup Card ──
+                item(key = "telegram_setup_card") {
+                    PulseStaggeredEntrance(index = 2) {
                         TelegramSetupWizardCard(
                             uiState = uiState,
                             showToken = showBotToken,
@@ -365,9 +392,9 @@ fun TelegramBotSettingsScreen(
                     }
                 }
 
-                // ── Card 3: Notification Type Subscription Section ──
+                // ── Card 4: Notification Type Subscription Section ──
                 item(key = "telegram_subscriptions_header") {
-                    PulseStaggeredEntrance(index = 2) {
+                    PulseStaggeredEntrance(index = 3) {
                         TelegramSubscriptionPresetsHeader(
                             selectedTypes = effectiveSelectedTypes,
                             totalCount = totalTypeCount,
@@ -389,6 +416,7 @@ fun TelegramBotSettingsScreen(
                         group = group,
                         types = groupTypes,
                         selectedTypes = effectiveSelectedTypes,
+                        executionBadgeFor = { type -> uiState.executionBadgeFor(type) },
                         onToggleGroupAll = { selectAll ->
                             resolvedViewModel?.setGroupNotificationSelected(group, selectAll)
                         },
@@ -399,10 +427,54 @@ fun TelegramBotSettingsScreen(
                 }
 
                 item(key = "telegram_background_note") {
-                    TelegramBackgroundSourceNoteCard()
+                    TelegramBackgroundSourceNoteCard(
+                        cloudHealthState = uiState.cloudStatusCardModel.healthState,
+                    )
                 }
             }
         }
+    }
+
+    val activeViewModel = resolvedViewModel
+    if (activeViewModel != null && isCloudWizardOpen) {
+        TgCloudWizardSheet(
+            state = cloudWizardUiState,
+            onDismiss = activeViewModel::dismissCloudWizard,
+            onSelectServer = activeViewModel::selectCloudServer,
+            onSwitchServerConnectionMode = { serverId, mode ->
+                activeViewModel.switchCloudServerConnectionMode(serverId = serverId, mode = mode)
+            },
+            onProbeSelectedServer = activeViewModel::probeSelectedCloudServer,
+            onOpenLiteSsh = {
+                activeViewModel.dismissCloudWizard()
+                onOpenLiteSsh()
+            },
+            onSelectPollingTier = activeViewModel::selectCloudPollingTier,
+            onToggleSeekMailCloudOtp = activeViewModel::setCloudSeekMailOtpEnabled,
+            onToggleInteractiveStatusCommand = activeViewModel::setCloudInteractiveStatusEnabled,
+            onToggleManualCookieOverride = activeViewModel::setCloudUseManualCookieOverride,
+            onManualCookieChange = activeViewModel::onCloudManualCookieChange,
+            onPasteManualCookie = {
+                val pasted = readClipboardText()
+                if (pasted != null) {
+                    activeViewModel.onCloudManualCookieChange(pasted)
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar("已粘贴 Cookie Header")
+                    }
+                } else {
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar("剪贴板暂无可粘贴的文本")
+                    }
+                }
+            },
+            onManualUserAgentChange = activeViewModel::onCloudManualUserAgentChange,
+            onOutboundProxyChange = activeViewModel::onCloudOutboundProxyChange,
+            onToggleCredentialUploadConsent = activeViewModel::setCloudCredentialUploadConsent,
+            onSendRemoteTestPush = activeViewModel::sendCloudRemoteTestPush,
+            onConfirmDeployOrSync = activeViewModel::confirmDeployOrSyncCloudHost,
+            onMigrateToServer = activeViewModel::migrateCloudHost,
+            onUninstallAndWipe = activeViewModel::uninstallAndDisableCloudHost,
+        )
     }
 }
 
@@ -1417,6 +1489,7 @@ private fun TelegramNotificationGroupCard(
     group: TelegramNotificationGroup,
     types: List<TelegramNotificationType>,
     selectedTypes: Set<TelegramNotificationType>,
+    executionBadgeFor: (TelegramNotificationType) -> TelegramTypeExecutionBadge,
     onToggleGroupAll: (Boolean) -> Unit,
     onToggleType: (TelegramNotificationType) -> Unit,
 ) {
@@ -1515,6 +1588,7 @@ private fun TelegramNotificationGroupCard(
             TelegramNotificationTypeRow(
                 type = type,
                 checked = checked,
+                executionBadge = executionBadgeFor(type),
                 onCheckedChange = { onToggleType(type) },
             )
         }
@@ -1525,6 +1599,7 @@ private fun TelegramNotificationGroupCard(
 private fun TelegramNotificationTypeRow(
     type: TelegramNotificationType,
     checked: Boolean,
+    executionBadge: TelegramTypeExecutionBadge,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
@@ -1539,14 +1614,21 @@ private fun TelegramNotificationTypeRow(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Text(
-                text = type.displayName,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = type.displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TelegramExecutionModeMicroBadge(badge = executionBadge)
+            }
             Text(
                 text = type.description,
                 style = MaterialTheme.typography.labelSmall,
@@ -1596,7 +1678,65 @@ private fun TelegramNotificationTypeRow(
 }
 
 @Composable
-private fun TelegramBackgroundSourceNoteCard() {
+private fun TelegramExecutionModeMicroBadge(
+    badge: TelegramTypeExecutionBadge,
+) {
+    val ext = NodePulseThemeTokens.extendedColors
+    val (containerColor, contentColor) = when (badge.tone) {
+        TelegramTypeExecutionBadgeTone.CLOUD_ACTIVE ->
+            MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+
+        TelegramTypeExecutionBadgeTone.CLOUD_DEGRADED ->
+            ext.drumstickContainer to ext.onDrumstickContainer
+
+        TelegramTypeExecutionBadgeTone.INDEPENDENT_CLOUD ->
+            MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+
+        TelegramTypeExecutionBadgeTone.LOCAL_DIRECT ->
+            MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+
+        TelegramTypeExecutionBadgeTone.LOCAL_ONLY ->
+            MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Box(
+        modifier = Modifier
+            .clip(PulseArchitecturalShapes.SmallChip)
+            .background(containerColor)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = badge.label,
+            style = NodePulseThemeTokens.extraTypography.microLabel,
+            color = contentColor,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun TelegramBackgroundSourceNoteCard(
+    cloudHealthState: TgCloudHealthState = TgCloudHealthState.UNCONFIGURED,
+) {
+    val bodyText = when (cloudHealthState) {
+        TgCloudHealthState.HEALTHY ->
+            "推送说明：当前已启用 VPS 7×24 云端守护，已订阅的社区互动、脉搏雷达、探针流量、资产续费/域名证书、海外促销、社区活动与可选 Seek 验证码由你的 VPS 独立直推 Telegram（无需打开 App、手机关机照常秒推）；手机本机仅负责在 VPS 失联时自动兜底，不重复推送。VPS 补货有货由独立补货云端/本机通道触发，SSH 测机完成由手机端即时直推。"
+
+        TgCloudHealthState.PARTIAL_DEGRADED ->
+            "推送说明：VPS 7×24 云端守护正常运行公开模块（无需打开 App、手机关机照常秒推）；仅因 Cookie 过期或机房 IP 验证而暂停的主站会话模块已自动切回本机兜底，待「同步续期」或配置出口代理后即可恢复全量云端直推。"
+
+        TgCloudHealthState.OFFLINE_FALLBACK ->
+            "推送说明：主托管 VPS 当前不可达，已自动回退本机 WorkManager 临时轮询兜底（受 Android 省电与 ≥15 分钟最小后台间隔限制）。VPS 恢复或切换新主机后，将自动恢复无需 App 在线的 7×24 秒推。"
+
+        TgCloudHealthState.DEPLOYING,
+        TgCloudHealthState.UNCONFIGURED,
+        ->
+            "推送说明：未开启 VPS 7×24 云端守护时，各类通知依赖手机前台或 Android WorkManager 后台轮询（划掉 App 或触发系统省电冻结后可能延迟/中断）。将轻量守护部署至你的常用 VPS 后，即可由 VPS 独立直推 Telegram——无需打开 App、手机关机照常秒推（VPS 补货采用独立补货云端，SSH 测机完成由手机即时直推）。"
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1615,7 +1755,7 @@ private fun TelegramBackgroundSourceNoteCard() {
                 .size(18.dp),
         )
         Text(
-            text = "推送说明：脉搏雷达后台轮询（回复 / @提及 / 私信 / 关键词 / 追更）、探针与资产到期巡检、补货/海外情报/社区活动监控、Seek 邮箱验证码守望及 SSH 测机完成事件，在对应监测开启并捕获到新动态时会自动推送至 Telegram，不依赖系统通知弹窗权限。",
+            text = bodyText,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(1f),
@@ -1691,6 +1831,24 @@ private fun TelegramBotSettingsScreenLightPreview() {
                     httpStatus = 200,
                 ),
                 lastTestType = TelegramNotificationType.FORUM_REPLY,
+                cloudState = TgCloudCoordinatorState(
+                    settings = TgCloudHostSettings(
+                        enabled = true,
+                        hostedServerId = "srv-1",
+                        hostedServerAlias = "DMIT-LAX-Pro",
+                        pollingTier = TgCloudPollingTier.STANDARD,
+                        boundAccountUid = 10086L,
+                        boundAccountUsername = "NodeSeeker",
+                        healthState = TgCloudHealthState.HEALTHY,
+                        keepAliveModeLabel = "systemd",
+                    ),
+                ),
+                restockCloudSettings = CloudRestockHostSettings(
+                    enabled = true,
+                    hostedServerId = "srv-2",
+                    hostedServerAliasSnapshot = "RackNerd-SJ",
+                    healthState = CloudHostHealthState.HEALTHY,
+                ),
             ),
         )
     }
@@ -1703,6 +1861,44 @@ private fun TelegramBotSettingsScreenDarkPreview() {
         TelegramBotSettingsScreen(
             onBack = {},
             previewUiState = TelegramBotUiState(),
+        )
+    }
+}
+
+@Preview(showBackground = true, widthDp = 412, heightDp = 960)
+@Composable
+private fun TelegramBotSettingsScreenAmoledDegradedPreview() {
+    NodePulseTheme(themeMode = PulseThemeMode.OBSIDIAN_DARK, purePitchAmoled = true) {
+        TelegramBotSettingsScreen(
+            onBack = {},
+            previewUiState = TelegramBotUiState(
+                config = AlertForwardingConfig(
+                    enabled = true,
+                    telegram = TelegramForwardConfig(
+                        enabled = true,
+                        botToken = "123456:ABC-DEF",
+                        chatId = "10086123",
+                        useCustomNotificationTypes = true,
+                        selectedNotificationTypes = TelegramNotificationType.DEFAULT_ENABLED,
+                    ),
+                ),
+                cloudState = TgCloudCoordinatorState(
+                    settings = TgCloudHostSettings(
+                        enabled = true,
+                        hostedServerId = "srv-jp",
+                        hostedServerAlias = "JP-Tokyo",
+                        pollingTier = TgCloudPollingTier.FAST,
+                        healthState = TgCloudHealthState.PARTIAL_DEGRADED,
+                        keepAliveModeLabel = "systemd",
+                    ),
+                    moduleSnapshots = mapOf(
+                        TgCloudModuleId.INBOX to TgCloudModuleRuntimeSnapshot(
+                            moduleId = TgCloudModuleId.INBOX,
+                            status = TgCloudModuleStatus.PAUSED_CF_CHALLENGE,
+                        ),
+                    ),
+                ),
+            ),
         )
     }
 }

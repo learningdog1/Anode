@@ -54,12 +54,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ClearAll
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
@@ -136,6 +140,10 @@ import com.nodeseek.app.domain.radar.LocalAlertRecord
 import com.nodeseek.app.domain.radar.RadarPollingSettings
 import com.nodeseek.app.domain.radar.RadarRuntimeStatus
 import com.nodeseek.app.domain.radar.TrackedTopic
+import com.nodeseek.app.domain.tgcloud.TgCloudCoordinatorState
+import com.nodeseek.app.domain.tgcloud.TgCloudHealthState
+import com.nodeseek.app.domain.tgcloud.TgCloudModuleId
+import com.nodeseek.app.ui.telegram.resolveEffectiveTgCloudHealthState
 import com.nodeseek.app.ui.components.CompactCountBadge
 import com.nodeseek.app.ui.components.PulseConfirmDialog
 import com.nodeseek.app.ui.components.PulseDialogTone
@@ -164,6 +172,7 @@ fun PulseRadarScreen(
     onOpenTopic: (topicId: Long, initialFloor: Int, titleHint: String) -> Unit,
     modifier: Modifier = Modifier,
     initialTab: Int = 0,
+    onOpenTelegramBot: () -> Unit = {},
     container: AppContainer = LocalAppContainer.current,
     previewUiState: PulseRadarUiState? = null,
 ) {
@@ -292,6 +301,14 @@ fun PulseRadarScreen(
                 onSetQuietHours = viewModel::setQuietHoursEnabled,
                 onSetQuietHoursRange = viewModel::setQuietHoursRange,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+
+            RadarCloudHostingStrip(
+                tgCloudState = uiState.tgCloudState,
+                onClick = onOpenTelegramBot,
+                modifier = Modifier
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 4.dp),
             )
 
             RadarSegmentedTabs(
@@ -521,6 +538,167 @@ private fun PulseRadarTopBar(
             borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.26f),
             iconSize = 19.dp,
         )
+    }
+}
+
+@Composable
+private fun RadarCloudHostingStrip(
+    tgCloudState: TgCloudCoordinatorState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ext = NodePulseThemeTokens.extendedColors
+    val isDark = NodePulseThemeTokens.isDark
+    val effectiveHealth = resolveEffectiveTgCloudHealthState(tgCloudState)
+    val settings = tgCloudState.settings
+    val hostAlias = settings.hostedServerAlias.trim().ifBlank { "云端 VPS" }
+    val keywordDegraded = tgCloudState.moduleSnapshots[TgCloudModuleId.RADAR_KEYWORD]?.status?.isDegraded == true
+    val trackedDegraded = tgCloudState.moduleSnapshots[TgCloudModuleId.RADAR_TRACKED]?.status?.isDegraded == true
+
+    val title: String
+    val subtitle: String?
+    val actionLabel: String
+    val accentColor: Color
+    val containerColor: Color
+    val borderColor: Color
+
+    when (effectiveHealth) {
+        TgCloudHealthState.HEALTHY -> {
+            title = "云端 7×24 守护运行中 · $hostAlias"
+            subtitle = null
+            actionLabel = "管理"
+            accentColor = MaterialTheme.colorScheme.primary
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = if (isDark) 0.24f else 0.36f)
+            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.40f else 0.28f)
+        }
+
+        TgCloudHealthState.PARTIAL_DEGRADED -> {
+            title = if (!keywordDegraded && trackedDegraded) {
+                "云端 7×24 关键词雷达正常 · $hostAlias"
+            } else {
+                "云端 7×24 守护部分受限 · $hostAlias"
+            }
+            subtitle = if (!keywordDegraded && trackedDegraded) {
+                "关注帖追更受限已回退本机，点击同步续期"
+            } else {
+                "部分主站模块已回退本机兜底，点击查看详情"
+            }
+            actionLabel = "处理"
+            accentColor = ext.drumstickGoldEnd
+            containerColor = ext.drumstickContainer.copy(alpha = if (isDark) 0.55f else 0.85f)
+            borderColor = ext.drumstickGoldEnd.copy(alpha = 0.45f)
+        }
+
+        TgCloudHealthState.OFFLINE_FALLBACK -> {
+            title = "云端 7×24 守护离线 · 本机兜底中"
+            subtitle = "托管主机 $hostAlias 暂不可达，点击重连或切换主机"
+            actionLabel = "重连"
+            accentColor = MaterialTheme.colorScheme.error
+            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = if (isDark) 0.45f else 0.65f)
+            borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+        }
+
+        TgCloudHealthState.DEPLOYING -> {
+            title = "正在部署 VPS 7×24 云端雷达 · $hostAlias"
+            subtitle = null
+            actionLabel = "查看"
+            accentColor = MaterialTheme.colorScheme.primary
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+        }
+
+        TgCloudHealthState.UNCONFIGURED -> {
+            title = "启用 VPS 7×24 云端秒级雷达"
+            subtitle = "无需 App 在线 · 关机照推 Telegram 关键词与追更提醒"
+            actionLabel = "去配置"
+            accentColor = MaterialTheme.colorScheme.primary
+            containerColor = ext.cardSurface
+            borderColor = ext.cardBorder
+        }
+    }
+
+    val shape = PulseArchitecturalShapes.MediumBadge
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(containerColor)
+            .border(width = 0.85.dp, color = borderColor, shape = shape)
+            .pulseBouncyClickable(
+                pressedScale = NodePulseMotion.chipPressScale,
+                role = Role.Button,
+                onClickLabel = title,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        if (effectiveHealth == TgCloudHealthState.DEPLOYING) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = accentColor,
+            )
+        } else {
+            val icon = when (effectiveHealth) {
+                TgCloudHealthState.HEALTHY -> Icons.Rounded.CloudDone
+                TgCloudHealthState.PARTIAL_DEGRADED -> Icons.Rounded.WarningAmber
+                TgCloudHealthState.OFFLINE_FALLBACK -> Icons.Rounded.CloudOff
+                TgCloudHealthState.UNCONFIGURED,
+                TgCloudHealthState.DEPLOYING,
+                -> Icons.Rounded.CloudUpload
+            }
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = actionLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = accentColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(16.dp),
+            )
+        }
     }
 }
 
