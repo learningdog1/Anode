@@ -47,7 +47,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -59,7 +58,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -664,6 +662,57 @@ class TelegramBotCloudHostingViewModelTest {
             wizardCollector.cancel()
         }
 
+    @Test
+    fun `updateSecrets Keystore or IO exception is caught cleanly in sendCloudRemoteTestPush and confirmDeployOrSyncCloudHost`() =
+        runTest(testDispatcher) {
+            val server = directSshServer(id = "vps-sec", alias = "Keystore-VPS", host = "3.3.3.3")
+            val forwarder = FakeAlertForwarder(
+                AlertForwardingConfig(
+                    enabled = true,
+                    telegram = TelegramForwardConfig(
+                        enabled = true,
+                        botToken = "123456:Valid_Token",
+                        chatId = "10086",
+                    ),
+                ),
+            )
+            val coordinator = FakeTgCloudCoordinator().apply {
+                updateSecretsException = IllegalStateException("Keystore write failed")
+            }
+            val vault = FakeSshVaultRepository(listOf(server))
+
+            val viewModel = TelegramBotViewModel(
+                alertForwarder = forwarder,
+                tgCloudCoordinator = coordinator,
+                sshVaultRepository = vault,
+            )
+            val wizardCollector = launch { viewModel.cloudWizardUiState.collect {} }
+            advanceUntilIdle()
+
+            viewModel.openCloudWizard()
+            advanceUntilIdle()
+
+            // 1. Test push catches updateSecrets exception without crashing viewModelScope
+            viewModel.onCloudOutboundProxyChange("socks5h://127.0.0.1:1080")
+            viewModel.sendCloudRemoteTestPush()
+            advanceUntilIdle()
+            assertFalse(viewModel.cloudWizardUiState.value.isSendingRemoteTestPush)
+            assertEquals(false, viewModel.cloudWizardUiState.value.remoteTestPushSuccess)
+            assertEquals("Keystore write failed", viewModel.cloudWizardUiState.value.remoteTestPushFeedback)
+            assertEquals(0, coordinator.testPushCalls.size)
+
+            // 2. Deploy catches updateSecrets exception without crashing viewModelScope
+            viewModel.setCloudCredentialUploadConsent(true)
+            viewModel.confirmDeployOrSyncCloudHost()
+            advanceUntilIdle()
+            assertTrue(viewModel.isCloudWizardOpen.value)
+            assertFalse(viewModel.cloudWizardUiState.value.isSubmittingDeploy)
+            assertEquals("Keystore write failed", viewModel.cloudWizardUiState.value.operationError)
+            assertEquals(0, coordinator.deployCalls.size)
+
+            wizardCollector.cancel()
+        }
+
     private fun directSshServer(
         id: String,
         alias: String,
@@ -719,6 +768,7 @@ class TelegramBotCloudHostingViewModelTest {
         )
         var testPushResult: Result<Unit> = Result.success(Unit)
         var syncResult: Result<Unit> = Result.success(Unit)
+        var updateSecretsException: Throwable? = null
         var healthCheckResult: Result<TgCloudHealthCheckResult> = Result.success(
             TgCloudHealthCheckResult(
                 reachable = true,
@@ -763,6 +813,7 @@ class TelegramBotCloudHostingViewModelTest {
         override suspend fun updateSecrets(
             transform: (TgCloudSecrets) -> TgCloudSecrets,
         ): TgCloudSecrets {
+            updateSecretsException?.let { throw it }
             var updated = _stateFlow.value.secrets
             _stateFlow.update { state ->
                 updated = transform(state.secrets).normalized()

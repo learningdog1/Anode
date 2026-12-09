@@ -33,7 +33,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
@@ -82,7 +81,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -409,10 +407,6 @@ fun TgCloudWizardSheet(
                 isAlreadyHosted = state.isAlreadyHosted,
                 onDismiss = onDismiss,
             )
-
-            if (!state.operationError.isNullOrBlank()) {
-                TgCloudErrorBanner(message = state.operationError)
-            }
 
             // ── Step 1: Primary VPS selection & environment check ──
             TgCloudHostSelectionSection(

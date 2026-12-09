@@ -1177,12 +1177,12 @@ class TelegramBotViewModel(
                 )
             }
             try {
-                if (proxyTrimmed != _uiState.value.cloudState.secrets.outboundProxyUrl.trim()) {
-                    tgCloudCoordinator.updateSecrets { existing ->
-                        existing.copy(outboundProxyUrl = proxyTrimmed)
-                    }
-                }
                 val result = try {
+                    if (proxyTrimmed != _uiState.value.cloudState.secrets.outboundProxyUrl.trim()) {
+                        tgCloudCoordinator.updateSecrets { existing ->
+                            existing.copy(outboundProxyUrl = proxyTrimmed)
+                        }
+                    }
                     tgCloudCoordinator.sendRemoteTestPush(serverId = server.id)
                 } catch (ce: CancellationException) {
                     throw ce
@@ -1238,14 +1238,14 @@ class TelegramBotViewModel(
                 )
             }
             try {
-                tgCloudCoordinator.updateSecrets { existing ->
-                    existing.copy(
-                        manualCookieHeader = state.manualCookieInput.trim(),
-                        manualUserAgent = state.manualUserAgentInput.trim(),
-                        outboundProxyUrl = state.outboundProxyInput.trim(),
-                    )
-                }
                 val result = try {
+                    tgCloudCoordinator.updateSecrets { existing ->
+                        existing.copy(
+                            manualCookieHeader = state.manualCookieInput.trim(),
+                            manualUserAgent = state.manualUserAgentInput.trim(),
+                            outboundProxyUrl = state.outboundProxyInput.trim(),
+                        )
+                    }
                     tgCloudCoordinator.deployAndEnable(
                         serverId = serverId,
                         pollingTier = state.pollingTier,
