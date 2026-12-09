@@ -15,6 +15,9 @@ import com.nodeseek.app.domain.radar.RadarRepository
 import com.nodeseek.app.domain.radar.RadarRuleCanonicalizer
 import com.nodeseek.app.domain.radar.RadarRuntimeStatus
 import com.nodeseek.app.domain.radar.TrackedTopic
+import com.nodeseek.app.domain.tgcloud.NoOpTgCloudCoordinator
+import com.nodeseek.app.domain.tgcloud.TgCloudCoordinatorContract
+import com.nodeseek.app.domain.tgcloud.TgCloudCoordinatorState
 import com.nodeseek.app.notifications.PulseNotificationDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -53,6 +56,7 @@ data class PulseRadarUiState(
     val pollingSettings: RadarPollingSettings = RadarPollingSettings(),
     val runtimeStatus: RadarRuntimeStatus = RadarRuntimeStatus(),
     val environmentDiagnostics: RadarEnvironmentDiagnostics = RadarEnvironmentDiagnostics(),
+    val tgCloudState: TgCloudCoordinatorState = TgCloudCoordinatorState(),
     val addRuleError: String? = null,
     val isSubmittingRule: Boolean = false,
 )
@@ -61,6 +65,7 @@ class PulseRadarViewModel(
     private val radarRepository: RadarRepository,
     private val monitorController: RadarMonitorController,
     private val notificationDispatcher: PulseNotificationDispatcher,
+    private val tgCloudCoordinator: TgCloudCoordinatorContract = NoOpTgCloudCoordinator,
 ) : ViewModel() {
 
     private val _selectedFilter = MutableStateFlow(RadarAlertFilter.ALL)
@@ -118,7 +123,8 @@ class PulseRadarViewModel(
         radarRepository.pollingSettingsFlow,
         monitorController.runtimeStatus,
         draftFlow,
-    ) { collections, settings, status, draft ->
+        tgCloudCoordinator.stateFlow,
+    ) { collections, settings, status, draft, tgCloudState ->
         val filtered = when (draft.filter) {
             RadarAlertFilter.ALL -> collections.alerts
             RadarAlertFilter.UNREAD -> collections.alerts.filter { !it.isRead }
@@ -137,13 +143,17 @@ class PulseRadarViewModel(
             pollingSettings = settings,
             runtimeStatus = status,
             environmentDiagnostics = draft.diagnostics,
+            tgCloudState = tgCloudState,
             addRuleError = draft.addRuleError,
             isSubmittingRule = draft.isSubmittingRule,
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000L),
-        initialValue = PulseRadarUiState(environmentDiagnostics = _diagnostics.value),
+        initialValue = PulseRadarUiState(
+            environmentDiagnostics = _diagnostics.value,
+            tgCloudState = tgCloudCoordinator.stateFlow.value,
+        ),
     )
 
     fun refreshEnvironmentDiagnostics() {
@@ -366,6 +376,7 @@ class PulseRadarViewModel(
                         radarRepository = container.radarRepository,
                         monitorController = container.radarMonitorController,
                         notificationDispatcher = container.notificationDispatcher,
+                        tgCloudCoordinator = container.tgCloudCoordinator,
                     ) as T
                 }
             }

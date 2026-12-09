@@ -394,11 +394,13 @@ fun NodePulseNavHost(
         container.appUpdateManager.checkForUpdatesOnLaunch()
     }
 
-    // Resume APK installation automatically once the user grants "Install unknown apps"
+    // Resume APK installation automatically once the user grants "Install unknown apps",
+    // and trigger throttled Telegram Cloud Monitor foreground health/event pull.
     DisposableEffect(lifecycleOwner, container) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 container.appUpdateManager.onAppResumed()
+                container.tgCloudCoordinator.onAppForegrounded()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1705,6 +1707,7 @@ fun NodePulseNavHost(
                         initialTab = route.initialTab,
                         onBack = safePopBackStack,
                         onOpenTopic = openTopic,
+                        onOpenTelegramBot = openTelegramBot,
                         container = container,
                     )
                 }
@@ -1959,6 +1962,8 @@ fun NodePulseNavHost(
             composable<TelegramBotRoute> {
                 TelegramBotSettingsScreen(
                     onBack = safePopBackStack,
+                    onOpenRestockMonitor = { openRestockMonitor("", "", 0) },
+                    onOpenLiteSsh = openLiteSsh,
                 )
             }
         }

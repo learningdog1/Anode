@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.domain.alerts.AlertForwarder
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.alerts.AlertUrlValidator
@@ -14,12 +15,31 @@ import com.nodeseek.app.domain.alerts.TelegramDetectedChat
 import com.nodeseek.app.domain.alerts.TelegramForwardConfig
 import com.nodeseek.app.domain.alerts.TelegramNotificationGroup
 import com.nodeseek.app.domain.alerts.TelegramNotificationType
+import com.nodeseek.app.domain.repository.SessionRepository
+import com.nodeseek.app.domain.repository.SettingsRepository
+import com.nodeseek.app.domain.restock.CloudHostHealthState
+import com.nodeseek.app.domain.restock.CloudRestockHostSettings
+import com.nodeseek.app.domain.restock.RestockRepository
+import com.nodeseek.app.domain.ssh.SshConnectionMode
+import com.nodeseek.app.domain.ssh.SshServerProfile
+import com.nodeseek.app.domain.ssh.SshVaultRepository
+import com.nodeseek.app.domain.tgcloud.NoOpTgCloudCoordinator
+import com.nodeseek.app.domain.tgcloud.TgCloudCoordinatorContract
+import com.nodeseek.app.domain.tgcloud.TgCloudCoordinatorState
+import com.nodeseek.app.domain.tgcloud.TgCloudHealthState
+import com.nodeseek.app.domain.tgcloud.TgCloudPollingTier
+import com.nodeseek.app.domain.tgcloud.tgCloudModuleIdOrNull
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -43,6 +63,127 @@ enum class TelegramNotificationPreset(
         label = "全部清空",
         types = emptySet(),
     ),
+}
+
+enum class TelegramTypeExecutionBadgeTone {
+    CLOUD_ACTIVE,
+    CLOUD_DEGRADED,
+    INDEPENDENT_CLOUD,
+    LOCAL_DIRECT,
+    LOCAL_ONLY,
+}
+
+@Immutable
+data class TelegramTypeExecutionBadge(
+    val label: String,
+    val tone: TelegramTypeExecutionBadgeTone,
+)
+
+/**
+ * Resolves the crisp micro execution-mode badge displayed on each of the 14
+ * [TelegramNotificationType] rows inside `TelegramBotSettingsScreen`.
+ */
+fun resolveTelegramTypeExecutionBadge(
+    type: TelegramNotificationType,
+    cloudState: TgCloudCoordinatorState,
+    restockCloudSettings: CloudRestockHostSettings = CloudRestockHostSettings(),
+    isSeekMailApiKeyConfigured: Boolean = false,
+): TelegramTypeExecutionBadge {
+    if (type == TelegramNotificationType.RESTOCK_AVAILABLE) {
+        val restockHosted = restockCloudSettings.enabled && !restockCloudSettings.hostedServerId.isNullOrBlank()
+        return when {
+            !restockHosted -> TelegramTypeExecutionBadge(
+                label = "本机补货",
+                tone = TelegramTypeExecutionBadgeTone.LOCAL_ONLY,
+            )
+
+            restockCloudSettings.healthState == CloudHostHealthState.OFFLINE_FALLBACK -> TelegramTypeExecutionBadge(
+                label = "补货离线·本机",
+                tone = TelegramTypeExecutionBadgeTone.CLOUD_DEGRADED,
+            )
+
+            restockCloudSettings.healthState == CloudHostHealthState.DEPLOYING -> TelegramTypeExecutionBadge(
+                label = "补货云端部署中",
+                tone = TelegramTypeExecutionBadgeTone.INDEPENDENT_CLOUD,
+            )
+
+            else -> TelegramTypeExecutionBadge(
+                label = "独立补货云端",
+                tone = TelegramTypeExecutionBadgeTone.INDEPENDENT_CLOUD,
+            )
+        }
+    }
+
+    if (type == TelegramNotificationType.SSH_BENCHMARK_COMPLETED) {
+        return TelegramTypeExecutionBadge(
+            label = "手机即时直推",
+            tone = TelegramTypeExecutionBadgeTone.LOCAL_DIRECT,
+        )
+    }
+
+    val moduleId = type.tgCloudModuleIdOrNull()
+        ?: return TelegramTypeExecutionBadge(
+            label = "仅本机轮询",
+            tone = TelegramTypeExecutionBadgeTone.LOCAL_ONLY,
+        )
+
+    val effectiveHealth = resolveEffectiveTgCloudHealthState(cloudState)
+    val settings = cloudState.settings
+
+    if (effectiveHealth == TgCloudHealthState.UNCONFIGURED) {
+        return TelegramTypeExecutionBadge(
+            label = "仅本机轮询",
+            tone = TelegramTypeExecutionBadgeTone.LOCAL_ONLY,
+        )
+    }
+
+    if (type == TelegramNotificationType.SEEK_MAIL_OTP && !settings.seekMailCloudOtpEnabled) {
+        return TelegramTypeExecutionBadge(
+            label = "仅本机轮询",
+            tone = TelegramTypeExecutionBadgeTone.LOCAL_ONLY,
+        )
+    }
+
+    return when (effectiveHealth) {
+        TgCloudHealthState.DEPLOYING -> TelegramTypeExecutionBadge(
+            label = "云端部署中",
+            tone = TelegramTypeExecutionBadgeTone.INDEPENDENT_CLOUD,
+        )
+
+        TgCloudHealthState.OFFLINE_FALLBACK -> TelegramTypeExecutionBadge(
+            label = "云端暂停·本机兜底",
+            tone = TelegramTypeExecutionBadgeTone.CLOUD_DEGRADED,
+        )
+
+        TgCloudHealthState.HEALTHY,
+        TgCloudHealthState.PARTIAL_DEGRADED,
+        -> {
+            if (type == TelegramNotificationType.SEEK_MAIL_OTP && !isSeekMailApiKeyConfigured) {
+                TelegramTypeExecutionBadge(
+                    label = "云端暂停·本机兜底",
+                    tone = TelegramTypeExecutionBadgeTone.CLOUD_DEGRADED,
+                )
+            } else {
+                val snapshot = cloudState.moduleSnapshots[moduleId]
+                if (snapshot != null && snapshot.status.isDegraded) {
+                    TelegramTypeExecutionBadge(
+                        label = "云端暂停·本机兜底",
+                        tone = TelegramTypeExecutionBadgeTone.CLOUD_DEGRADED,
+                    )
+                } else {
+                    TelegramTypeExecutionBadge(
+                        label = "云端 7×24",
+                        tone = TelegramTypeExecutionBadgeTone.CLOUD_ACTIVE,
+                    )
+                }
+            }
+        }
+
+        TgCloudHealthState.UNCONFIGURED -> TelegramTypeExecutionBadge(
+            label = "仅本机轮询",
+            tone = TelegramTypeExecutionBadgeTone.LOCAL_ONLY,
+        )
+    }
 }
 
 fun resolveEffectiveTelegramNotificationTypes(
@@ -95,6 +236,12 @@ data class TelegramBotUiState(
     val isSendingTest: Boolean = false,
     val lastTestResult: ChannelDeliveryResult? = null,
     val lastTestType: TelegramNotificationType? = null,
+    val cloudState: TgCloudCoordinatorState = TgCloudCoordinatorState(),
+    val availableSshServers: List<SshServerProfile> = emptyList(),
+    val restockCloudSettings: CloudRestockHostSettings = CloudRestockHostSettings(),
+    val isSeekMailApiKeyConfigured: Boolean = false,
+    val currentSessionUid: Long? = null,
+    val currentSessionUsername: String = "",
 ) {
     val telegramConfig: TelegramForwardConfig
         get() = config.telegram
@@ -148,6 +295,23 @@ data class TelegramBotUiState(
                 botUsername.trim().removePrefix("@") != saved.botUsername.trim().removePrefix("@") ||
                 chatTitle.trim() != saved.chatTitle.trim()
         }
+
+    val cloudStatusCardModel: TgCloudStatusCardUiModel
+        get() = buildTgCloudStatusCardUiModel(
+            cloudState = cloudState,
+            servers = availableSshServers,
+            restockCloudSettings = restockCloudSettings,
+            isRestockTypeSelected = TelegramNotificationType.RESTOCK_AVAILABLE in effectiveSelectedTypes,
+            isTelegramBotConfigured = isConfigured,
+        )
+
+    fun executionBadgeFor(type: TelegramNotificationType): TelegramTypeExecutionBadge =
+        resolveTelegramTypeExecutionBadge(
+            type = type,
+            cloudState = cloudState,
+            restockCloudSettings = restockCloudSettings,
+            isSeekMailApiKeyConfigured = isSeekMailApiKeyConfigured,
+        )
 }
 
 private data class ValidatedConnectionInput(
@@ -160,15 +324,70 @@ private data class ValidatedConnectionInput(
     val chatTitle: String,
 )
 
+private data class TgCloudWizardDraft(
+    val selectedServerId: String? = null,
+    val isProbingServer: Boolean = false,
+    val envProbesByServerId: Map<String, TgCloudEnvProbeUiModel> = emptyMap(),
+    val pollingTier: TgCloudPollingTier = TgCloudPollingTier.STANDARD,
+    val seekMailCloudOtpEnabled: Boolean = false,
+    val interactiveStatusCommandEnabled: Boolean = true,
+    val useManualCookieOverride: Boolean = false,
+    val manualCookieInput: String = "",
+    val manualUserAgentInput: String = "",
+    val outboundProxyInput: String = "",
+    val hasCredentialUploadConsent: Boolean = false,
+    val isSendingRemoteTestPushLocal: Boolean = false,
+    val remoteTestPushFeedback: String? = null,
+    val remoteTestPushSuccess: Boolean? = null,
+    val isSubmittingDeployLocal: Boolean = false,
+    val isMigratingLocal: Boolean = false,
+    val isUninstallingLocal: Boolean = false,
+    val operationError: String? = null,
+)
+
 class TelegramBotViewModel(
     private val alertForwarder: AlertForwarder,
+    private val tgCloudCoordinator: TgCloudCoordinatorContract = NoOpTgCloudCoordinator,
+    private val sshVaultRepository: SshVaultRepository? = null,
+    private val sessionRepository: SessionRepository? = null,
+    private val settingsRepository: SettingsRepository? = null,
+    private val restockRepository: RestockRepository? = null,
+    private val clockMillis: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
 
     private var lastSyncedTelegram: TelegramForwardConfig = alertForwarder.configFlow.value.telegram
     private var verifiedTokenSnapshot: String? = null
 
-    private val _uiState = MutableStateFlow(createInitialState(alertForwarder.configFlow.value))
+    private val _uiState = MutableStateFlow(
+        createInitialState(
+            config = alertForwarder.configFlow.value,
+            cloudState = tgCloudCoordinator.stateFlow.value,
+            servers = sshVaultRepository?.serversFlow?.value.orEmpty(),
+            restockCloudSettings = restockRepository?.settingsFlow?.value?.cloudHost ?: CloudRestockHostSettings(),
+            isSeekMailApiKeyConfigured = settingsRepository?.settings?.value?.seekMailApiKey?.isNotBlank() == true,
+            currentSessionUid = sessionRepository?.sessionState?.value?.uid,
+            currentSessionUsername = sessionRepository?.sessionState?.value?.username.orEmpty(),
+        ),
+    )
     val uiState: StateFlow<TelegramBotUiState> = _uiState.asStateFlow()
+
+    private val _isCloudWizardOpen = MutableStateFlow(false)
+    val isCloudWizardOpen: StateFlow<Boolean> = _isCloudWizardOpen.asStateFlow()
+
+    private val _cloudWizardDraft = MutableStateFlow(TgCloudWizardDraft())
+    private val probeGeneration = AtomicLong(0L)
+    private var activeProbeJob: Job? = null
+
+    val cloudWizardUiState: StateFlow<TgCloudWizardUiState> = combine(
+        _uiState,
+        _cloudWizardDraft,
+    ) { ui, draft ->
+        buildCloudWizardUiState(ui = ui, draft = draft)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = buildCloudWizardUiState(ui = _uiState.value, draft = _cloudWizardDraft.value),
+    )
 
     private val _events = Channel<String>(Channel.BUFFERED)
     val events = _events.receiveAsFlow()
@@ -177,6 +396,49 @@ class TelegramBotViewModel(
         viewModelScope.launch {
             alertForwarder.configFlow.collect { latestConfig ->
                 syncConfigFromStore(latestConfig)
+            }
+        }
+        viewModelScope.launch {
+            tgCloudCoordinator.stateFlow.collect { latestCloudState ->
+                _uiState.update { it.copy(cloudState = latestCloudState) }
+            }
+        }
+        sshVaultRepository?.let { vault ->
+            viewModelScope.launch {
+                runCatching { vault.ensureLoaded() }
+            }
+            viewModelScope.launch {
+                vault.serversFlow.collect { servers ->
+                    _uiState.update { it.copy(availableSshServers = servers) }
+                }
+            }
+        }
+        sessionRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.sessionState.collect { session ->
+                    _uiState.update {
+                        it.copy(
+                            currentSessionUid = session?.uid,
+                            currentSessionUsername = session?.username.orEmpty(),
+                        )
+                    }
+                }
+            }
+        }
+        settingsRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.settings.collect { settings ->
+                    _uiState.update {
+                        it.copy(isSeekMailApiKeyConfigured = settings.seekMailApiKey.isNotBlank())
+                    }
+                }
+            }
+        }
+        restockRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.settingsFlow.collect { settings ->
+                    _uiState.update { it.copy(restockCloudSettings = settings.cloudHost) }
+                }
             }
         }
     }
@@ -631,6 +893,596 @@ class TelegramBotViewModel(
         }
     }
 
+    // ── 24/7 VPS Telegram Cloud Monitor Actions ──
+
+    fun openCloudWizard() {
+        val ui = _uiState.value
+        val cloud = ui.cloudState
+        val settings = cloud.settings
+        val secrets = cloud.secrets
+        val servers = ui.availableSshServers
+        val initialServerId = settings.hostedServerId
+            ?.takeIf { id -> servers.any { it.id == id } }
+            ?: servers.firstOrNull { it.canRemoteExecute }?.id
+            ?: servers.firstOrNull()?.id
+
+        val seededProbes = buildMap {
+            putAll(_cloudWizardDraft.value.envProbesByServerId)
+            val hostedId = settings.hostedServerId
+            val lastProbe = cloud.lastEnvProbe
+            if (!hostedId.isNullOrBlank() && lastProbe != null && hostedId !in this) {
+                put(hostedId, lastProbe.toUiModel(probedAtEpochMillis = clockMillis()))
+            }
+        }
+
+        _cloudWizardDraft.value = TgCloudWizardDraft(
+            selectedServerId = initialServerId,
+            envProbesByServerId = seededProbes,
+            pollingTier = settings.pollingTier,
+            seekMailCloudOtpEnabled = settings.seekMailCloudOtpEnabled,
+            interactiveStatusCommandEnabled = settings.interactiveStatusCommandEnabled,
+            useManualCookieOverride = settings.useManualCookieOverride,
+            manualCookieInput = secrets.manualCookieHeader,
+            manualUserAgentInput = secrets.manualUserAgent,
+            outboundProxyInput = secrets.outboundProxyUrl,
+            hasCredentialUploadConsent = settings.credentialUploadConsented ||
+                (settings.enabled && !settings.hostedServerId.isNullOrBlank()),
+        )
+        _isCloudWizardOpen.value = true
+
+        sshVaultRepository?.let { vault ->
+            viewModelScope.launch {
+                runCatching { vault.ensureLoaded() }
+            }
+        }
+    }
+
+    fun dismissCloudWizard() {
+        activeProbeJob?.cancel()
+        activeProbeJob = null
+        _cloudWizardDraft.update { it.copy(isProbingServer = false) }
+        _isCloudWizardOpen.value = false
+    }
+
+    fun selectCloudServer(serverId: String) {
+        val changed = _cloudWizardDraft.value.selectedServerId != serverId
+        if (changed) {
+            probeGeneration.incrementAndGet()
+            activeProbeJob?.cancel()
+            activeProbeJob = null
+        }
+        _cloudWizardDraft.update {
+            it.copy(
+                selectedServerId = serverId,
+                isProbingServer = if (changed) false else it.isProbingServer,
+                remoteTestPushFeedback = null,
+                remoteTestPushSuccess = null,
+                operationError = null,
+            )
+        }
+    }
+
+    fun switchCloudServerConnectionMode(
+        serverId: String,
+        mode: SshConnectionMode,
+        reprobeIfSelected: Boolean = true,
+    ) {
+        val vault = sshVaultRepository ?: return
+        viewModelScope.launch {
+            runCatching {
+                vault.updateServerConnectionMode(serverId = serverId, mode = mode)
+            }.onSuccess {
+                _cloudWizardDraft.update { draft ->
+                    draft.copy(
+                        envProbesByServerId = draft.envProbesByServerId - serverId,
+                        operationError = null,
+                    )
+                }
+                _events.trySend("已将连接方式切换为「${mode.label}」")
+                if (reprobeIfSelected && currentCloudWizardUiStateSnapshot().selectedServerId == serverId) {
+                    probeSelectedCloudServer()
+                }
+            }.onFailure { err ->
+                val detail = err.message?.takeIf { it.isNotBlank() } ?: "切换连接方式失败"
+                _cloudWizardDraft.update { it.copy(operationError = detail) }
+            }
+        }
+    }
+
+    fun probeSelectedCloudServer() {
+        val state = currentCloudWizardUiStateSnapshot()
+        val server = state.selectedServer
+        if (server == null) {
+            _cloudWizardDraft.update { it.copy(operationError = TgCloudDeployBlockingIssue.MISSING_SSH_HOST.message) }
+            return
+        }
+        if (!server.canRemoteExecute) {
+            _cloudWizardDraft.update {
+                it.copy(operationError = TgCloudDeployBlockingIssue.SELECTED_HOST_MISSING_CREDENTIALS.message)
+            }
+            return
+        }
+
+        val serverId = server.id
+        val generation = probeGeneration.incrementAndGet()
+        activeProbeJob?.cancel()
+        activeProbeJob = viewModelScope.launch {
+            _cloudWizardDraft.update {
+                it.copy(
+                    isProbingServer = true,
+                    operationError = null,
+                )
+            }
+            try {
+                val result = try {
+                    tgCloudCoordinator.probeEnvironment(serverId)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+
+                if (probeGeneration.get() != generation) return@launch
+
+                result.fold(
+                    onSuccess = { probe ->
+                        val uiProbe = probe.toUiModel(probedAtEpochMillis = clockMillis())
+                        _cloudWizardDraft.update { draft ->
+                            draft.copy(
+                                envProbesByServerId = draft.envProbesByServerId + (serverId to uiProbe),
+                            )
+                        }
+                        if (uiProbe.isPython38OrNewer && uiProbe.hasSupportedKeepAlive) {
+                            _events.trySend("环境检测通过：${uiProbe.pythonVersion.ifBlank { "Python 3" }} · ${uiProbe.resolvedKeepAliveDisplay}")
+                        } else {
+                            _events.trySend("环境检测完成，请留意不满足条件的检查项")
+                        }
+                    },
+                    onFailure = { error ->
+                        val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "无法连接到目标主机，请检查网络或凭据"
+                        val failedProbe = TgCloudEnvProbeUiModel(
+                            probedAtEpochMillis = clockMillis(),
+                            probeError = detail,
+                        )
+                        _cloudWizardDraft.update { draft ->
+                            draft.copy(
+                                envProbesByServerId = draft.envProbesByServerId + (serverId to failedProbe),
+                            )
+                        }
+                    },
+                )
+            } finally {
+                if (probeGeneration.get() == generation) {
+                    _cloudWizardDraft.update { it.copy(isProbingServer = false) }
+                }
+            }
+        }
+    }
+
+    fun selectCloudPollingTier(tier: TgCloudPollingTier) {
+        _cloudWizardDraft.update {
+            it.copy(
+                pollingTier = tier,
+                operationError = null,
+            )
+        }
+    }
+
+    fun setCloudSeekMailOtpEnabled(enabled: Boolean) {
+        _cloudWizardDraft.update {
+            it.copy(
+                seekMailCloudOtpEnabled = enabled,
+                operationError = null,
+            )
+        }
+    }
+
+    fun setCloudInteractiveStatusEnabled(enabled: Boolean) {
+        _cloudWizardDraft.update {
+            it.copy(
+                interactiveStatusCommandEnabled = enabled,
+                operationError = null,
+            )
+        }
+    }
+
+    fun setCloudUseManualCookieOverride(enabled: Boolean) {
+        _cloudWizardDraft.update {
+            it.copy(
+                useManualCookieOverride = enabled,
+                operationError = null,
+            )
+        }
+    }
+
+    fun onCloudManualCookieChange(value: String) {
+        _cloudWizardDraft.update {
+            it.copy(
+                manualCookieInput = value,
+                operationError = null,
+            )
+        }
+    }
+
+    fun onCloudManualUserAgentChange(value: String) {
+        _cloudWizardDraft.update {
+            it.copy(
+                manualUserAgentInput = value,
+                operationError = null,
+            )
+        }
+    }
+
+    fun onCloudOutboundProxyChange(value: String) {
+        _cloudWizardDraft.update {
+            it.copy(
+                outboundProxyInput = value,
+                remoteTestPushFeedback = null,
+                remoteTestPushSuccess = null,
+                operationError = null,
+            )
+        }
+    }
+
+    fun setCloudCredentialUploadConsent(consented: Boolean) {
+        _cloudWizardDraft.update {
+            it.copy(
+                hasCredentialUploadConsent = consented,
+                operationError = null,
+            )
+        }
+    }
+
+    fun sendCloudRemoteTestPush() {
+        val state = currentCloudWizardUiStateSnapshot()
+        if (state.isSendingRemoteTestPush) return
+
+        val server = state.selectedServer
+        if (server == null || !server.canRemoteExecute) {
+            _cloudWizardDraft.update {
+                it.copy(
+                    remoteTestPushSuccess = false,
+                    remoteTestPushFeedback = "请先选择一台具备 SSH 或探针终端权限的 VPS",
+                )
+            }
+            return
+        }
+        if (!state.isTelegramBotConfigured) {
+            _cloudWizardDraft.update {
+                it.copy(
+                    remoteTestPushSuccess = false,
+                    remoteTestPushFeedback = TgCloudDeployBlockingIssue.MISSING_TELEGRAM_BOT_CONFIG.message,
+                )
+            }
+            return
+        }
+        val proxyTrimmed = state.outboundProxyInput.trim()
+        if (proxyTrimmed.isNotEmpty() && !isValidOutboundProxyUrl(proxyTrimmed)) {
+            _cloudWizardDraft.update {
+                it.copy(
+                    remoteTestPushSuccess = false,
+                    remoteTestPushFeedback = TgCloudDeployBlockingIssue.INVALID_OUTBOUND_PROXY.message,
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _cloudWizardDraft.update {
+                it.copy(
+                    isSendingRemoteTestPushLocal = true,
+                    remoteTestPushFeedback = null,
+                    remoteTestPushSuccess = null,
+                    operationError = null,
+                )
+            }
+            try {
+                if (proxyTrimmed != _uiState.value.cloudState.secrets.outboundProxyUrl.trim()) {
+                    tgCloudCoordinator.updateSecrets { existing ->
+                        existing.copy(outboundProxyUrl = proxyTrimmed)
+                    }
+                }
+                val result = try {
+                    tgCloudCoordinator.sendRemoteTestPush(serverId = server.id)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                result.fold(
+                    onSuccess = {
+                        val msg = "云端直推测试发送成功，请在 Telegram 会话中查收"
+                        _cloudWizardDraft.update {
+                            it.copy(
+                                remoteTestPushSuccess = true,
+                                remoteTestPushFeedback = msg,
+                            )
+                        }
+                        _events.trySend(msg)
+                    },
+                    onFailure = { error ->
+                        val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "云端直推测试失败"
+                        _cloudWizardDraft.update {
+                            it.copy(
+                                remoteTestPushSuccess = false,
+                                remoteTestPushFeedback = detail,
+                            )
+                        }
+                        _events.trySend("云端直推测试失败：$detail")
+                    },
+                )
+            } finally {
+                _cloudWizardDraft.update { it.copy(isSendingRemoteTestPushLocal = false) }
+            }
+        }
+    }
+
+    fun confirmDeployOrSyncCloudHost() {
+        val state = currentCloudWizardUiStateSnapshot()
+        if (state.isBusy) return
+
+        val readiness = validateTgCloudWizardReadiness(state)
+        if (!readiness.isReady) {
+            _cloudWizardDraft.update {
+                it.copy(operationError = readiness.primaryBlockingMessage ?: "请先补全 7×24 云端托管必填项")
+            }
+            return
+        }
+        val serverId = state.selectedServerId ?: return
+
+        viewModelScope.launch {
+            _cloudWizardDraft.update {
+                it.copy(
+                    isSubmittingDeployLocal = true,
+                    operationError = null,
+                )
+            }
+            try {
+                tgCloudCoordinator.updateSecrets { existing ->
+                    existing.copy(
+                        manualCookieHeader = state.manualCookieInput.trim(),
+                        manualUserAgent = state.manualUserAgentInput.trim(),
+                        outboundProxyUrl = state.outboundProxyInput.trim(),
+                    )
+                }
+                val result = try {
+                    tgCloudCoordinator.deployAndEnable(
+                        serverId = serverId,
+                        pollingTier = state.pollingTier,
+                        useManualCookieOverride = state.useManualCookieOverride,
+                        seekMailCloudOtpEnabled = state.seekMailCloudOtpEnabled,
+                        interactiveStatusCommandEnabled = state.interactiveStatusCommandEnabled,
+                        credentialUploadConsented = state.hasCredentialUploadConsent,
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+
+                result.fold(
+                    onSuccess = { probe ->
+                        val uiProbe = probe.toUiModel(probedAtEpochMillis = clockMillis())
+                        _cloudWizardDraft.update { draft ->
+                            draft.copy(
+                                envProbesByServerId = draft.envProbesByServerId + (serverId to uiProbe),
+                                operationError = null,
+                            )
+                        }
+                        _isCloudWizardOpen.value = false
+                        _events.trySend(
+                            if (state.isAlreadyHosted) {
+                                "已保存并热同步 VPS 7×24 云端守护配置"
+                            } else {
+                                "已部署并启用 VPS 7×24 Telegram 云端守护"
+                            },
+                        )
+                    },
+                    onFailure = { error ->
+                        val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "远端部署或同步失败"
+                        _cloudWizardDraft.update { it.copy(operationError = detail) }
+                        _events.trySend("云端部署失败：$detail")
+                    },
+                )
+            } finally {
+                _cloudWizardDraft.update { it.copy(isSubmittingDeployLocal = false) }
+            }
+        }
+    }
+
+    fun syncCloudNow() {
+        val currentCloud = _uiState.value.cloudState
+        if (currentCloud.isSyncing || currentCloud.isDeploying) return
+        viewModelScope.launch {
+            val result = try {
+                tgCloudCoordinator.syncNow()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            result.fold(
+                onSuccess = {
+                    _events.trySend("已将最新订阅规则与主站会话同步至云端守护")
+                },
+                onFailure = { error ->
+                    val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "立即同步失败"
+                    _events.trySend("同步失败：$detail")
+                },
+            )
+        }
+    }
+
+    fun checkCloudHealthNow(force: Boolean = true) {
+        val currentCloud = _uiState.value.cloudState
+        if (currentCloud.isCheckingHealth || currentCloud.isDeploying) return
+        viewModelScope.launch {
+            val result = try {
+                tgCloudCoordinator.checkHealthNow(force = force)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            result.fold(
+                onSuccess = { health ->
+                    when {
+                        health.isHealthy -> _events.trySend("云端守护健康检查通过，进程运行正常")
+                        health.reachable -> _events.trySend(
+                            health.errorSummary?.takeIf { it.isNotBlank() } ?: "目标主机可达，但守护进程未运行",
+                        )
+                        else -> _events.trySend(
+                            health.errorSummary?.takeIf { it.isNotBlank() } ?: "目标主机暂时不可达，已保持本机兜底",
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "健康检查失败"
+                    _events.trySend("健康检查失败：$detail")
+                },
+            )
+        }
+    }
+
+    fun migrateCloudHost(targetServerId: String) {
+        val state = currentCloudWizardUiStateSnapshot()
+        if (state.isBusy) return
+        viewModelScope.launch {
+            _cloudWizardDraft.update {
+                it.copy(
+                    isMigratingLocal = true,
+                    operationError = null,
+                )
+            }
+            try {
+                val result = try {
+                    tgCloudCoordinator.migrateHost(toServerId = targetServerId)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                result.fold(
+                    onSuccess = { probe ->
+                        val uiProbe = probe.toUiModel(probedAtEpochMillis = clockMillis())
+                        _cloudWizardDraft.update { draft ->
+                            draft.copy(
+                                selectedServerId = targetServerId,
+                                envProbesByServerId = draft.envProbesByServerId + (targetServerId to uiProbe),
+                                operationError = null,
+                            )
+                        }
+                        _isCloudWizardOpen.value = false
+                        _events.trySend("已热迁移至新托管 VPS，旧主机凭据已清理")
+                    },
+                    onFailure = { error ->
+                        val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "热迁移失败"
+                        _cloudWizardDraft.update { it.copy(operationError = detail) }
+                        _events.trySend("迁移失败：$detail")
+                    },
+                )
+            } finally {
+                _cloudWizardDraft.update { it.copy(isMigratingLocal = false) }
+            }
+        }
+    }
+
+    fun uninstallAndDisableCloudHost() {
+        val state = currentCloudWizardUiStateSnapshot()
+        if (state.isBusy) return
+        viewModelScope.launch {
+            _cloudWizardDraft.update {
+                it.copy(
+                    isUninstallingLocal = true,
+                    operationError = null,
+                )
+            }
+            try {
+                val result = try {
+                    tgCloudCoordinator.uninstallAndDisable()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                result.fold(
+                    onSuccess = {
+                        _cloudWizardDraft.update { it.copy(operationError = null) }
+                        _isCloudWizardOpen.value = false
+                        _events.trySend("已卸载云端守护并清除远端凭据，已恢复本机轮询兜底")
+                    },
+                    onFailure = { error ->
+                        val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "卸载远端守护失败"
+                        _cloudWizardDraft.update { it.copy(operationError = detail) }
+                        _events.trySend("卸载失败：$detail")
+                    },
+                )
+            } finally {
+                _cloudWizardDraft.update { it.copy(isUninstallingLocal = false) }
+            }
+        }
+    }
+
+    private fun currentCloudWizardUiStateSnapshot(): TgCloudWizardUiState =
+        buildCloudWizardUiState(ui = _uiState.value, draft = _cloudWizardDraft.value)
+
+    private fun buildCloudWizardUiState(
+        ui: TelegramBotUiState,
+        draft: TgCloudWizardDraft,
+    ): TgCloudWizardUiState {
+        val cloud = ui.cloudState
+        val settings = cloud.settings
+        val servers = ui.availableSshServers
+        val resolvedSelectedId = draft.selectedServerId
+            ?.takeIf { id -> servers.any { it.id == id } }
+            ?: settings.hostedServerId?.takeIf { id -> servers.any { it.id == id } }
+            ?: servers.firstOrNull { it.canRemoteExecute }?.id
+            ?: servers.firstOrNull()?.id
+
+        val isAlreadyHosted = settings.enabled && !settings.hostedServerId.isNullOrBlank()
+        val probeForSelected = resolvedSelectedId?.let { id ->
+            draft.envProbesByServerId[id]
+                ?: if (id == settings.hostedServerId) {
+                    cloud.lastEnvProbe?.toUiModel(probedAtEpochMillis = 0L)
+                } else {
+                    null
+                }
+        }
+
+        return TgCloudWizardUiState(
+            isAlreadyHosted = isAlreadyHosted,
+            hostedServerId = settings.hostedServerId,
+            availableServers = servers,
+            selectedServerId = resolvedSelectedId,
+            isProbingServer = draft.isProbingServer || cloud.isProbing,
+            envProbe = probeForSelected,
+            pollingTier = draft.pollingTier,
+            boundAccountUid = settings.boundAccountUid,
+            boundAccountUsername = settings.boundAccountUsername,
+            currentSessionUid = ui.currentSessionUid,
+            currentSessionUsername = ui.currentSessionUsername,
+            seekMailCloudOtpEnabled = draft.seekMailCloudOtpEnabled,
+            isSeekMailApiKeyConfigured = ui.isSeekMailApiKeyConfigured,
+            interactiveStatusCommandEnabled = draft.interactiveStatusCommandEnabled,
+            statusCommandConflictDisabled = settings.statusCommandConflictDisabled ||
+                cloud.lastPulledSnapshot?.statusCommandConflictDisabled == true,
+            useManualCookieOverride = draft.useManualCookieOverride,
+            manualCookieInput = draft.manualCookieInput,
+            manualUserAgentInput = draft.manualUserAgentInput,
+            outboundProxyInput = draft.outboundProxyInput,
+            hasCredentialUploadConsent = draft.hasCredentialUploadConsent,
+            isTelegramBotConfigured = ui.isConfigured,
+            hasUnsavedTelegramChanges = ui.hasUnsavedConnectionChanges,
+            isSendingRemoteTestPush = draft.isSendingRemoteTestPushLocal || cloud.isTestingPush,
+            remoteTestPushFeedback = draft.remoteTestPushFeedback,
+            remoteTestPushSuccess = draft.remoteTestPushSuccess,
+            isSubmittingDeploy = draft.isSubmittingDeployLocal || cloud.isDeploying,
+            isMigrating = draft.isMigratingLocal || cloud.isMigrating,
+            isUninstalling = draft.isUninstallingLocal || cloud.isUninstalling,
+            operationError = draft.operationError,
+        )
+    }
+
     private fun syncConfigFromStore(latestConfig: AlertForwardingConfig) {
         val previous = lastSyncedTelegram
         val next = latestConfig.telegram
@@ -732,7 +1584,15 @@ class TelegramBotViewModel(
     }
 
     companion object {
-        private fun createInitialState(config: AlertForwardingConfig): TelegramBotUiState {
+        private fun createInitialState(
+            config: AlertForwardingConfig,
+            cloudState: TgCloudCoordinatorState = TgCloudCoordinatorState(),
+            servers: List<SshServerProfile> = emptyList(),
+            restockCloudSettings: CloudRestockHostSettings = CloudRestockHostSettings(),
+            isSeekMailApiKeyConfigured: Boolean = false,
+            currentSessionUid: Long? = null,
+            currentSessionUsername: String = "",
+        ): TelegramBotUiState {
             val tg = config.telegram
             return TelegramBotUiState(
                 config = config,
@@ -743,6 +1603,12 @@ class TelegramBotViewModel(
                 disableNotification = tg.disableNotification,
                 botUsername = tg.botUsername.removePrefix("@").trim(),
                 chatTitle = tg.chatTitle,
+                cloudState = cloudState,
+                availableSshServers = servers,
+                restockCloudSettings = restockCloudSettings,
+                isSeekMailApiKeyConfigured = isSeekMailApiKeyConfigured,
+                currentSessionUid = currentSessionUid,
+                currentSessionUsername = currentSessionUsername,
             )
         }
 
@@ -751,6 +1617,21 @@ class TelegramBotViewModel(
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     return TelegramBotViewModel(alertForwarder = alertForwarder) as T
+                }
+            }
+
+        fun factory(container: AppContainer): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return TelegramBotViewModel(
+                        alertForwarder = container.alertForwarder,
+                        tgCloudCoordinator = container.tgCloudCoordinator,
+                        sshVaultRepository = container.sshVaultRepository,
+                        sessionRepository = container.sessionRepository,
+                        settingsRepository = container.settingsRepository,
+                        restockRepository = container.restockRepository,
+                    ) as T
                 }
             }
     }
