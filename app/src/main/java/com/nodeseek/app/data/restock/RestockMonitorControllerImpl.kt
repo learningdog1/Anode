@@ -9,6 +9,8 @@ import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
 import com.nodeseek.app.domain.radar.InAppMessageKind
 import com.nodeseek.app.domain.radar.InAppMessagePopup
 import com.nodeseek.app.domain.restock.CloudFlareSolverrMode
+import com.nodeseek.app.domain.restock.FlareSolverrConfig
+import com.nodeseek.app.domain.restock.FlareSolverrPingResult
 import com.nodeseek.app.domain.restock.NoOpRemoteRestockExecutionPort
 import com.nodeseek.app.domain.restock.RemoteRestockExecutionPort
 import com.nodeseek.app.domain.restock.RestockBackgroundPollOutcome
@@ -46,7 +48,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 
 /**
  * Default [RestockMonitorController] coordinating:
@@ -65,6 +69,8 @@ class RestockMonitorControllerImpl(
     private val alertForwarder: AlertForwarder = NoOpAlertForwarder,
     private val remoteExecutionPort: RemoteRestockExecutionPort = NoOpRemoteRestockExecutionPort,
     private val onCloudManualRefresh: (suspend () -> Boolean)? = null,
+    private val flareSolverrClient: FlareSolverrClient? = null,
+    private val jitterProvider: () -> Double = { Random.nextDouble(-BLOCK_JITTER_RATIO, BLOCK_JITTER_RATIO) },
 ) : RestockMonitorController {
 
     constructor(
@@ -77,6 +83,7 @@ class RestockMonitorControllerImpl(
         alertForwarder: AlertForwarder = NoOpAlertForwarder,
         remoteExecutionPort: RemoteRestockExecutionPort = NoOpRemoteRestockExecutionPort,
         onCloudManualRefresh: (suspend () -> Boolean)? = null,
+        flareSolverrClient: FlareSolverrClient? = null,
     ) : this(
         repository = repository,
         analyzer = analyzer,
@@ -87,6 +94,7 @@ class RestockMonitorControllerImpl(
         alertForwarder = alertForwarder,
         remoteExecutionPort = remoteExecutionPort,
         onCloudManualRefresh = onCloudManualRefresh,
+        flareSolverrClient = flareSolverrClient,
     )
 
     private val _runtimeStatus = MutableStateFlow(RestockRuntimeStatus())
@@ -99,9 +107,16 @@ class RestockMonitorControllerImpl(
     )
     override val inAppPopupEvents: Flow<InAppMessagePopup> = _inAppPopupEvents.asSharedFlow()
 
+    private data class WatchBackoffState(
+        val consecutiveBlocks: Int,
+        val nextAllowedEpochMillis: Long,
+        val targetModifiedAtEpochMillis: Long,
+    )
+
     private val lifecycleLock = Any()
     private val pollMutex = Mutex()
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
+    private val blockBackoffByWatchId = ConcurrentHashMap<String, WatchBackoffState>()
 
     private var isStarted: Boolean = false
     private var monitorJob: Job? = null
@@ -113,9 +128,20 @@ class RestockMonitorControllerImpl(
             isStarted = true
             if (watchObserverJob?.isActive != true) {
                 watchObserverJob = scope.launch {
+                    var previousIds = repository.watchItemsFlow.value.mapTo(HashSet()) { it.id }
                     repository.watchItemsFlow
                         .drop(1)
-                        .collect { wakeSignal.trySend(Unit) }
+                        .collect { items ->
+                            val currentIds = items.mapTo(HashSet()) { it.id }
+                            for (removedId in previousIds) {
+                                if (removedId !in currentIds) {
+                                    notificationHelper.cancelNotificationForWatch(removedId)
+                                    blockBackoffByWatchId.remove(removedId)
+                                }
+                            }
+                            previousIds = currentIds
+                            wakeSignal.trySend(Unit)
+                        }
                 }
             }
             if (settingsObserverJob?.isActive != true) {
@@ -196,6 +222,11 @@ class RestockMonitorControllerImpl(
         )
     }
 
+    override suspend fun testFlareSolverrConnection(config: FlareSolverrConfig): FlareSolverrPingResult {
+        val normalized = config.normalized()
+        return flareSolverrClient?.pingDetailed(normalized) ?: analyzer.pingFlareSolverr(normalized)
+    }
+
     override suspend fun checkWatchNow(watchId: String): StockAnalysisResult? =
         pollMutex.withLock {
             val target = repository.getWatchItemsSnapshot().firstOrNull { it.id == watchId }
@@ -209,8 +240,8 @@ class RestockMonitorControllerImpl(
                         lastErrorSummary = null,
                     )
                 }
-                val remoteAnalysis = try {
-                    probeViaRemoteIfActive(
+                val remoteProbeResult = try {
+                    probeViaRemoteResult(
                         settings = settings,
                         rawUrl = target.rawUrl,
                         customInStockKeyword = target.customInStockKeyword,
@@ -224,13 +255,18 @@ class RestockMonitorControllerImpl(
                         )
                     }
                 }
+                val remoteAnalysis = remoteProbeResult?.getOrNull()
                 if (remoteAnalysis != null) {
                     val event = repository.recordCheckResult(
                         watchId = target.id,
                         analysis = remoteAnalysis,
                     )
-                    if (event != null && settings.urgentNotificationsEnabled) {
-                        notificationHelper.postRestockUrgentNotification(event)
+                    if (event != null) {
+                        emitInAppRestockPopup(event)
+                        if (settings.urgentNotificationsEnabled) {
+                            notificationHelper.postRestockUrgentNotification(event)
+                            notificationHelper.cancelSummaryNotification()
+                        }
                     }
                     _runtimeStatus.update {
                         it.copy(
@@ -243,6 +279,33 @@ class RestockMonitorControllerImpl(
                         )
                     }
                     return@withLock remoteAnalysis
+                }
+
+                // When cloud hosting is still active & healthy (not in OFFLINE_FALLBACK), do NOT
+                // silently fall back to local phone HTTP polling (which would expose local IP).
+                val latestCloud = repository.getSettingsSnapshot().cloudHost
+                if (latestCloud.shouldPauseLocalPolling) {
+                    val failureReason = remoteProbeResult?.exceptionOrNull()?.message?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: "远端 VPS 探测连接失败"
+                    val errorAnalysis = StockAnalysisResult(
+                        rawUrl = target.rawUrl,
+                        resolvedOrderUrl = target.resolvedOrderUrl,
+                        finalUrl = target.resolvedOrderUrl,
+                        panelType = target.panelType,
+                        stockStatus = RestockStockStatus.CHECK_ERROR,
+                        matchedSignal = "远端 VPS 探测失败",
+                        errorMessage = "云端主机单次检测失败：$failureReason（云端托管运行中，未回退本机网络）",
+                        isTransientNetworkError = true,
+                        checkedAtEpochMillis = clockMillis(),
+                    )
+                    _runtimeStatus.update {
+                        it.copy(
+                            lastCheckEpochMillis = clockMillis(),
+                            lastErrorSummary = errorAnalysis.errorMessage,
+                        )
+                    }
+                    return@withLock errorAnalysis
                 }
             }
 
@@ -339,8 +402,31 @@ class RestockMonitorControllerImpl(
                 )
             }
 
+            val now = clockMillis()
+            val fgActive = isForegroundLoopActive()
+            val dueItems = enabledItems.filter { item ->
+                if (item.lastCheckedEpochMillis <= 0L) return@filter true
+                if (item.stockStatus == RestockStockStatus.CHECK_ERROR) return@filter true
+                val elapsed = now - item.lastCheckedEpochMillis
+                if (elapsed < 0L) return@filter true
+                val requiredMs = localIntervalMillis(item)
+                if (fgActive) {
+                    elapsed >= requiredMs
+                } else {
+                    val graceMs = if (requiredMs > BACKGROUND_DUE_GRACE_MS) BACKGROUND_DUE_GRACE_MS else 0L
+                    elapsed >= (requiredMs - graceMs)
+                }
+            }
+            if (dueItems.isEmpty()) {
+                return@withLock RestockBackgroundPollOutcome.Completed(
+                    checkedCount = 0,
+                    restockedCount = 0,
+                    errorCount = 0,
+                )
+            }
+
             val outcomes = inspectBatchLocked(
-                items = enabledItems,
+                items = dueItems,
                 urgentNotificationsEnabled = settings.urgentNotificationsEnabled,
             )
 
@@ -404,37 +490,120 @@ class RestockMonitorControllerImpl(
             }
 
             val now = clockMillis()
-            val dueItems = enabledItems.filter { item ->
-                val intervalMs = localIntervalMillis(item)
-                item.lastCheckedEpochMillis <= 0L || (now - item.lastCheckedEpochMillis) >= intervalMs
-            }
+            val hasCandidateDue = enabledItems.any { item -> isItemDueForForegroundPoll(item, now) }
 
-            if (dueItems.isNotEmpty()) {
+            if (hasCandidateDue) {
+                var didCheck = false
                 pollMutex.withLock {
                     val latestSettings = repository.getSettingsSnapshot()
                     if (latestSettings.isMonitorEnabled &&
                         !latestSettings.cloudHost.shouldPauseLocalPolling &&
                         _runtimeStatus.value.isRunningInForeground
                     ) {
-                        inspectBatchLocked(
-                            items = dueItems,
-                            urgentNotificationsEnabled = latestSettings.urgentNotificationsEnabled,
-                            emitInAppPopups = true,
-                        )
+                        val lockedNow = clockMillis()
+                        val freshDueItems = repository.getWatchItemsSnapshot()
+                            .filter { it.isEnabled && isItemDueForForegroundPoll(it, lockedNow) }
+                        if (freshDueItems.isNotEmpty()) {
+                            inspectBatchLocked(
+                                items = freshDueItems,
+                                urgentNotificationsEnabled = latestSettings.urgentNotificationsEnabled,
+                                emitInAppPopups = true,
+                            )
+                            didCheck = true
+                        }
                     }
                 }
-                continue
+                if (didCheck) {
+                    continue
+                }
+                val shouldLoopImmediately = synchronized(lifecycleLock) {
+                    !_runtimeStatus.value.isRunningInForeground || !isStarted
+                }
+                if (shouldLoopImmediately) {
+                    continue
+                }
+                val postLockSettings = repository.getSettingsSnapshot()
+                if (!postLockSettings.isMonitorEnabled || postLockSettings.cloudHost.shouldPauseLocalPolling) {
+                    continue
+                }
             }
 
-            val nextDueAt = enabledItems.minOf { item ->
-                item.lastCheckedEpochMillis + localIntervalMillis(item)
+            val latestEnabled = repository.getWatchItemsSnapshot().filter { it.isEnabled }
+            if (latestEnabled.isEmpty()) {
+                wakeSignal.receive()
+                continue
             }
+            val nextDueAt = latestEnabled.minOf { item -> nextForegroundDueAtMillis(item) }
             val waitMs = (nextDueAt - clockMillis()).coerceAtLeast(MIN_WAIT_SLICE_MS)
 
             withTimeoutOrNull(waitMs) {
                 wakeSignal.receive()
             }
         }
+    }
+
+    private fun isItemDueForForegroundPoll(item: RestockWatchItem, nowMillis: Long): Boolean {
+        if (item.lastCheckedEpochMillis <= 0L) return true
+        if (nowMillis < item.lastCheckedEpochMillis) return true
+        return nowMillis >= nextForegroundDueAtMillis(item)
+    }
+
+    private fun nextForegroundDueAtMillis(item: RestockWatchItem): Long {
+        if (item.lastCheckedEpochMillis <= 0L) return 0L
+        val regularDue = item.lastCheckedEpochMillis + localIntervalMillis(item)
+        val backoff = blockBackoffByWatchId[item.id]
+            ?.takeIf { it.targetModifiedAtEpochMillis == item.targetModifiedAtEpochMillis }
+        return if (backoff != null) maxOf(regularDue, backoff.nextAllowedEpochMillis) else regularDue
+    }
+
+    private fun updateWatchBlockBackoff(
+        item: RestockWatchItem,
+        analysis: StockAnalysisResult,
+        nowMillis: Long,
+    ) {
+        val isBlock = analysis.stockStatus == RestockStockStatus.CHECK_ERROR && (
+            analysis.httpStatusCode == 429 ||
+                analysis.httpStatusCode == 403 ||
+                analysis.matchedSignal.contains("Cloudflare", ignoreCase = true) ||
+                analysis.matchedSignal.contains("429")
+            )
+        if (isBlock) {
+            val prev = blockBackoffByWatchId[item.id]
+                ?.takeIf { it.targetModifiedAtEpochMillis == item.targetModifiedAtEpochMillis }
+            val nextBlocks = ((prev?.consecutiveBlocks ?: 0) + 1).coerceAtMost(10)
+            val multiplier = (1L shl minOf(nextBlocks, 4)).coerceAtMost(MAX_BLOCK_BACKOFF_MULTIPLIER)
+            val baseIntervalMs = localIntervalMillis(item)
+            val backedOffMs = minOf(MAX_BLOCK_BACKOFF_MILLIS, baseIntervalMs * multiplier)
+            val jitterFactor = 1.0 + jitterProvider().coerceIn(-BLOCK_JITTER_RATIO, BLOCK_JITTER_RATIO)
+            val effectiveDelayMs = (backedOffMs * jitterFactor).toLong().coerceAtLeast(baseIntervalMs)
+            blockBackoffByWatchId[item.id] = WatchBackoffState(
+                consecutiveBlocks = nextBlocks,
+                nextAllowedEpochMillis = nowMillis + effectiveDelayMs,
+                targetModifiedAtEpochMillis = item.targetModifiedAtEpochMillis,
+            )
+        } else if (analysis.stockStatus != RestockStockStatus.CHECK_ERROR) {
+            blockBackoffByWatchId.remove(item.id)
+        }
+    }
+
+    private fun emitInAppRestockPopup(event: RestockEventRecord) {
+        val pricePrefix = event.priceHint.trim().takeIf { it.isNotEmpty() }
+            ?.let { "$it · " }
+            .orEmpty()
+        val summary = "$pricePrefix${event.evidenceSummary.ifBlank { "检测到商品有货，点击查看补货动态" }}"
+        _inAppPopupEvents.tryEmit(
+            InAppMessagePopup(
+                dedupKey = "restock:${event.id}",
+                kind = InAppMessageKind.RESTOCK_AVAILABLE,
+                itemId = event.detectedAtEpochMillis,
+                senderUid = 0L,
+                senderName = event.panelType.displayName.ifBlank { "补货监控" },
+                title = event.watchTitle.ifBlank { "VPS 监控已补货" },
+                previewText = summary,
+                emittedAtEpochMillis = event.detectedAtEpochMillis,
+                restockEventId = event.id,
+            ),
+        )
     }
 
     private fun canUseRemoteProbe(settings: RestockMonitorSettings): Boolean {
@@ -449,7 +618,19 @@ class RestockMonitorControllerImpl(
         rawUrl: String,
         customInStockKeyword: String,
         customOutOfStockKeyword: String,
-    ): StockAnalysisResult? {
+    ): StockAnalysisResult? = probeViaRemoteResult(
+        settings = settings,
+        rawUrl = rawUrl,
+        customInStockKeyword = customInStockKeyword,
+        customOutOfStockKeyword = customOutOfStockKeyword,
+    )?.getOrNull()
+
+    private suspend fun probeViaRemoteResult(
+        settings: RestockMonitorSettings,
+        rawUrl: String,
+        customInStockKeyword: String,
+        customOutOfStockKeyword: String,
+    ): Result<StockAnalysisResult>? {
         if (!canUseRemoteProbe(settings)) return null
         val cloud = settings.cloudHost
         val serverId = cloud.hostedServerId ?: return null
@@ -464,11 +645,11 @@ class RestockMonitorControllerImpl(
                 flareSolverrEnabled = flareEnabled,
                 flareSolverrUrl = flareUrl,
                 flareSolverrTimeoutMillis = cloud.flareSolverrTimeoutMillis,
-            ).getOrNull()
+            )
         } catch (c: CancellationException) {
             throw c
-        } catch (_: Throwable) {
-            null
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -534,26 +715,15 @@ class RestockMonitorControllerImpl(
                                 watchId = item.id,
                                 analysis = analysis,
                             )
+                            updateWatchBlockBackoff(
+                                item = item,
+                                analysis = analysis,
+                                nowMillis = analysis.checkedAtEpochMillis.takeIf { it > 0L } ?: clockMillis(),
+                            )
                             if (event != null) {
                                 batchTriggeredEvents.add(event)
                                 if (emitInAppPopups) {
-                                    val pricePrefix = event.priceHint.trim().takeIf { it.isNotEmpty() }
-                                        ?.let { "$it · " }
-                                        .orEmpty()
-                                    val summary = "$pricePrefix${event.evidenceSummary.ifBlank { "检测到商品有货，点击查看补货动态" }}"
-                                    _inAppPopupEvents.tryEmit(
-                                        InAppMessagePopup(
-                                            dedupKey = "restock:${event.id}",
-                                            kind = InAppMessageKind.RESTOCK_AVAILABLE,
-                                            itemId = event.detectedAtEpochMillis,
-                                            senderUid = 0L,
-                                            senderName = event.panelType.displayName.ifBlank { "补货监控" },
-                                            title = event.watchTitle.ifBlank { "VPS 监控已补货" },
-                                            previewText = summary,
-                                            emittedAtEpochMillis = event.detectedAtEpochMillis,
-                                            restockEventId = event.id,
-                                        ),
-                                    )
+                                    emitInAppRestockPopup(event)
                                 }
                                 if (urgentNotificationsEnabled &&
                                     individualNotifiedCount.incrementAndGet() <=
@@ -592,11 +762,13 @@ class RestockMonitorControllerImpl(
                 }.awaitAll()
             }
 
-            if (urgentNotificationsEnabled &&
-                batchTriggeredEvents.size > RestockNotificationHelper.MAX_INDIVIDUAL_RESTOCK_NOTIFICATIONS
-            ) {
-                val snapshot = synchronized(batchTriggeredEvents) { batchTriggeredEvents.toList() }
-                notificationHelper.postRestockSummaryNotification(snapshot)
+            if (urgentNotificationsEnabled && batchTriggeredEvents.isNotEmpty()) {
+                if (batchTriggeredEvents.size > RestockNotificationHelper.MAX_INDIVIDUAL_RESTOCK_NOTIFICATIONS) {
+                    val snapshot = synchronized(batchTriggeredEvents) { batchTriggeredEvents.toList() }
+                    notificationHelper.postRestockSummaryNotification(snapshot)
+                } else {
+                    notificationHelper.cancelSummaryNotification()
+                }
             }
 
             val firstError = outcomes.firstOrNull {
@@ -625,6 +797,10 @@ class RestockMonitorControllerImpl(
     companion object {
         private const val MAX_CONCURRENT_CHECKS = 3
         private const val MIN_WAIT_SLICE_MS = 2_000L
+        private const val BACKGROUND_DUE_GRACE_MS = 15_000L
+        private const val MAX_BLOCK_BACKOFF_MULTIPLIER = 16L
+        private const val MAX_BLOCK_BACKOFF_MILLIS = 1_800_000L
+        private const val BLOCK_JITTER_RATIO = 0.15
 
         internal fun defaultIsUnmeteredNetwork(context: Context): Boolean {
             return runCatching {

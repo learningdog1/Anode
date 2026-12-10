@@ -2,6 +2,7 @@ package com.nodeseek.app.data.restock
 
 import com.nodeseek.app.data.network.UserAgentProvider
 import com.nodeseek.app.domain.restock.FlareSolverrConfig
+import com.nodeseek.app.domain.restock.FlareSolverrPingResult
 import com.nodeseek.app.domain.restock.MerchantPanelType
 import com.nodeseek.app.domain.restock.RestockMonitorSettings
 import com.nodeseek.app.domain.restock.RestockStockStatus
@@ -12,6 +13,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -21,6 +25,8 @@ import org.jsoup.nodes.Element
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -46,6 +52,11 @@ class StockPageAnalyzer(
 
     private val cfProtectedHosts: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
 
+    internal suspend fun pingFlareSolverr(config: FlareSolverrConfig): FlareSolverrPingResult {
+        val client = flareSolverrClient ?: FlareSolverrClient()
+        return client.pingDetailed(config.normalized())
+    }
+
     private fun isHostCfProtected(host: String, nowMillis: Long): Boolean {
         if (host.isEmpty()) return false
         val recordedAt = cfProtectedHosts[host] ?: return false
@@ -59,7 +70,28 @@ class StockPageAnalyzer(
 
     private fun markHostCfProtected(host: String, nowMillis: Long) {
         if (host.isEmpty()) return
+        if (cfProtectedHosts.size >= MAX_CF_HOST_CACHE_ENTRIES && !cfProtectedHosts.containsKey(host)) {
+            val iter = cfProtectedHosts.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                val age = nowMillis - entry.value
+                if (age < 0L || age >= CF_HOST_CACHE_TTL_MILLIS) {
+                    iter.remove()
+                }
+            }
+            if (cfProtectedHosts.size >= MAX_CF_HOST_CACHE_ENTRIES) {
+                val oldestKey = cfProtectedHosts.entries.minByOrNull { it.value }?.key
+                if (oldestKey != null) {
+                    cfProtectedHosts.remove(oldestKey)
+                }
+            }
+        }
         cfProtectedHosts[host] = nowMillis
+    }
+
+    private fun evictHostCfProtected(host: String) {
+        if (host.isEmpty()) return
+        cfProtectedHosts.remove(host)
     }
 
     suspend fun analyzeUrl(
@@ -92,8 +124,10 @@ class StockPageAnalyzer(
 
         // Hosts that previously served a CF challenge go straight to FlareSolverr while within TTL:
         // the direct OkHttp fetch is doomed and typically burns ~5s waiting on the challenge page.
+        // If FlareSolverr transiently fails, evict the host entry (and self-heal via a single direct
+        // fetch when FlareSolverr itself is unreachable so lifted UAM recovers automatically).
         if (flareSolverrConfig != null && isHostCfProtected(targetHost, checkedAt)) {
-            return@withContext analyzeViaFlareSolverr(
+            val viaFs = analyzeViaFlareSolverrInternal(
                 rawUrl = rawUrl,
                 resolvedOrderUrl = resolvedUrl,
                 targetUrl = resolvedUrl,
@@ -104,33 +138,37 @@ class StockPageAnalyzer(
                 customOutOfStockKeyword = customOutOfStockKeyword,
                 flareSolverrConfig = flareSolverrConfig,
             )
+            val failure = viaFs.failure
+            if (failure != null && failure.isTransient) {
+                evictHostCfProtected(targetHost)
+                if (failure.isUnreachable) {
+                    val directSelfHeal = tryDirectFetchSelfHeal(
+                        rawUrl = rawUrl,
+                        resolvedUrl = resolvedUrl,
+                        targetHost = targetHost,
+                        checkedAt = checkedAt,
+                        customInStockKeyword = customInStockKeyword,
+                        customOutOfStockKeyword = customOutOfStockKeyword,
+                    )
+                    if (directSelfHeal != null) {
+                        return@withContext directSelfHeal
+                    }
+                }
+            }
+            return@withContext viaFs.result
         }
 
-        val request = try {
-            Request.Builder()
-                .url(resolvedUrl)
-                .get()
-                .header("User-Agent", userAgentProvider())
-                .header(
-                    "Accept",
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                )
-                .header("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
-                .header("Cache-Control", "no-cache")
-                .build()
-        } catch (t: Throwable) {
-            return@withContext StockAnalysisResult(
-                rawUrl = rawUrl,
-                resolvedOrderUrl = resolvedUrl,
-                finalUrl = resolvedUrl,
-                panelType = initialPanel,
-                stockStatus = RestockStockStatus.CHECK_ERROR,
-                matchedSignal = "无效 URL",
-                errorMessage = t.message ?: "链接解析失败",
-                isTransientNetworkError = false,
-                checkedAtEpochMillis = checkedAt,
-            )
-        }
+        val request = buildDirectGetRequest(resolvedUrl) ?: return@withContext StockAnalysisResult(
+            rawUrl = rawUrl,
+            resolvedOrderUrl = resolvedUrl,
+            finalUrl = resolvedUrl,
+            panelType = initialPanel,
+            stockStatus = RestockStockStatus.CHECK_ERROR,
+            matchedSignal = "无效 URL",
+            errorMessage = "链接解析失败",
+            isTransientNetworkError = false,
+            checkedAtEpochMillis = checkedAt,
+        )
 
         try {
             val fetched = executeFetchCancellable(request)
@@ -140,7 +178,13 @@ class StockPageAnalyzer(
             val rawBody = fetched.body
 
             if (isCloudflareChallenge(statusCode, cfMitigated, rawBody)) {
-                markHostCfProtected(targetHost, checkedAt)
+                val finalHost = runCatching { URI(finalUrl).host?.lowercase()?.trim() }.getOrNull().orEmpty()
+                // Cache the final challenged host (never poison an unrelated redirector/shortener host).
+                val hostToCache = when {
+                    finalHost.isEmpty() || finalHost == targetHost -> targetHost
+                    else -> finalHost
+                }
+                markHostCfProtected(hostToCache, checkedAt)
                 if (flareSolverrConfig != null) {
                     return@withContext analyzeViaFlareSolverr(
                         rawUrl = rawUrl,
@@ -257,20 +301,26 @@ class StockPageAnalyzer(
         }
 
         val doc = Jsoup.parse(html, finalUrl.ifBlank { resolvedOrderUrl })
+        // Clone and strip non-visible script/style/svg tags once so title, price, and stock
+        // heuristics never pick up inline JS/CSS/SVG text.
+        val cleanedDoc = doc.clone()
+        cleanedDoc.select("script, style, noscript, template, svg").remove()
+
         val panelType = detectPanelType(
             resolvedUrl = resolvedOrderUrl,
             finalUrl = finalUrl,
             doc = doc,
             rawHtml = html,
         )
-        val detectedTitle = extractProductTitle(doc, finalUrl.ifBlank { resolvedOrderUrl })
-        val detectedPriceHint = extractPriceHint(doc)
+        val detectedTitle = extractProductTitle(cleanedDoc, finalUrl.ifBlank { resolvedOrderUrl })
+        val detectedPriceHint = extractPriceHint(cleanedDoc)
 
         val evaluation = evaluateStockStatus(
             panelType = panelType,
             resolvedUrl = resolvedOrderUrl,
             finalUrl = finalUrl,
-            doc = doc,
+            rawDoc = doc,
+            cleanedDoc = cleanedDoc,
             httpStatusCode = httpStatusCode,
             customInStockKeyword = customInStockKeyword,
             customOutOfStockKeyword = customOutOfStockKeyword,
@@ -292,6 +342,69 @@ class StockPageAnalyzer(
         )
     }
 
+    private data class FlareSolverrAnalysisAttempt(
+        val result: StockAnalysisResult,
+        val failure: FlareSolverrOutcome.Failure? = null,
+    )
+
+    private fun buildDirectGetRequest(url: String): Request? = runCatching {
+        Request.Builder()
+            .url(url)
+            .get()
+            .header("User-Agent", userAgentProvider())
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            )
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+            .header("Cache-Control", "no-cache")
+            .build()
+    }.getOrNull()
+
+    private suspend fun tryDirectFetchSelfHeal(
+        rawUrl: String,
+        resolvedUrl: String,
+        targetHost: String,
+        checkedAt: Long,
+        customInStockKeyword: String,
+        customOutOfStockKeyword: String,
+    ): StockAnalysisResult? {
+        val request = buildDirectGetRequest(resolvedUrl) ?: return null
+        val fetched = try {
+            executeFetchCancellable(request)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            return null
+        }
+
+        if (isCloudflareChallenge(fetched.statusCode, fetched.cfMitigated, fetched.body)) {
+            val finalHost = runCatching { URI(fetched.finalUrl).host?.lowercase()?.trim() }.getOrNull().orEmpty()
+            val hostToCache = if (finalHost.isEmpty() || finalHost == targetHost) targetHost else finalHost
+            markHostCfProtected(hostToCache, checkedAt)
+            return null
+        }
+
+        validateHttpErrorStatus(
+            rawUrl = rawUrl,
+            resolvedOrderUrl = resolvedUrl,
+            finalUrl = fetched.finalUrl,
+            statusCode = fetched.statusCode,
+            checkedAt = checkedAt,
+        )?.let { return it }
+
+        return analyzeHtml(
+            rawUrl = rawUrl,
+            resolvedOrderUrl = resolvedUrl,
+            finalUrl = fetched.finalUrl,
+            html = fetched.body,
+            httpStatusCode = fetched.statusCode,
+            customInStockKeyword = customInStockKeyword,
+            customOutOfStockKeyword = customOutOfStockKeyword,
+            checkedAtEpochMillis = checkedAt,
+        )
+    }
+
     /**
      * FlareSolverr fallback path for Cloudflare-protected merchant pages: delegates the
      * fetch to the user's self-hosted service and reuses the deterministic [analyzeHtml]
@@ -307,9 +420,42 @@ class StockPageAnalyzer(
         customInStockKeyword: String,
         customOutOfStockKeyword: String,
         flareSolverrConfig: FlareSolverrConfig,
-    ): StockAnalysisResult {
+    ): StockAnalysisResult = analyzeViaFlareSolverrInternal(
+        rawUrl = rawUrl,
+        resolvedOrderUrl = resolvedOrderUrl,
+        targetUrl = targetUrl,
+        httpStatusCode = httpStatusCode,
+        panelType = panelType,
+        checkedAt = checkedAt,
+        customInStockKeyword = customInStockKeyword,
+        customOutOfStockKeyword = customOutOfStockKeyword,
+        flareSolverrConfig = flareSolverrConfig,
+    ).result
+
+    private suspend fun analyzeViaFlareSolverrInternal(
+        rawUrl: String,
+        resolvedOrderUrl: String,
+        targetUrl: String,
+        httpStatusCode: Int,
+        panelType: MerchantPanelType,
+        checkedAt: Long,
+        customInStockKeyword: String,
+        customOutOfStockKeyword: String,
+        flareSolverrConfig: FlareSolverrConfig,
+    ): FlareSolverrAnalysisAttempt {
         val client = flareSolverrClient
-            ?: return cfChallengeErrorResult(rawUrl, resolvedOrderUrl, targetUrl, httpStatusCode, panelType, checkedAt, failure = null)
+            ?: return FlareSolverrAnalysisAttempt(
+                result = cfChallengeErrorResult(
+                    rawUrl = rawUrl,
+                    resolvedOrderUrl = resolvedOrderUrl,
+                    targetUrl = targetUrl,
+                    httpStatusCode = httpStatusCode,
+                    panelType = panelType,
+                    checkedAt = checkedAt,
+                    failure = null,
+                    usedFlareSolverr = false,
+                ),
+            )
 
         return when (val outcome = client.requestGet(flareSolverrConfig, targetUrl)) {
             is FlareSolverrOutcome.Solved -> {
@@ -318,16 +464,19 @@ class StockPageAnalyzer(
                 val resolvedPanel = detectPanelFromUrls(resolvedOrderUrl, solvedUrl)
 
                 if (isCloudflareChallenge(solvedStatus, "", outcome.html)) {
-                    return cfChallengeErrorResult(
-                        rawUrl = rawUrl,
-                        resolvedOrderUrl = resolvedOrderUrl,
-                        targetUrl = solvedUrl,
-                        httpStatusCode = solvedStatus,
-                        panelType = resolvedPanel,
-                        checkedAt = checkedAt,
-                        failure = FlareSolverrOutcome.Failure(
-                            reason = "解盾后页面仍停留在 Cloudflare 安全验证 (HTTP $solvedStatus)",
-                            isTransient = false,
+                    return FlareSolverrAnalysisAttempt(
+                        result = cfChallengeErrorResult(
+                            rawUrl = rawUrl,
+                            resolvedOrderUrl = resolvedOrderUrl,
+                            targetUrl = solvedUrl,
+                            httpStatusCode = solvedStatus,
+                            panelType = resolvedPanel,
+                            checkedAt = checkedAt,
+                            failure = FlareSolverrOutcome.Failure(
+                                reason = "解盾后页面仍停留在 Cloudflare 安全验证 (HTTP $solvedStatus)",
+                                isTransient = false,
+                            ),
+                            usedFlareSolverr = true,
                         ),
                     )
                 }
@@ -339,7 +488,7 @@ class StockPageAnalyzer(
                     statusCode = solvedStatus,
                     checkedAt = checkedAt,
                 )?.let { errorResult ->
-                    return errorResult.copy(usedFlareSolverr = true)
+                    return FlareSolverrAnalysisAttempt(result = errorResult.copy(usedFlareSolverr = true))
                 }
 
                 val analysis = analyzeHtml(
@@ -352,18 +501,24 @@ class StockPageAnalyzer(
                     customOutOfStockKeyword = customOutOfStockKeyword,
                     checkedAtEpochMillis = checkedAt,
                 )
-                analysis.copy(
-                    matchedSignal = "CF 盾已突破（FlareSolverr）· ${analysis.matchedSignal}",
-                    usedFlareSolverr = true,
+                FlareSolverrAnalysisAttempt(
+                    result = analysis.copy(
+                        matchedSignal = "CF 盾已突破（FlareSolverr）· ${analysis.matchedSignal}",
+                        usedFlareSolverr = true,
+                    ),
                 )
             }
-            is FlareSolverrOutcome.Failure -> cfChallengeErrorResult(
-                rawUrl = rawUrl,
-                resolvedOrderUrl = resolvedOrderUrl,
-                targetUrl = targetUrl,
-                httpStatusCode = httpStatusCode,
-                panelType = panelType,
-                checkedAt = checkedAt,
+            is FlareSolverrOutcome.Failure -> FlareSolverrAnalysisAttempt(
+                result = cfChallengeErrorResult(
+                    rawUrl = rawUrl,
+                    resolvedOrderUrl = resolvedOrderUrl,
+                    targetUrl = targetUrl,
+                    httpStatusCode = httpStatusCode,
+                    panelType = panelType,
+                    checkedAt = checkedAt,
+                    failure = outcome,
+                    usedFlareSolverr = false,
+                ),
                 failure = outcome,
             )
         }
@@ -376,9 +531,49 @@ class StockPageAnalyzer(
         val body: String,
     )
 
+    /**
+     * In-memory per-request [CookieJar] preserving session cookies across WHMCS / HostBill
+     * `cart.php?a=add&pid=X -> 302 -> cart.php?a=confproduct&i=0` redirect chains without
+     * persisting stale carts or session cookies across separate polls.
+     */
+    private class EphemeralCookieJar : CookieJar {
+        private val lock = Any()
+        private val cookies = ArrayList<Cookie>()
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            if (cookies.isEmpty()) return
+            synchronized(lock) {
+                val now = System.currentTimeMillis()
+                for (incoming in cookies) {
+                    this.cookies.removeAll { existing ->
+                        existing.name == incoming.name &&
+                            existing.domain.equals(incoming.domain, ignoreCase = true) &&
+                            existing.path == incoming.path
+                    }
+                    if (incoming.expiresAt > now) {
+                        this.cookies.add(incoming)
+                    }
+                }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(lock) {
+            val now = System.currentTimeMillis()
+            cookies.removeAll { it.expiresAt <= now }
+            cookies.filter { it.matches(url) }
+        }
+    }
+
     private suspend fun executeFetchCancellable(request: Request): FetchedHttpPage =
         suspendCancellableCoroutine { continuation ->
-            val call = httpClient.newCall(request)
+            val fetchClient = if (httpClient.cookieJar === CookieJar.NO_COOKIES) {
+                httpClient.newBuilder()
+                    .cookieJar(EphemeralCookieJar())
+                    .build()
+            } else {
+                httpClient
+            }
+            val call = fetchClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -471,6 +666,7 @@ class StockPageAnalyzer(
         panelType: MerchantPanelType,
         checkedAt: Long,
         failure: FlareSolverrOutcome.Failure?,
+        usedFlareSolverr: Boolean = false,
     ): StockAnalysisResult = StockAnalysisResult(
         rawUrl = rawUrl,
         resolvedOrderUrl = resolvedOrderUrl,
@@ -485,6 +681,7 @@ class StockPageAnalyzer(
             "站点触发 Cloudflare 验证，可在补货设置中配置 FlareSolverr 自动突破"
         },
         isTransientNetworkError = failure?.isTransient ?: false,
+        usedFlareSolverr = usedFlareSolverr,
         checkedAtEpochMillis = checkedAt,
     )
 
@@ -506,15 +703,12 @@ class StockPageAnalyzer(
         panelType: MerchantPanelType,
         resolvedUrl: String,
         finalUrl: String,
-        doc: Document,
+        rawDoc: Document,
+        cleanedDoc: Document,
         httpStatusCode: Int = 200,
         customInStockKeyword: String,
         customOutOfStockKeyword: String,
     ): StockEvaluation {
-        // Clone and strip non-visible script/style tags so inline JS error strings never false-trigger.
-        val cleanedDoc = doc.clone()
-        cleanedDoc.select("script, style, noscript, template, svg").remove()
-
         val fullVisibleText = collectVisibleTextWithInputValues(cleanedDoc.body())
 
         // ------------------------------------------------------------------
@@ -569,9 +763,16 @@ class StockPageAnalyzer(
             return it
         }
 
-        // Narrow scope to main product container when present to avoid navbar/footer noise.
+        // Narrow scope to main product container when present to avoid navbar/footer/related-product noise.
         val focusRoot = selectFocusContainer(cleanedDoc, panelType)
-        val focusText = collectVisibleTextWithInputValues(focusRoot)
+        val ctaInspection = inspectPurchaseButtons(focusRoot)
+        val hasActiveProductForm = hasVisibleWhmcsConfigForm(panelType, focusRoot) ||
+            hasActiveOrderForm(focusRoot) ||
+            ctaInspection.enabledPurchaseButtons.isNotEmpty()
+        val focusText = collectVisibleTextWithInputValues(
+            root = focusRoot,
+            excludeSelectableDropdownOos = hasActiveProductForm,
+        )
         val sanitizedFocusText = stripNegatedOutOfStockPhrases(focusText)
 
         // ------------------------------------------------------------------
@@ -586,8 +787,17 @@ class StockPageAnalyzer(
             )
         }
 
-        // Check explicit numeric stock counts first (`0 Available` vs `12 Available`)
-        val stockCountMatch = extractExplicitStockCount(sanitizedFocusText)
+        // Check explicit numeric stock counts first (`0 Available` vs `12 Available` / `1,000 Available`).
+        // Inspect dedicated stock/qty elements individually before falling back to full focus text so
+        // adjacent inline `<span>` elements without whitespace (e.g. `<span>Plan</span><span class="qty">10 Available</span>`)
+        // never lose their leading word boundary.
+        val elementStockCount = extractStockCountFromStatusElements(focusRoot)
+        val textStockCount = extractExplicitStockCount(sanitizedFocusText)
+        val stockCountMatch = when {
+            elementStockCount?.count == 0 -> elementStockCount
+            textStockCount?.count == 0 -> textStockCount
+            else -> elementStockCount ?: textStockCount
+        }
         if (stockCountMatch != null) {
             if (stockCountMatch.count == 0) {
                 return StockEvaluation(
@@ -609,7 +819,6 @@ class StockPageAnalyzer(
         // ------------------------------------------------------------------
         // 4. Purchase Button State (Disabled vs Enabled Order CTA)
         // ------------------------------------------------------------------
-        val ctaInspection = inspectPurchaseButtons(focusRoot)
         if (ctaInspection.hasAnyPurchaseButton &&
             ctaInspection.enabledPurchaseButtons.isEmpty() &&
             ctaInspection.disabledPurchaseButtons.isNotEmpty()
@@ -625,11 +834,13 @@ class StockPageAnalyzer(
         // 5. Panel-Specific & General In-Stock Signals
         // ------------------------------------------------------------------
         if (panelType == MerchantPanelType.WHMCS) {
-            val whmcsConfigForm = focusRoot.selectFirst(
+            val whmcsConfigForm = focusRoot.select(
                 "#frmConfigureProduct, form[action*=cart.php], #btnCompleteProductConfig",
-            )
-            val hasBillingCycleSelect = focusRoot.selectFirst("select[name=billingcycle], #inputBillingcycle") != null
-            val completeBtn = focusRoot.selectFirst("#btnCompleteProductConfig, #btnCheckout")
+            ).firstOrNull { !isElementHidden(it) }
+            val hasBillingCycleSelect = focusRoot.select("select[name=billingcycle], #inputBillingcycle")
+                .any { !isElementHidden(it) }
+            val completeBtn = focusRoot.select("#btnCompleteProductConfig, #btnCheckout")
+                .firstOrNull { !isElementHidden(it) }
             val completeBtnDisabled = completeBtn != null && isElementDisabled(completeBtn)
             if (completeBtnDisabled) {
                 return StockEvaluation(
@@ -687,7 +898,7 @@ class StockPageAnalyzer(
             )
         }
 
-        if (httpStatusCode == 200 && isUnrenderedSpaShell(doc, cleanedDoc, fullVisibleText)) {
+        if (httpStatusCode == 200 && isUnrenderedSpaShell(rawDoc, cleanedDoc, fullVisibleText)) {
             return StockEvaluation(
                 status = RestockStockStatus.UNKNOWN,
                 signal = SPA_DYNAMIC_SHELL_SIGNAL,
@@ -698,6 +909,18 @@ class StockPageAnalyzer(
             status = RestockStockStatus.UNKNOWN,
             signal = "未识别到明确库存标识，建议配置自定义关键词",
         )
+    }
+
+    private fun hasVisibleWhmcsConfigForm(panelType: MerchantPanelType, focusRoot: Element): Boolean {
+        if (panelType != MerchantPanelType.WHMCS) return false
+        val whmcsConfigForm = focusRoot.select(
+            "#frmConfigureProduct, form[action*=cart.php], #btnCompleteProductConfig",
+        ).firstOrNull { !isElementHidden(it) }
+        val hasBillingCycleSelect = focusRoot.select("select[name=billingcycle], #inputBillingcycle")
+            .any { !isElementHidden(it) }
+        val completeBtn = focusRoot.select("#btnCompleteProductConfig, #btnCheckout")
+            .firstOrNull { !isElementHidden(it) && !isElementDisabled(it) }
+        return (whmcsConfigForm != null && hasBillingCycleSelect) || completeBtn != null
     }
 
     private fun isUnrenderedSpaShell(
@@ -787,26 +1010,46 @@ class StockPageAnalyzer(
                 "main",
             )
             MerchantPanelType.GENERIC -> listOf(
+                ".single-product .product",
+                ".woocommerce div.product",
+                ".product-single",
+                ".product-detail",
+                ".product-page",
+                "product-info",
                 "main",
                 "#main",
                 "#main-body",
-                ".product-detail",
-                ".product-page",
                 ".order-container",
                 "#order-boxes",
             )
         }
 
         for (selector in preferredSelectors) {
-            val found = doc.selectFirst(selector)
-            if (found != null && found.text().trim().length >= 8) {
-                return found
+            val found = doc.select(selector).firstOrNull { !isElementHidden(it) && it.text().trim().length >= 8 }
+            if (found != null) {
+                return stripSecondaryRecommendationNoise(found)
             }
         }
 
         val bodyClone = (doc.body() ?: doc).clone()
-        bodyClone.select("header, nav, footer, .navbar, .site-header, .site-footer").remove()
+        bodyClone.select(
+            "header, nav, footer, .navbar, .site-header, .site-footer, $SECONDARY_RECOMMENDATION_SELECTOR",
+        ).remove()
         return if (bodyClone.text().trim().length >= 8) bodyClone else (doc.body() ?: doc)
+    }
+
+    private fun stripSecondaryRecommendationNoise(container: Element): Element {
+        if (container.selectFirst(SECONDARY_RECOMMENDATION_SELECTOR) == null) return container
+        val cloned = container.clone()
+        cloned.select(SECONDARY_RECOMMENDATION_SELECTOR).remove()
+        return if (cloned.text().trim().length >= 8) cloned else container
+    }
+
+    private fun visibleElementText(el: Element): String {
+        if (el.childrenSize() == 0) return el.text().trim()
+        val clone = el.clone()
+        pruneHiddenDescendants(clone)
+        return clone.text().trim()
     }
 
     private fun findOutOfStockElementSignal(root: Element): String? {
@@ -816,7 +1059,7 @@ class StockPageAnalyzer(
         )
         for (el in explicitOosEls) {
             if (isElementHidden(el)) continue
-            val text = el.text().trim()
+            val text = visibleElementText(el)
             if (text.isNotBlank()) {
                 return "检测到缺货元素：${text.take(40)}"
             }
@@ -831,7 +1074,7 @@ class StockPageAnalyzer(
         )
         for (el in alertEls) {
             if (isElementHidden(el)) continue
-            val text = stripNegatedOutOfStockPhrases(el.text().trim())
+            val text = stripNegatedOutOfStockPhrases(visibleElementText(el))
             val oosKw = findFirstOutOfStockKeyword(text)
             if (oosKw != null) {
                 return "提示栏命中缺货：$oosKw"
@@ -850,7 +1093,7 @@ class StockPageAnalyzer(
         val banners = body.select(".alert-danger, .errorbox")
         for (el in banners) {
             if (isElementHidden(el)) continue
-            val text = stripNegatedOutOfStockPhrases(el.text().trim())
+            val text = stripNegatedOutOfStockPhrases(visibleElementText(el))
             if (text.isEmpty() || text.length > 300) continue
             val oosKw = findFirstOutOfStockKeyword(text)
             if (oosKw != null) return "页面提示栏命中缺货：$oosKw"
@@ -864,19 +1107,24 @@ class StockPageAnalyzer(
         finalUrlLower: String,
         cleanedDoc: Document,
     ): StockEvaluation? {
-        val hasProductConfig = cleanedDoc.selectFirst(
+        val hasProductConfig = cleanedDoc.select(
             "#frmConfigureProduct, select[name=billingcycle], #inputBillingcycle, #btnCompleteProductConfig",
-        ) != null
+        ).any { !isElementHidden(it) }
         if (hasProductConfig) return null
 
         val pathLower = runCatching { URI(finalUrlLower).path?.lowercase().orEmpty() }
             .getOrDefault(finalUrlLower)
         val isLoginPath = LOGIN_URL_PATH_REGEX.containsMatchIn(pathLower) ||
             (pathLower.endsWith("/clientarea.php") && !finalUrlLower.contains("action=product"))
-        val hasPasswordInput = cleanedDoc.selectFirst("input[type=password]") != null
+        val hasPasswordInput = cleanedDoc.select("input[type=password]").any { input ->
+            !isElementHidden(input) && !isServerProvisionPasswordInput(input)
+        }
         val titleAndHeading = buildString {
             append(cleanedDoc.title()).append(' ')
-            cleanedDoc.select("h1, h2").take(2).forEach { append(it.text()).append(' ') }
+            cleanedDoc.select("h1, h2")
+                .filterNot { isElementHidden(it) }
+                .take(2)
+                .forEach { append(it.text()).append(' ') }
         }.lowercase()
         val hasLoginHeading = LOGIN_HEADING_REGEX.containsMatchIn(titleAndHeading)
 
@@ -892,19 +1140,38 @@ class StockPageAnalyzer(
         return null
     }
 
+    private fun isServerProvisionPasswordInput(input: Element): Boolean {
+        val nameOrId = "${input.attr("name")} ${input.id()}".lowercase()
+        if (SERVER_PROVISION_PASSWORD_REGEX.containsMatchIn(nameOrId)) return true
+        var parent = input.parent()
+        while (parent != null) {
+            if (parent.tagName().equals("form", ignoreCase = true)) {
+                val formId = parent.id().lowercase()
+                val formAction = parent.attr("action").lowercase()
+                if (formId.contains("configure") ||
+                    formAction.contains("confproduct") ||
+                    parent.selectFirst("input[name=hostname], select[name=billingcycle], input[name=pid]") != null
+                ) {
+                    return true
+                }
+            }
+            parent = parent.parent()
+        }
+        return false
+    }
+
     private fun detectSoftNotFoundOrMaintenance(cleanedDoc: Document): StockEvaluation? {
-        val hasProductConfig = cleanedDoc.selectFirst(
+        val hasProductConfig = cleanedDoc.select(
             "#frmConfigureProduct, select[name=billingcycle], #inputBillingcycle, #btnCompleteProductConfig",
-        ) != null
+        ).any { !isElementHidden(it) }
         if (hasProductConfig) return null
 
         val titleAndHeadings = buildString {
             append(cleanedDoc.title()).append('\n')
-            cleanedDoc.select("h1, h2, .alert-danger, .errorbox").take(4).forEach {
-                if (!isElementHidden(it)) {
-                    append(it.text()).append('\n')
-                }
-            }
+            cleanedDoc.select("h1, h2, .alert-danger, .errorbox")
+                .filterNot { isElementHidden(it) }
+                .take(4)
+                .forEach { append(it.text()).append('\n') }
         }
         if (MAINTENANCE_REGEX.containsMatchIn(titleAndHeadings)) {
             return StockEvaluation(
@@ -945,9 +1212,14 @@ class StockPageAnalyzer(
         if (WHMCS_PID_QUERY_REGEX.containsMatchIn(finalLower) || finalLower.contains("confproduct")) {
             return null
         }
-        val hasConfigForm = cleanedDoc.selectFirst(
+        // Modern WHMCS 8+ redirects `aff.php?pid=X` / `cart.php?a=add&pid=X` to a specific
+        // friendly product route `/store/<group-slug>/<product-slug>` (or `index.php?rp=/store/...`).
+        if (isWhmcsFriendlyProductUrl(finalUrl)) {
+            return null
+        }
+        val hasConfigForm = cleanedDoc.select(
             "#frmConfigureProduct, select[name=billingcycle], #inputBillingcycle, input[name=pid]",
-        ) != null
+        ).any { !isElementHidden(it) }
         if (hasConfigForm) return null
 
         if (EMPTY_CART_REGEX.containsMatchIn(fullVisibleText)) {
@@ -956,7 +1228,20 @@ class StockPageAnalyzer(
                 signal = "WHMCS 跳转至空购物车（商品可能缺货或已下架）",
             )
         }
-        if (finalLower.contains("/cart.php") || finalLower.contains("/store")) {
+        val finalUri = runCatching { URI(finalUrl) }.getOrNull()
+        val finalPath = finalUri?.path.orEmpty().lowercase()
+        val finalQuery = finalUri?.rawQuery.orEmpty().lowercase()
+        val redirectedToStoreOrCatalog = finalLower.contains("/cart.php") ||
+            finalLower.contains("/store") ||
+            ((finalPath.isEmpty() || finalPath == "/" || finalPath.endsWith("/index.php")) &&
+                !finalQuery.contains("a=") &&
+                !finalQuery.contains("pid="))
+        if (redirectedToStoreOrCatalog) {
+            // Some WHMCS themes render a single-product Out-of-Stock notice on `/cart.php`
+            // without keeping `pid=` in the URL and without listing a multi-product catalog.
+            if (isSingleProductOutOfStockPage(cleanedDoc)) {
+                return null
+            }
             return StockEvaluation(
                 status = RestockStockStatus.CHECK_ERROR,
                 signal = "商品链接已跳转至目录页",
@@ -964,6 +1249,70 @@ class StockPageAnalyzer(
             )
         }
         return null
+    }
+
+    private fun isWhmcsFriendlyProductUrl(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull()
+        val rawPath = (uri?.path ?: url.substringBefore('?').substringBefore('#')).lowercase()
+        val routePath = if (rawPath.contains("/store/")) {
+            rawPath
+        } else {
+            val rpParam = extractQueryParam(uri?.rawQuery.orEmpty(), "rp")?.lowercase().orEmpty()
+            if (rpParam.contains("/store/")) rpParam else return false
+        }
+        val marker = "/store/"
+        val idx = routePath.indexOf(marker)
+        if (idx < 0) return false
+        val afterStore = routePath.substring(idx + marker.length).trim('/')
+        if (afterStore.isEmpty()) return false
+        val segments = afterStore.split('/').filter { it.isNotBlank() }
+        if (segments.size < 2) return false
+        if (segments.first() in WHMCS_NON_PRODUCT_STORE_SEGMENTS) return false
+        if (segments.last() in WHMCS_NON_PRODUCT_STORE_SEGMENTS || segments.last() == "index.php") return false
+        return true
+    }
+
+    private fun extractQueryParam(rawQuery: String, keyName: String): String? {
+        if (rawQuery.isBlank()) return null
+        for (pair in rawQuery.split('&')) {
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx <= 0) continue
+            val key = pair.substring(0, eqIdx)
+            if (key.equals(keyName, ignoreCase = true)) {
+                val rawValue = pair.substring(eqIdx + 1)
+                return runCatching { URLDecoder.decode(rawValue, "UTF-8") }.getOrDefault(rawValue)
+            }
+        }
+        return null
+    }
+
+    private fun isSingleProductOutOfStockPage(cleanedDoc: Document): Boolean {
+        val body = cleanedDoc.body() ?: return false
+        val hasOosNotice = findTopLevelOosBannerSignal(body) != null ||
+            hasCustomSingleProductOosNotice(body)
+        if (!hasOosNotice) return false
+        val productCards = body.select("#products .product, .products .product, .package-list .package")
+            .filterNot { isElementHidden(it) }
+        val standaloneOrderButtons = body.select(".btn-order-now").filterNot { btn ->
+            isElementHidden(btn) || productCards.any { card -> btn.parents().contains(card) }
+        }
+        val catalogProductCount = productCards.size + standaloneOrderButtons.size
+        return catalogProductCount < 2
+    }
+
+    private fun hasCustomSingleProductOosNotice(body: Element): Boolean {
+        val candidates = body.select(
+            ".message-danger, .panel-danger, .alert-warning, .out-of-stock, .outofstock, .sold-out, h1, h2",
+        )
+        for (el in candidates) {
+            if (isElementHidden(el)) continue
+            val text = stripNegatedOutOfStockPhrases(el.text().trim())
+            if (text.isEmpty() || text.length > 300) continue
+            if (findFirstOutOfStockKeyword(text) != null) return true
+            val count = extractExplicitStockCount(text)
+            if (count != null && count.count == 0) return true
+        }
+        return false
     }
 
     private data class PurchaseCtaInspection(
@@ -999,7 +1348,8 @@ class StockPageAnalyzer(
                 el.id().equals("btnCheckout", ignoreCase = true) ||
                 el.hasClass("btn-order-now") ||
                 el.hasClass("order-button") ||
-                (lower == "continue" && isSubmitInsideOrderForm(el))
+                ((lower == "continue" || lower == "继续" || lower == "下一步" || lower == "next step") &&
+                    isSubmitInsideOrderForm(el))
 
             if (isOosButtonText) {
                 disabled.add(label)
@@ -1043,46 +1393,126 @@ class StockPageAnalyzer(
     private fun hasActiveOrderForm(root: Element): Boolean {
         val forms = root.select("form")
         for (form in forms) {
+            if (isElementHidden(form)) continue
             val action = form.attr("action").lowercase()
             val id = form.id().lowercase()
-            val isOrderForm = id.contains("configure") ||
+            val classes = form.className().lowercase()
+            val hasExplicitOrderInputs = form.select(
+                "select[name=billingcycle], input[name=pid], input[name=hostname]",
+            ).any { !isElementHidden(it) || it.attr("type").equals("hidden", ignoreCase = true) }
+
+            if (!hasExplicitOrderInputs && isNonOrderUtilityForm(form, id, classes, action)) {
+                continue
+            }
+
+            val isOrderForm = hasExplicitOrderInputs ||
+                id.contains("configure") ||
                 id.contains("order") ||
                 id.contains("checkout") ||
                 action.contains("cart") ||
                 action.contains("order") ||
-                action.contains("checkout") ||
-                form.selectFirst("select[name=billingcycle], input[name=pid], input[name=hostname]") != null
+                action.contains("checkout")
             if (!isOrderForm) continue
-            val submitBtn = form.selectFirst("button[type=submit], input[type=submit], button:not([type])")
-            if (submitBtn != null && !isElementDisabled(submitBtn)) {
+
+            val submitButtons = form.select("button[type=submit], input[type=submit], button:not([type])")
+            for (submitBtn in submitButtons) {
+                if (isElementHidden(submitBtn) || isElementDisabled(submitBtn)) continue
+                val label = when {
+                    submitBtn.tagName().equals("input", ignoreCase = true) -> submitBtn.attr("value").trim()
+                    else -> submitBtn.text().trim()
+                }.ifBlank { submitBtn.attr("aria-label").trim() }.lowercase()
+                if (label.isNotEmpty() && (
+                        OOS_BUTTON_PHRASES.any { label.contains(it) } ||
+                            IGNORED_BUTTON_PHRASES.any { label.contains(it) } ||
+                            NON_ORDER_SUBMIT_LABELS.any { label == it || label.contains(it) }
+                        )
+                ) {
+                    continue
+                }
                 return true
             }
         }
         return false
     }
 
+    private fun isNonOrderUtilityForm(
+        form: Element,
+        idLower: String,
+        classesLower: String,
+        actionLower: String,
+    ): Boolean {
+        val combined = "$idLower $classesLower $actionLower"
+        if (NON_ORDER_FORM_MARKER_REGEX.containsMatchIn(combined)) return true
+        val hasPromoInput = form.selectFirst("input[name*=promo], input[name*=coupon], input[name*=discount]") != null
+        val hasCurrencySelect = form.selectFirst("select[name=currency], input[name=currency]") != null
+        val hasSearchInput = form.selectFirst("input[type=search], input[name=search], input[name=q]") != null
+        if (hasPromoInput || hasCurrencySelect || hasSearchInput) return true
+        if (actionLower.contains("domain=register") || actionLower.contains("domainchecker")) return true
+        return false
+    }
+
     private fun isElementDisabled(el: Element): Boolean {
         if (el.hasAttr("disabled")) return true
         if (el.attr("aria-disabled").equals("true", ignoreCase = true)) return true
+        if (el.attr("data-disabled").equals("true", ignoreCase = true)) return true
         val classes = el.classNames().map { it.lowercase() }
         return classes.any { cls ->
             cls == "disabled" ||
+                cls == "is-disabled" ||
                 cls.contains("btn-disabled") ||
+                cls.endsWith("--disabled") ||
+                cls.endsWith("_disabled") ||
+                cls == "pointer-events-none" ||
                 cls.contains("unavailable") ||
                 cls.contains("out-of-stock") ||
                 cls.contains("sold-out")
         }
     }
 
+    private fun isSingleElementHidden(el: Element): Boolean {
+        if (el.tagName().equals("input", ignoreCase = true) &&
+            el.attr("type").equals("hidden", ignoreCase = true)
+        ) {
+            return true
+        }
+        if (el.hasAttr("hidden")) return true
+        if (el.attr("aria-hidden").equals("true", ignoreCase = true)) return true
+        val style = WHITESPACE_REGEX.replace(el.attr("style").lowercase(), "")
+        if (style.contains("display:none") || style.contains("visibility:hidden")) return true
+        val classes = el.classNames().map { it.lowercase() }
+        if ("d-none" in classes ||
+            "hidden" in classes ||
+            "hide" in classes ||
+            "sr-only" in classes ||
+            "visually-hidden" in classes ||
+            "invisible" in classes
+        ) {
+            return true
+        }
+        if ("price__badge-sold-out" in classes && !hasAncestorWithClass(el, "price--sold-out")) {
+            return true
+        }
+        return false
+    }
+
+    private fun hasAncestorWithClass(el: Element, classNameLower: String): Boolean {
+        var parent = el.parent()
+        var depth = 0
+        while (parent != null && depth < 16) {
+            if (parent.classNames().any { it.equals(classNameLower, ignoreCase = true) }) {
+                return true
+            }
+            parent = parent.parent()
+            depth++
+        }
+        return false
+    }
+
     private fun isElementHidden(el: Element): Boolean {
         var current: Element? = el
         var depth = 0
         while (current != null && depth < 16) {
-            if (current.hasAttr("hidden")) return true
-            val style = current.attr("style").lowercase().replace(" ", "")
-            if (style.contains("display:none") || style.contains("visibility:hidden")) return true
-            val classes = current.classNames().map { it.lowercase() }
-            if ("d-none" in classes || "hidden" in classes || "sr-only" in classes) return true
+            if (isSingleElementHidden(current)) return true
             current = current.parent()
             depth++
         }
@@ -1149,10 +1579,13 @@ class StockPageAnalyzer(
         )
 
         for (selector in specificSelectors) {
-            val candidate = doc.selectFirst(selector)?.text()?.trim().orEmpty()
-            val cleaned = cleanTitleCandidate(candidate)
-            if (cleaned.isNotEmpty() && !isGenericHeading(cleaned)) {
-                return cleaned.take(96)
+            for (el in doc.select(selector)) {
+                if (isElementHidden(el)) continue
+                val candidate = visibleElementText(el)
+                val cleaned = cleanTitleCandidate(candidate)
+                if (cleaned.isNotEmpty() && !isGenericHeading(cleaned)) {
+                    return cleaned.take(96)
+                }
             }
         }
 
@@ -1188,19 +1621,35 @@ class StockPageAnalyzer(
         for (selector in priceSelectors) {
             val elements = doc.select(selector)
             for (el in elements) {
+                if (isElementHidden(el)) continue
                 val text = el.text().trim()
                 if (text.isBlank() || text.length > 180) continue
-                val matched = matchPriceInText(text)
+                val matched = matchPositivePriceInText(text)
                 if (matched != null) return matched
             }
         }
 
-        val bodySample = doc.body()?.text().orEmpty().take(3_000)
-        return matchPriceInText(bodySample).orEmpty()
+        val bodyClone = (doc.body() ?: doc).clone()
+        bodyClone.select(
+            "script, style, noscript, template, svg, header, nav, footer, .navbar, .site-header, .site-footer",
+        ).remove()
+        pruneHiddenDescendants(bodyClone)
+        val bodySample = bodyClone.text().take(3_000)
+        return matchPositivePriceInText(bodySample).orEmpty()
     }
 
-    private fun matchPriceInText(text: String): String? {
-        val match = PRICE_REGEX.find(text) ?: return null
+    private fun matchPositivePriceInText(text: String): String? {
+        for (match in PRICE_REGEX.findAll(text)) {
+            val amountRaw = match.groupValues[2].trim().ifEmpty { match.groupValues[4].trim() }
+            val numeric = amountRaw.replace(",", "").toDoubleOrNull() ?: continue
+            if (numeric <= 0.0) continue
+            val formatted = formatPriceMatch(match)
+            if (formatted != null) return formatted
+        }
+        return null
+    }
+
+    private fun formatPriceMatch(match: MatchResult): String? {
         val symbol = match.groupValues[1].trim()
         val amount = match.groupValues[2].trim().ifEmpty { match.groupValues[4].trim() }
         val currencyCode = match.groupValues[3].trim().ifEmpty { match.groupValues[5].trim() }
@@ -1252,12 +1701,28 @@ class StockPageAnalyzer(
         val rawPhrase: String,
     )
 
+    private fun extractStockCountFromStatusElements(root: Element): StockCountMatch? {
+        var firstPositive: StockCountMatch? = null
+        val statusEls = root.select(".qty, .stock-status, .availability, .product-status")
+        for (el in statusEls) {
+            if (isElementHidden(el)) continue
+            val text = stripNegatedOutOfStockPhrases(visibleElementText(el))
+            if (text.isEmpty() || text.length > 200) continue
+            val matched = extractExplicitStockCount(text) ?: continue
+            if (matched.count == 0) return matched
+            if (firstPositive == null) firstPositive = matched
+        }
+        return firstPositive
+    }
+
     private fun extractExplicitStockCount(text: String): StockCountMatch? {
         var firstPositive: StockCountMatch? = null
         for (regex in STOCK_COUNT_REGEXES) {
             for (match in regex.findAll(text)) {
-                val number = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }?.toIntOrNull()
+                val rawDigits = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }
+                    ?.replace(",", "")
                     ?: continue
+                val number = rawDigits.toIntOrNull() ?: continue
                 val candidate = StockCountMatch(count = number, rawPhrase = match.value.trim())
                 if (number == 0) {
                     return candidate
@@ -1271,19 +1736,26 @@ class StockPageAnalyzer(
     }
 
     private fun findFirstOutOfStockKeyword(text: String): String? {
-        for (kw in OUT_OF_STOCK_KEYWORDS) {
-            if (text.contains(kw, ignoreCase = true)) {
-                return kw
+        for ((kw, boundaryRegex) in OUT_OF_STOCK_KEYWORD_MATCHERS) {
+            val matched = if (boundaryRegex != null) {
+                boundaryRegex.containsMatchIn(text)
+            } else {
+                text.contains(kw, ignoreCase = true)
             }
+            if (matched) return kw
         }
         return null
     }
 
     private fun findFirstInStockKeyword(text: String): String? {
-        for (kw in IN_STOCK_KEYWORDS) {
-            if (text.contains(kw, ignoreCase = true)) {
-                return kw
+        val sanitized = stripNegatedInStockPhrases(text)
+        for ((kw, boundaryRegex) in IN_STOCK_KEYWORD_MATCHERS) {
+            val matched = if (boundaryRegex != null) {
+                boundaryRegex.containsMatchIn(sanitized)
+            } else {
+                sanitized.contains(kw, ignoreCase = true)
             }
+            if (matched) return kw
         }
         return null
     }
@@ -1296,15 +1768,63 @@ class StockPageAnalyzer(
         return result
     }
 
+    private fun stripNegatedInStockPhrases(text: String): String {
+        var result = text
+        for (neg in NEGATED_IN_STOCK_PHRASES) {
+            result = result.replace(neg, "", ignoreCase = true)
+        }
+        return result
+    }
+
     private fun parseCustomKeywords(raw: String): List<String> =
         raw.split(CUSTOM_KEYWORD_SPLIT_REGEX)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
 
-    private fun collectVisibleTextWithInputValues(root: Element?): String {
+    private fun pruneHiddenDescendants(root: Element) {
+        val toRemove = ArrayList<Element>()
+        for (el in root.allElements) {
+            if (el === root) continue
+            if (isSingleElementHidden(el)) {
+                toRemove.add(el)
+            }
+        }
+        for (el in toRemove) {
+            if (el.parent() != null) {
+                el.remove()
+            }
+        }
+    }
+
+    private fun pruneSelectableDropdownOptions(root: Element) {
+        for (select in root.select("select")) {
+            val options = select.select("option")
+            if (options.isEmpty()) continue
+            val hasSelectableNonOosOption = options.any { opt ->
+                val optText = stripNegatedOutOfStockPhrases(opt.text().trim())
+                optText.isNotEmpty() &&
+                    !isElementDisabled(opt) &&
+                    findFirstOutOfStockKeyword(optText) == null &&
+                    (extractExplicitStockCount(optText)?.count ?: 1) > 0
+            }
+            if (hasSelectableNonOosOption) {
+                select.remove()
+            }
+        }
+    }
+
+    private fun collectVisibleTextWithInputValues(
+        root: Element?,
+        excludeSelectableDropdownOos: Boolean = false,
+    ): String {
         if (root == null) return ""
-        val sb = StringBuilder(root.text())
-        for (input in root.select("input[type=submit], input[type=button]")) {
+        val visibleClone = root.clone()
+        pruneHiddenDescendants(visibleClone)
+        if (excludeSelectableDropdownOos) {
+            pruneSelectableDropdownOptions(visibleClone)
+        }
+        val sb = StringBuilder(visibleClone.text())
+        for (input in visibleClone.select("input[type=submit], input[type=button]")) {
             val value = input.attr("value").trim()
             if (value.isNotEmpty()) {
                 sb.append(' ').append(value)
@@ -1324,6 +1844,7 @@ class StockPageAnalyzer(
 
         val hasChallengePlatformOrchestration = lower.contains("cdn-cgi/challenge-platform") && (
             lower.contains("orchestrate/chl_page") ||
+                lower.contains("orchestrate/chl_api") ||
                 lower.contains("orchestrate/managed") ||
                 lower.contains("orchestrate/jsch") ||
                 lower.contains("/turnstile/if/")
@@ -1333,14 +1854,22 @@ class StockPageAnalyzer(
             lower.contains("<title>just a moment...</title>") ||
             lower.contains("<title>请稍候…</title>") ||
             lower.contains("<title>请稍候...</title>") ||
+            lower.contains("<title>請稍候…</title>") ||
+            lower.contains("<title>請稍候...</title>") ||
             titleText == "just a moment..." ||
             titleText == "请稍候…" ||
             titleText == "请稍候..." ||
+            titleText == "請稍候…" ||
+            titleText == "請稍候..." ||
             lower.contains("_cf_chl_opt") ||
             lower.contains("id=\"challenge-running\"") ||
             lower.contains("id='challenge-running'") ||
             lower.contains("id=\"cf-challenge-running\"") ||
             lower.contains("id='cf-challenge-running'") ||
+            lower.contains("id=\"challenge-form\"") ||
+            lower.contains("id='challenge-form'") ||
+            lower.contains("id=\"challenge-stage\"") ||
+            lower.contains("id='challenge-stage'") ||
             lower.contains("id=\"challenge-error-title\"") ||
             lower.contains("id='challenge-error-title'") ||
             lower.contains("checking if the site connection is secure") ||
@@ -1355,16 +1884,20 @@ class StockPageAnalyzer(
             lower.contains("btn-order-now")
         val hasChallengeTitle = titleText.contains("just a moment") ||
             titleText.contains("请稍候") ||
+            titleText.contains("請稍候") ||
             titleText.contains("attention required") ||
             titleText.contains("security check") ||
             titleText.contains("安全验证") ||
+            titleText.contains("安全驗證") ||
             titleText.contains("verify you are human") ||
             titleText.contains("cloudflare")
         val hasTurnstileInterstitialPhrase = lower.contains("verify you are human") ||
             lower.contains("just a moment") ||
             lower.contains("请稍候") ||
+            lower.contains("請稍候") ||
             lower.contains("security check") ||
             lower.contains("安全验证") ||
+            lower.contains("安全驗證") ||
             lower.contains("ray id")
         val hasStandaloneTurnstileGate = if (hasTurnstileMarker && !hasOrderFormMarkers) {
             if (hasChallengeTitle && hasTurnstileInterstitialPhrase) {
@@ -1384,6 +1917,7 @@ class StockPageAnalyzer(
                             visibleBodyText.contains("verify you are human") ||
                                 visibleBodyText.contains("just a moment") ||
                                 visibleBodyText.contains("请稍候") ||
+                                visibleBodyText.contains("請稍候") ||
                                 visibleBodyText.contains("checking if the site connection is secure") ||
                                 visibleBodyText.contains("performing security verification") ||
                                 visibleBodyText.contains("verify that you are not a robot")
@@ -1407,6 +1941,7 @@ class StockPageAnalyzer(
             hasNonPassiveChallengePlatform ||
             lower.contains("just a moment...") ||
             lower.contains("请稍候") ||
+            lower.contains("請稍候") ||
             lower.contains("cf-turnstile") ||
             lower.contains("verify you are human")
     }
@@ -1429,17 +1964,108 @@ class StockPageAnalyzer(
         val source = body.source()
         source.request(MAX_BODY_BYTES)
         val buffer = source.buffer.clone()
-        val byteCount = minOf(buffer.size, MAX_BODY_BYTES)
-        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
-        return buffer.readString(byteCount, charset)
+        val byteCount = minOf(buffer.size, MAX_BODY_BYTES).toInt()
+        if (byteCount <= 0) return ""
+        val bytes = buffer.readByteArray(byteCount.toLong())
+        val charset = resolveResponseCharset(body.contentType()?.charset(null), bytes)
+        return String(bytes, charset)
+    }
+
+    private fun resolveResponseCharset(headerCharset: Charset?, bytes: ByteArray): Charset {
+        if (headerCharset != null) {
+            return normalizeChineseCharset(headerCharset)
+        }
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            return Charsets.UTF_8
+        }
+        if (bytes.size >= 2) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            if (b0 == 0xFE && b1 == 0xFF) return Charsets.UTF_16BE
+            if (b0 == 0xFF && b1 == 0xFE) return Charsets.UTF_16LE
+        }
+        val sniffLen = minOf(bytes.size, CHARSET_SNIFF_BYTES)
+        val asciiPrefix = String(bytes, 0, sniffLen, Charsets.ISO_8859_1)
+        val metaCharset = META_CHARSET_REGEX.find(asciiPrefix)?.groupValues?.getOrNull(1)?.trim()
+            ?: META_CONTENT_TYPE_CHARSET_REGEX.find(asciiPrefix)?.groupValues?.getOrNull(1)?.trim()
+        if (!metaCharset.isNullOrEmpty()) {
+            val resolved = resolveCharsetByName(metaCharset)
+            if (resolved != null) return resolved
+        }
+        return Charsets.UTF_8
+    }
+
+    private fun normalizeChineseCharset(charset: Charset): Charset {
+        val lower = charset.name().lowercase()
+        return if (lower == "gb2312" || lower == "gbk" || lower == "x-gbk") {
+            runCatching { Charset.forName("GB18030") }.getOrDefault(charset)
+        } else {
+            charset
+        }
+    }
+
+    private fun resolveCharsetByName(rawName: String): Charset? {
+        val cleaned = rawName.trim().trim('"', '\'')
+        val mapped = when (cleaned.lowercase()) {
+            "gb2312", "gbk", "gb_2312-80", "csgb2312", "x-gbk" -> "GB18030"
+            else -> cleaned
+        }
+        return runCatching { Charset.forName(mapped) }.getOrNull()
+            ?: runCatching { Charset.forName(cleaned) }.getOrNull()
     }
 
     companion object {
         private const val MAX_BODY_BYTES = 1_500_000L
+        private const val CHARSET_SNIFF_BYTES = 4_096
         internal const val CF_HOST_CACHE_TTL_MILLIS = 6L * 60L * 60L * 1000L
+        private const val MAX_CF_HOST_CACHE_ENTRIES = 128
         internal const val SPA_MAX_VISIBLE_TEXT_CHARS = 120
         internal const val SPA_DYNAMIC_SHELL_SIGNAL =
             "前端动态渲染页面 (SPA)，静态 HTML 未包含库存信息，可配置自定义关键词或监控直出页面"
+
+        private const val SECONDARY_RECOMMENDATION_SELECTOR =
+            ".related.products, .related-products, .upsells, .up-sells, .cross-sells, .product-recommendations, product-recommendations, [class*=related-product], [class*=recommended-product]"
+
+        private val WHMCS_NON_PRODUCT_STORE_SEGMENTS = setOf(
+            "cart", "view", "checkout", "order", "login", "account", "clientarea", "search",
+        )
+
+        private val META_CHARSET_REGEX = Regex(
+            """<meta\b[^>]*\bcharset\s*=\s*["']?([A-Za-z0-9._-]+)["']?""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val META_CONTENT_TYPE_CHARSET_REGEX = Regex(
+            """<meta\b[^>]*http-equiv\s*=\s*["']?content-type["']?[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([A-Za-z0-9._-]+)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val SERVER_PROVISION_PASSWORD_REGEX = Regex(
+            """root_?pw|root_?pass|server_?pw|server_?pass|vps_?pass|os_?pass|instance_?pass""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val NON_ORDER_FORM_MARKER_REGEX = Regex(
+            """\b(?:promo|coupon|discount|currency|search|login|signin|sign-in|register|signup|notify|waitlist|subscribe|newsletter|newsletter-form)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val NON_ORDER_SUBMIT_LABELS = setOf(
+            "apply",
+            "validate",
+            "validate code",
+            "search",
+            "subscribe",
+            "notify",
+            "notify me",
+            "join waitlist",
+            "应用",
+            "验证",
+            "搜索",
+            "订阅",
+            "到货通知",
+            "补货通知",
+        )
 
         private val WHITESPACE_REGEX = Regex("""\s+""")
         private val HTML_TITLE_REGEX = Regex(
@@ -1468,9 +2094,10 @@ class StockPageAnalyzer(
         private val CUSTOM_KEYWORD_SPLIT_REGEX = Regex("""[,，;；\n\r]+""")
 
         // Require either a leading currency symbol (groups 1..3) or trailing currency code (groups 4..5),
-        // followed by an optional billing cycle (group 6), so bare numbers like "2026" don't match.
+        // followed by an optional billing cycle (group 6). Uses ASCII `(?<![A-Za-z0-9_.])` (matching
+        // Python parity for CJK prefixes like "仅10 USD/月") and supports thousands separators ($1,299.00).
         private val PRICE_REGEX = Regex(
-            pattern = """(?:([\$€£¥￥])\s*(\d{1,5}(?:\.\d{1,2})?)(?:\s*(USD|EUR|GBP|CNY|RMB|HKD|JPY|CAD|AUD))?|(\d{1,5}(?:\.\d{1,2})?)\s*(USD|EUR|GBP|CNY|RMB|HKD|JPY|CAD|AUD))(?:\s*(?:/|per\s+)?(annually|annual|yearly|year|yr|monthly|month|mo|quarterly|quarter|semi-annually|biennially|triennially|年|月|季|半年))?""",
+            pattern = """(?:([\$€£¥￥])\s*((?:\d{1,3}(?:,\d{3})+|\d{1,6})(?:\.\d{1,2})?)(?:\s*(USD|EUR|GBP|CNY|RMB|HKD|JPY|CAD|AUD)(?![A-Za-z]))?|(?<![A-Za-z0-9_.])((?:\d{1,3}(?:,\d{3})+|\d{1,6})(?:\.\d{1,2})?)\s*(USD|EUR|GBP|CNY|RMB|HKD|JPY|CAD|AUD)(?![A-Za-z]))(?:\s*(?:/|per\s+)?(annually|annual|yearly|year|yr|monthly|month|mo|quarterly|quarter|semi-annually|biennially|triennially|年|月|季|半年)(?![A-Za-z]))?""",
             option = RegexOption.IGNORE_CASE,
         )
 
@@ -1502,16 +2129,29 @@ class StockPageAnalyzer(
 
         private val STOCK_COUNT_REGEXES = listOf(
             Regex(
-                """(?<![/\d.])\b(\d+)\s*(?:available|in\s+stock|left\s+in\s+stock|units?\s+available)\b(?!\s*(?:support|hours?|days?|months?|years?|ips?|ipv[46]|snapshots?|backups?|locations?|regions?|zones?|gb|tb|mb|gbps|mbps|cores?|vcpu))""",
+                """(?<![A-Za-z0-9_./,])((?:\d{1,3}(?:,\d{3})+|\d+))\s*(?:available|in\s+stock|left\s+in\s+stock|units?\s+available)\b(?!\s*(?:support|hours?|days?|months?|years?|ips?|ipv[46]|snapshots?|backups?|locations?|regions?|zones?|gb|tb|mb|gbps|mbps|cores?|vcpu))""",
                 RegexOption.IGNORE_CASE,
             ),
-            Regex("""(?:available|stock|qty|quantity)\s*[:：]\s*(\d+)\b""", RegexOption.IGNORE_CASE),
-            // Explicit Chinese stock prefixes (库存/可用库存/剩余库存/可售) exclude non-stock units like 天/元/GB/%
-            Regex("""(?:可用库存|剩余库存|库存|可售)\s*[:：]?\s*(\d+)(?!\s*(?:天|日|小时|时|分|分钟|秒|周|月|年|元|块|刀|美元|美金|港币|港元|欧元|英镑|日元|CNY|USD|EUR|GBP|GB|TB|MB|KB|GiB|TiB|MiB|G|M|T|%|次|张|折))\s*(?:台|件|个|份|席|名额)?""", RegexOption.IGNORE_CASE),
-            // Generic "剩余/仅剩" must carry an explicit inventory unit (台/件/份/席/名额) and not be preceded by coupon/balance/traffic terms
-            Regex("""(?<!余额|优惠券|折扣券|代金券|活动|倒计时|流量|带宽|时间|天数|免费备份)(?:剩余|仅剩)\s*[:：]?\s*(\d+)\s*(?:台|件|份|席|名额)(?!\s*(?:天|日|小时|元|GB|TB|MB|%|次|张))"""),
             Regex(
-                """(?<![.\d%/])(\d+)\s*(?:台|件|个|份|席|名额)?\s*(?:可用|可售)(?!\s*(?:区|区域|地区|ip|ipv4|ipv6|快照|备份|节点|机房|端口|内存|硬盘|带宽|流量|线|线路|地址|核心|cpu|gb|tb|mb))""",
+                """(?<![A-Za-z0-9_])(?:available(?:\s+(?:stock|qty|quantity))?|stock(?:\s+(?:qty|quantity|count))?|remaining\s+(?:stock|qty|quantity)|qty\s+available|quantity\s+available)\s*[:：]\s*((?:\d{1,3}(?:,\d{3})+|\d+))(?![A-Za-z0-9_.,])""",
+                RegexOption.IGNORE_CASE,
+            ),
+            // Bare Qty/Quantity only counts as stock when explicitly 0 (avoids cart order-form "Quantity: 1" false IN_STOCK)
+            Regex(
+                """(?<![A-Za-z0-9_])(?:qty|quantity)\s*[:：]\s*(0)(?![A-Za-z0-9_.,])""",
+                RegexOption.IGNORE_CASE,
+            ),
+            // Explicit Chinese stock prefixes (库存/可用库存/剩余库存/可售) exclude non-stock units like 天/元/GB/%
+            Regex(
+                """(?:可用库存|剩余库存|库存|可售)\s*[:：]?\s*((?:\d{1,3}(?:,\d{3})+|\d+))(?!\s*(?:天|日|小时|时|分|分钟|秒|周|月|年|元|块|刀|美元|美金|港币|港元|欧元|英镑|日元|CNY|USD|EUR|GBP|GB|TB|MB|KB|GiB|TiB|MiB|G|M|T|%|次|张|折))\s*(?:台|件|个|份|席|名额)?""",
+                RegexOption.IGNORE_CASE,
+            ),
+            // Generic "剩余/仅剩" must carry an explicit inventory unit (台/件/份/席/名额) and not be preceded by coupon/balance/traffic terms
+            Regex(
+                """(?<!余额|优惠券|折扣券|代金券|活动|倒计时|流量|带宽|时间|天数|免费备份)(?:剩余|仅剩)\s*[:：]?\s*((?:\d{1,3}(?:,\d{3})+|\d+))\s*(?:台|件|份|席|名额)(?!\s*(?:天|日|小时|元|GB|TB|MB|%|次|张))""",
+            ),
+            Regex(
+                """(?<![A-Za-z0-9_./,%])((?:\d{1,3}(?:,\d{3})+|\d+))\s*(?:台|件|个|份|席|名额)?\s*(?:可用|可售)(?!\s*(?:区|区域|地区|ip|ipv4|ipv6|快照|备份|节点|机房|端口|内存|硬盘|带宽|流量|线|线路|地址|核心|cpu|gb|tb|mb|优惠码|优惠券))""",
                 RegexOption.IGNORE_CASE,
             ),
         )
@@ -1519,9 +2159,8 @@ class StockPageAnalyzer(
         private val OUT_OF_STOCK_KEYWORDS = listOf(
             "out of stock",
             "currently out of stock",
+            "not in stock",
             "sold out",
-            "0 available",
-            "0 in stock",
             "no stock",
             "no nodes available",
             "currently unavailable",
@@ -1529,15 +2168,31 @@ class StockPageAnalyzer(
             "out-of-stock",
             "sold-out",
             "notify me when available",
+            "notify when available",
+            "notify me when back in stock",
+            "when back in stock",
+            "back in stock notification",
+            "back in stock alert",
+            "when in stock",
             "暂时缺货",
             "已售罄",
             "已售完",
+            "已售空",
+            "已卖完",
+            "已卖光",
             "已抢光",
             "已抢完",
             "库存不足",
             "库存为0",
             "库存为 0",
+            "无库存",
+            "暂无库存",
+            "没有库存",
             "暂不可购买",
+            "没有货",
+            "暂无现货",
+            "无现货",
+            "没现货",
             "缺货",
             "售罄",
             "无货",
@@ -1553,6 +2208,20 @@ class StockPageAnalyzer(
             "not out of stock",
         )
 
+        private val NEGATED_IN_STOCK_PHRASES = listOf(
+            "not in stock",
+            "when back in stock",
+            "back in stock",
+            "when in stock",
+            "没有货",
+            "暂没有货",
+            "无现货",
+            "暂无现货",
+            "没现货",
+            "没有现货",
+            "非现货",
+        )
+
         private val IN_STOCK_KEYWORDS = listOf(
             "in stock",
             "available now",
@@ -1561,6 +2230,21 @@ class StockPageAnalyzer(
             "有货",
             "库存充足",
         )
+
+        private fun buildBoundaryMatcher(kw: String): Pair<String, Regex?> {
+            val isAscii = kw.all { it.code < 128 }
+            return if (isAscii) {
+                kw to Regex("""(?<![A-Za-z0-9])${Regex.escape(kw)}(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+            } else {
+                kw to null
+            }
+        }
+
+        private val OUT_OF_STOCK_KEYWORD_MATCHERS: List<Pair<String, Regex?>> =
+            OUT_OF_STOCK_KEYWORDS.map(::buildBoundaryMatcher)
+
+        private val IN_STOCK_KEYWORD_MATCHERS: List<Pair<String, Regex?>> =
+            IN_STOCK_KEYWORDS.map(::buildBoundaryMatcher)
 
         private val PURCHASE_CTA_PHRASES = listOf(
             "order now",
@@ -1587,11 +2271,16 @@ class StockPageAnalyzer(
             "out of stock",
             "sold out",
             "unavailable",
+            "notify me",
+            "waitlist",
             "缺货",
             "售罄",
             "无货",
             "已抢光",
             "已售完",
+            "到货通知",
+            "补货通知",
+            "敬请期待",
         )
 
         private val IGNORED_BUTTON_PHRASES = listOf(
@@ -1612,6 +2301,8 @@ class StockPageAnalyzer(
             "configure",
             "checkout",
             "out of stock",
+            "oops, there's a problem...",
+            "oops, there's a problem",
             "client area",
             "order",
             "store",

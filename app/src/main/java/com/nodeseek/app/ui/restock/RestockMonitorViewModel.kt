@@ -19,7 +19,8 @@ import com.nodeseek.app.domain.restock.CloudFlareSolverrMode
 import com.nodeseek.app.domain.restock.CloudHeartbeatDigestMode
 import com.nodeseek.app.domain.restock.CloudHostHealthState
 import com.nodeseek.app.domain.restock.CloudRestockHostSettings
-import com.nodeseek.app.domain.restock.MerchantPanelType
+import com.nodeseek.app.domain.restock.FlareSolverrConfig
+import com.nodeseek.app.domain.restock.FlareSolverrPingResult
 import com.nodeseek.app.domain.restock.RemoteHostEnvProbe
 import com.nodeseek.app.domain.restock.RestockEventRecord
 import com.nodeseek.app.domain.restock.RestockMonitorController
@@ -50,6 +51,46 @@ import java.net.URI
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
+enum class RestockWatchFilter(val label: String) {
+    ALL("全部"),
+    IN_STOCK("有货"),
+    OUT_OF_STOCK("缺货"),
+    ERROR("异常"),
+    PAUSED("已暂停"),
+}
+
+internal fun sortAndFilterRestockWatches(
+    items: List<RestockWatchItem>,
+    filter: RestockWatchFilter,
+): List<RestockWatchItem> {
+    val filtered = when (filter) {
+        RestockWatchFilter.ALL -> items
+        RestockWatchFilter.IN_STOCK -> items.filter { it.isEnabled && it.stockStatus == RestockStockStatus.IN_STOCK }
+        RestockWatchFilter.OUT_OF_STOCK -> items.filter { it.isEnabled && it.stockStatus == RestockStockStatus.OUT_OF_STOCK }
+        RestockWatchFilter.ERROR -> items.filter { it.isEnabled && it.stockStatus == RestockStockStatus.CHECK_ERROR }
+        RestockWatchFilter.PAUSED -> items.filter { !it.isEnabled }
+    }
+    return filtered.sortedBy { item ->
+        if (!item.isEnabled) {
+            4
+        } else {
+            when (item.stockStatus) {
+                RestockStockStatus.IN_STOCK -> 0
+                RestockStockStatus.CHECK_ERROR -> 1
+                RestockStockStatus.OUT_OF_STOCK -> 2
+                RestockStockStatus.UNKNOWN -> 3
+            }
+        }
+    }
+}
+
+@Immutable
+data class FlareSolverrTestFeedback(
+    val ok: Boolean,
+    val message: String,
+    val testedUrl: String = "",
+)
+
 @Immutable
 data class RestockMonitorUiState(
     val watchItems: List<RestockWatchItem> = emptyList(),
@@ -64,12 +105,17 @@ data class RestockMonitorUiState(
     val quickUrlInput: String = "",
     val isProbingQuickUrl: Boolean = false,
     val quickProbeResult: StockAnalysisResult? = null,
+    val pausedCount: Int = 0,
+    val pendingSingleCheckIds: Set<String> = emptySet(),
+    val isSavingQuickAdd: Boolean = false,
+    val isCloudRefreshing: Boolean = false,
 )
 
 class RestockMonitorViewModel(
     private val repository: RestockRepository,
     private val monitorController: RestockMonitorController,
     private val notificationHelper: RestockNotificationHelper,
+    @Suppress("unused")
     private val flareSolverrClient: FlareSolverrClient,
     private val remoteCoordinator: RemoteRestockCoordinator? = null,
     private val remotePushOverrideStore: RemotePushOverrideStore? = null,
@@ -81,10 +127,14 @@ class RestockMonitorViewModel(
     private val _quickUrlInput = MutableStateFlow("")
     private val _isProbingQuickUrl = MutableStateFlow(false)
     private val _quickProbeResult = MutableStateFlow<StockAnalysisResult?>(null)
+    private val _isSavingQuickAdd = MutableStateFlow(false)
+    private val _pendingSingleCheckIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _isCheckingAllLocal = MutableStateFlow(false)
     private val _hasNotificationPermission = MutableStateFlow(
         runCatching { notificationHelper.hasPostNotificationsPermission() }.getOrDefault(true),
     )
     private val _isTestingFlareSolverr = MutableStateFlow(false)
+    private val _flareSolverrTestFeedback = MutableStateFlow<FlareSolverrTestFeedback?>(null)
     private val _snackbarChannel = Channel<String>(Channel.BUFFERED)
 
     private val _isWizardOpen = MutableStateFlow(false)
@@ -103,6 +153,8 @@ class RestockMonitorViewModel(
         val externalFlareSolverrUrl: String = "",
         val flareSolverrTimeoutSeconds: Int = 60,
         val flareSolverrDeployMessage: String? = null,
+        val flareSolverrDeploySuccess: Boolean? = null,
+        val loopbackFlareSolverrVerifiedServerIds: Set<String> = emptySet(),
         val heartbeatSchedule: RemoteHeartbeatSchedule = RemoteHeartbeatSchedule.OFF,
         val operationError: String? = null,
         val unbindFailedServerId: String? = null,
@@ -111,6 +163,15 @@ class RestockMonitorViewModel(
     private val _wizardDraft = MutableStateFlow(WizardDraftState())
     private val probeGeneration = AtomicLong(0L)
     private var activeProbeJob: Job? = null
+    private var wizardOpenLoadJob: Job? = null
+    private var hasPreservedWizardDetourDraft: Boolean = false
+
+    private val quickProbeGeneration = AtomicLong(0L)
+    private var activeQuickProbeJob: Job? = null
+    @Volatile
+    private var activeQuickProbeRawUrl: String? = null
+    @Volatile
+    private var lastScreenCloudPullEpochMillis: Long = 0L
 
     private val fallbackCoordinatorStateFlow = MutableStateFlow(RemoteRestockCoordinatorState())
     private val fallbackSshServersFlow = MutableStateFlow<List<SshServerProfile>>(emptyList())
@@ -128,6 +189,9 @@ class RestockMonitorViewModel(
     /** Kept outside [uiState] (its `combine` is already at the 5-flow limit). */
     val isTestingFlareSolverr: StateFlow<Boolean> = _isTestingFlareSolverr.asStateFlow()
 
+    /** Inline test feedback shown directly inside `RestockMonitorSettingsBottomSheet`. */
+    val flareSolverrTestFeedback: StateFlow<FlareSolverrTestFeedback?> = _flareSolverrTestFeedback.asStateFlow()
+
     val snackbarMessages: Flow<String> = _snackbarChannel.receiveAsFlow()
 
     private data class QuickBarState(
@@ -135,19 +199,38 @@ class RestockMonitorViewModel(
         val isProbing: Boolean,
         val probeResult: StockAnalysisResult?,
         val hasNotificationPermission: Boolean,
+        val isSavingQuickAdd: Boolean,
+        val pendingSingleCheckIds: Set<String>,
+        val isCloudRefreshing: Boolean,
     )
 
-    private val quickBarFlow = combine(
+    private val quickInputGroupFlow = combine(
         _quickUrlInput,
         _isProbingQuickUrl,
         _quickProbeResult,
+        _isSavingQuickAdd,
+    ) { url, probing, probeResult, savingQuick ->
+        arrayOf(url, probing, probeResult, savingQuick)
+    }
+
+    private val quickBarFlow = combine(
+        quickInputGroupFlow,
         _hasNotificationPermission,
-    ) { url, probing, probeResult, hasPermission ->
+        _pendingSingleCheckIds,
+        coordinatorStateFlow,
+    ) { quickGroup, hasPermission, pendingSingleIds, coordState ->
         QuickBarState(
-            urlInput = url,
-            isProbing = probing,
-            probeResult = probeResult,
+            urlInput = quickGroup[0] as String,
+            isProbing = quickGroup[1] as Boolean,
+            probeResult = quickGroup[2] as StockAnalysisResult?,
             hasNotificationPermission = hasPermission,
+            isSavingQuickAdd = quickGroup[3] as Boolean,
+            pendingSingleCheckIds = pendingSingleIds,
+            isCloudRefreshing = coordState.isSyncing ||
+                coordState.isCheckingHealth ||
+                coordState.isDeploying ||
+                coordState.isMigrating ||
+                coordState.isUninstalling,
         )
     }
 
@@ -164,13 +247,17 @@ class RestockMonitorViewModel(
             settings = settings,
             runtimeStatus = runtime,
             hasNotificationPermission = quick.hasNotificationPermission,
-            inStockCount = items.count { it.stockStatus == RestockStockStatus.IN_STOCK },
-            outOfStockCount = items.count { it.stockStatus == RestockStockStatus.OUT_OF_STOCK },
-            errorCount = items.count { it.stockStatus == RestockStockStatus.CHECK_ERROR },
+            inStockCount = items.count { it.isEnabled && it.stockStatus == RestockStockStatus.IN_STOCK },
+            outOfStockCount = items.count { it.isEnabled && it.stockStatus == RestockStockStatus.OUT_OF_STOCK },
+            errorCount = items.count { it.isEnabled && it.stockStatus == RestockStockStatus.CHECK_ERROR },
             unreadEventCount = events.count { !it.isRead },
             quickUrlInput = quick.urlInput,
             isProbingQuickUrl = quick.isProbing,
             quickProbeResult = quick.probeResult,
+            pausedCount = items.count { !it.isEnabled },
+            pendingSingleCheckIds = quick.pendingSingleCheckIds,
+            isSavingQuickAdd = quick.isSavingQuickAdd,
+            isCloudRefreshing = quick.isCloudRefreshing,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -278,22 +365,65 @@ class RestockMonitorViewModel(
             isMigrating = coordState.isMigrating,
             isUnbinding = coordState.isUninstalling,
             operationError = draft.operationError,
+            flareSolverrDeploySuccess = draft.flareSolverrDeploySuccess,
+            isLoopbackFlareSolverrVerified = resolvedSelectedId != null &&
+                resolvedSelectedId in draft.loopbackFlareSolverrVerifiedServerIds,
+            canForceLocalUnbind = !cloud.hostedServerId.isNullOrBlank() &&
+                draft.unbindFailedServerId == cloud.hostedServerId,
         )
     }
 
     fun onScreenEntered() {
+        viewModelScope.launch {
+            runCatching { sshVaultRepository?.ensureLoaded() }
+            runCatching { remotePushOverrideStore?.ensureLoaded() }
+            val coordinator = remoteCoordinator ?: return@launch
+            val settings = repository.getSettingsSnapshot()
+            val cloud = settings.cloudHost
+            if (cloud.enabled &&
+                !cloud.hostedServerId.isNullOrBlank() &&
+                cloud.healthState != CloudHostHealthState.DEPLOYING
+            ) {
+                lastScreenCloudPullEpochMillis = clockMillis()
+                coordinator.pullLatestNow()
+            }
+        }
+    }
+
+    fun onScreenResumed() {
+        refreshNotificationPermission()
         val coordinator = remoteCoordinator ?: return
+        val now = clockMillis()
+        if (lastScreenCloudPullEpochMillis > 0L &&
+            (now - lastScreenCloudPullEpochMillis) < RESUME_CLOUD_PULL_THROTTLE_MS
+        ) {
+            return
+        }
         viewModelScope.launch {
             val settings = repository.getSettingsSnapshot()
-            if (settings.cloudHost.enabled && !settings.cloudHost.hostedServerId.isNullOrBlank()) {
+            val cloud = settings.cloudHost
+            if (cloud.enabled &&
+                !cloud.hostedServerId.isNullOrBlank() &&
+                cloud.healthState != CloudHostHealthState.DEPLOYING
+            ) {
+                lastScreenCloudPullEpochMillis = clockMillis()
                 coordinator.pullLatestNow()
             }
         }
     }
 
     fun openCloudWizard() {
+        wizardOpenLoadJob?.cancel()
+        activeProbeJob?.cancel()
+        activeProbeJob = null
+        probeGeneration.incrementAndGet()
+        _wizardDraft.update { it.copy(isProbingServer = false) }
         _isWizardOpen.value = true
-        viewModelScope.launch {
+
+        val preserveDetourDraft = hasPreservedWizardDetourDraft
+        hasPreservedWizardDetourDraft = false
+
+        wizardOpenLoadJob = viewModelScope.launch {
             runCatching { sshVaultRepository?.ensureLoaded() }
             val overrideConfig = runCatching {
                 remotePushOverrideStore?.ensureLoaded()
@@ -301,25 +431,48 @@ class RestockMonitorViewModel(
             val settings = repository.getSettingsSnapshot()
             val cloud = settings.cloudHost
             val servers = sshServersFlow.value
+
+            val coordState = remoteCoordinator?.stateFlow?.value
+            val coordProbe = coordState?.lastEnvProbe
+            val coordProbeServerId = coordState?.lastEnvProbeServerId?.trim()?.takeIf { it.isNotEmpty() }
+            val initialProbes = buildMap {
+                putAll(_wizardDraft.value.envProbesByServerId)
+                if (coordProbe != null && coordProbeServerId != null) {
+                    val coordCheckedAt = coordState.lastCheckedHealthAtEpochMillis
+                    val existingLocal = this[coordProbeServerId]
+                    if (existingLocal == null ||
+                        (coordCheckedAt > 0L && coordCheckedAt > existingLocal.probedAtEpochMillis)
+                    ) {
+                        put(
+                            coordProbeServerId,
+                            coordProbe.toUiModel(
+                                probedAtEpochMillis = coordCheckedAt.takeIf { it > 0L } ?: clockMillis(),
+                            ),
+                        )
+                    }
+                }
+            }
+
+            if (preserveDetourDraft) {
+                _wizardDraft.update { current ->
+                    val resolvedSelected = current.selectedServerId
+                        ?.takeIf { id -> servers.any { it.id == id } }
+                        ?: cloud.hostedServerId?.takeIf { id -> servers.any { it.id == id } }
+                        ?: servers.firstOrNull { it.canRemoteExecute }?.id
+                        ?: servers.firstOrNull()?.id
+                    current.copy(
+                        selectedServerId = resolvedSelected,
+                        isProbingServer = false,
+                        envProbesByServerId = initialProbes,
+                        operationError = null,
+                    )
+                }
+                return@launch
+            }
+
             val selectedId = cloud.hostedServerId?.takeIf { id -> servers.any { it.id == id } }
                 ?: servers.firstOrNull { it.canRemoteExecute }?.id
                 ?: servers.firstOrNull()?.id
-
-            val coordProbe = remoteCoordinator?.stateFlow?.value?.lastEnvProbe
-            val initialProbes = buildMap {
-                putAll(_wizardDraft.value.envProbesByServerId)
-                if (coordProbe != null && !cloud.hostedServerId.isNullOrBlank()) {
-                    put(
-                        cloud.hostedServerId,
-                        coordProbe.toUiModel(
-                            probedAtEpochMillis = remoteCoordinator.stateFlow.value
-                                .lastCheckedHealthAtEpochMillis
-                                .takeIf { it > 0L }
-                                ?: clockMillis(),
-                        ),
-                    )
-                }
-            }
 
             _wizardDraft.value = WizardDraftState(
                 selectedServerId = selectedId,
@@ -336,6 +489,8 @@ class RestockMonitorViewModel(
                 },
                 flareSolverrTimeoutSeconds = (cloud.flareSolverrTimeoutMillis / 1000).coerceIn(15, 120),
                 flareSolverrDeployMessage = null,
+                flareSolverrDeploySuccess = null,
+                loopbackFlareSolverrVerifiedServerIds = _wizardDraft.value.loopbackFlareSolverrVerifiedServerIds,
                 heartbeatSchedule = cloud.heartbeatDigestMode.toWizardSchedule(),
                 operationError = null,
                 unbindFailedServerId = null,
@@ -344,23 +499,58 @@ class RestockMonitorViewModel(
     }
 
     fun dismissCloudWizard() {
+        wizardOpenLoadJob?.cancel()
+        wizardOpenLoadJob = null
+        activeProbeJob?.cancel()
+        activeProbeJob = null
+        probeGeneration.incrementAndGet()
+        hasPreservedWizardDetourDraft = false
+        _wizardDraft.update { it.copy(isProbingServer = false) }
         _isWizardOpen.value = false
     }
 
+    /**
+     * Dismisses the wizard temporarily while the user detours to Lite SSH Vault or Notification
+     * Center so reopening the wizard restores their unsaved draft inputs.
+     */
+    fun dismissCloudWizardForDetour() {
+        wizardOpenLoadJob?.cancel()
+        wizardOpenLoadJob = null
+        activeProbeJob?.cancel()
+        activeProbeJob = null
+        probeGeneration.incrementAndGet()
+        hasPreservedWizardDetourDraft = true
+        _wizardDraft.update { it.copy(isProbingServer = false) }
+        _isWizardOpen.value = false
+    }
+
+    private fun isWizardCoordinatorBusy(): Boolean {
+        val coord = coordinatorStateFlow.value
+        return coord.isDeploying ||
+            coord.isMigrating ||
+            coord.isUninstalling ||
+            coord.isTestingPush ||
+            coord.isInstallingFlareSolverr
+    }
+
     fun selectCloudServer(serverId: String) {
+        if (isWizardCoordinatorBusy()) return
+        val currentSelected = _wizardDraft.value.selectedServerId
+        if (currentSelected == serverId) return
+        activeProbeJob?.cancel()
+        activeProbeJob = null
+        probeGeneration.incrementAndGet()
         _wizardDraft.update { current ->
-            if (current.selectedServerId == serverId) {
-                current
-            } else {
-                current.copy(
-                    selectedServerId = serverId,
-                    remoteTestPushFeedback = null,
-                    remoteTestPushSuccess = null,
-                    flareSolverrDeployMessage = null,
-                    operationError = null,
-                    unbindFailedServerId = null,
-                )
-            }
+            current.copy(
+                selectedServerId = serverId,
+                isProbingServer = false,
+                remoteTestPushFeedback = null,
+                remoteTestPushSuccess = null,
+                flareSolverrDeployMessage = null,
+                flareSolverrDeploySuccess = null,
+                operationError = null,
+                unbindFailedServerId = null,
+            )
         }
     }
 
@@ -408,6 +598,7 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
+        if (isWizardCoordinatorBusy()) return
         val serverId = currentWizardUiStateSnapshot().selectedServerId
         if (serverId.isNullOrBlank()) {
             _wizardDraft.update { it.copy(operationError = "请先选择一台托管 VPS") }
@@ -434,8 +625,14 @@ class RestockMonitorViewModel(
                     onSuccess = { probe ->
                         val uiModel = probe.toUiModel(probedAtEpochMillis = clockMillis())
                         _wizardDraft.update { draft ->
+                            val nextVerified = if (probe.localFlareSolverrReachable) {
+                                draft.loopbackFlareSolverrVerifiedServerIds + serverId
+                            } else {
+                                draft.loopbackFlareSolverrVerifiedServerIds - serverId
+                            }
                             draft.copy(
                                 envProbesByServerId = draft.envProbesByServerId + (serverId to uiModel),
+                                loopbackFlareSolverrVerifiedServerIds = nextVerified,
                             )
                         }
                     },
@@ -497,6 +694,7 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
+        if (isWizardCoordinatorBusy()) return
         val state = currentWizardUiStateSnapshot()
         val serverId = state.selectedServerId
         if (serverId.isNullOrBlank()) {
@@ -504,6 +702,16 @@ class RestockMonitorViewModel(
                 it.copy(
                     remoteTestPushSuccess = false,
                     remoteTestPushFeedback = "请先选择一台可用于云端托管的 VPS",
+                )
+            }
+            return
+        }
+        val pushValidationError = validatePushChannelsForTest(state)
+        if (pushValidationError != null) {
+            _wizardDraft.update {
+                it.copy(
+                    remoteTestPushSuccess = false,
+                    remoteTestPushFeedback = pushValidationError,
                 )
             }
             return
@@ -528,6 +736,9 @@ class RestockMonitorViewModel(
                 usePushChannelOverride = state.useIsolatedPushOverride,
                 overrideConfigDraft = overrideDraftConfig,
             )
+            if (currentWizardUiStateSnapshot().selectedServerId != serverId) {
+                return@launch
+            }
             result.fold(
                 onSuccess = {
                     val msg = "VPS 远端测试推送发送成功，请检查目标推送通道"
@@ -551,6 +762,27 @@ class RestockMonitorViewModel(
                 },
             )
         }
+    }
+
+    private fun validatePushChannelsForTest(state: RemoteRestockWizardUiState): String? {
+        if (state.useIsolatedPushOverride) {
+            val draft = state.isolatedPushDraft
+            if (draft.telegramEnabled && !draft.hasValidTelegram) {
+                return RemoteDeployBlockingIssue.INVALID_OVERRIDE_TELEGRAM.message
+            }
+            if (draft.barkEnabled && !draft.hasValidBark) {
+                return RemoteDeployBlockingIssue.INVALID_OVERRIDE_BARK.message
+            }
+            if (draft.webhookEnabled && !draft.hasValidWebhook) {
+                return RemoteDeployBlockingIssue.INVALID_OVERRIDE_WEBHOOK.message
+            }
+            if (!draft.hasAnyValidChannel) {
+                return RemoteDeployBlockingIssue.MISSING_PUSH_CHANNEL.message
+            }
+        } else if (!state.hasAnyGlobalPushChannel) {
+            return RemoteDeployBlockingIssue.MISSING_PUSH_CHANNEL.message
+        }
+        return null
     }
 
     fun setWizardFlareSolverrMode(mode: RemoteFlareSolverrMode) {
@@ -586,43 +818,63 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
-        val serverId = currentWizardUiStateSnapshot().selectedServerId
+        if (isWizardCoordinatorBusy() || _wizardDraft.value.isProbingServer) return
+        val state = currentWizardUiStateSnapshot()
+        val serverId = state.selectedServerId
         if (serverId.isNullOrBlank()) {
             _wizardDraft.update { it.copy(operationError = "请先选择托管 VPS 主机") }
             return
         }
+        val wasAlreadyRunning = state.isLoopbackFlareSolverrRunningEffective
         viewModelScope.launch {
             _wizardDraft.update {
                 it.copy(
                     flareSolverrDeployMessage = null,
+                    flareSolverrDeploySuccess = null,
                     operationError = null,
                 )
             }
             val result = coordinator.deployLoopbackFlareSolverr(serverId)
             result.fold(
                 onSuccess = {
-                    val msg = "已在 VPS 本机回环 127.0.0.1:8191 启动 FlareSolverr 容器"
+                    val msg = if (wasAlreadyRunning) {
+                        "已拉取最新镜像并重建本机回环 127.0.0.1:8191 FlareSolverr 容器"
+                    } else {
+                        "已在 VPS 本机回环 127.0.0.1:8191 启动 FlareSolverr 容器"
+                    }
+                    val isStillSelected = currentWizardUiStateSnapshot().selectedServerId == serverId
                     _wizardDraft.update { draft ->
                         val existingProbe = draft.envProbesByServerId[serverId]
-                        val updatedProbes = if (existingProbe != null) {
-                            draft.envProbesByServerId + (serverId to existingProbe.copy(loopbackFlareSolverrRunning = true))
+                        val updatedProbes = if (existingProbe != null && existingProbe.probeError.isNullOrBlank()) {
+                            draft.envProbesByServerId + (
+                                serverId to existingProbe.copy(
+                                    dockerAvailable = true,
+                                    dockerInstalled = true,
+                                    loopbackFlareSolverrRunning = true,
+                                )
+                                )
                         } else {
                             draft.envProbesByServerId
                         }
                         draft.copy(
                             envProbesByServerId = updatedProbes,
-                            flareSolverrDeployMessage = msg,
+                            loopbackFlareSolverrVerifiedServerIds = draft.loopbackFlareSolverrVerifiedServerIds + serverId,
+                            flareSolverrDeployMessage = if (isStillSelected) msg else draft.flareSolverrDeployMessage,
+                            flareSolverrDeploySuccess = if (isStillSelected) true else draft.flareSolverrDeploySuccess,
                         )
                     }
                     _snackbarChannel.trySend(msg)
                 },
                 onFailure = { error ->
                     val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "部署本机回环 FlareSolverr 失败"
-                    _wizardDraft.update {
-                        it.copy(
-                            flareSolverrDeployMessage = "部署失败：$detail",
-                            operationError = detail,
-                        )
+                    if (currentWizardUiStateSnapshot().selectedServerId == serverId) {
+                        _wizardDraft.update {
+                            it.copy(
+                                flareSolverrDeployMessage = "部署失败：$detail",
+                                flareSolverrDeploySuccess = false,
+                                operationError = detail,
+                            )
+                        }
                     }
                     _snackbarChannel.trySend("部署回环 FlareSolverr 失败：$detail")
                 },
@@ -645,6 +897,7 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
+        if (isWizardCoordinatorBusy()) return
         val state = currentWizardUiStateSnapshot()
         val readiness = validateRemoteDeployReadiness(state)
         if (!readiness.isReady) {
@@ -654,14 +907,18 @@ class RestockMonitorViewModel(
             return
         }
         val serverId = state.selectedServerId ?: return
+        val wasSwitchingHost = state.isSwitchingHost
 
         viewModelScope.launch {
             _wizardDraft.update { it.copy(operationError = null) }
-            if (state.useIsolatedPushOverride && remotePushOverrideStore != null) {
-                val existing = remotePushOverrideStore.ensureLoaded()
-                remotePushOverrideStore.replaceConfig(
-                    state.isolatedPushDraft.toAlertForwardingConfig(existing),
-                )
+            // Never persist pushOverrideDraft into remotePushOverrideStore before SSH succeeds:
+            // RemoteRestockCoordinator persists it atomically ONLY after remote deploy/migrate succeeds.
+            val overrideDraftConfig = if (state.useIsolatedPushOverride) {
+                val existing = runCatching { remotePushOverrideStore?.ensureLoaded() }
+                    .getOrNull() ?: RemotePushOverrideStore.defaultEmptyConfig()
+                state.isolatedPushDraft.toAlertForwardingConfig(existing)
+            } else {
+                null
             }
             val result = coordinator.deployAndEnable(
                 serverId = serverId,
@@ -675,10 +932,12 @@ class RestockMonitorViewModel(
                 usePushChannelOverride = state.useIsolatedPushOverride,
                 pushCredentialUploadConsented = state.hasCredentialUploadConsent,
                 heartbeatDigestMode = state.heartbeatSchedule.toDomainMode(),
+                pushOverrideDraft = overrideDraftConfig,
             )
             result.fold(
                 onSuccess = { probe ->
                     val uiProbe = probe.toUiModel(probedAtEpochMillis = clockMillis())
+                    hasPreservedWizardDetourDraft = false
                     _wizardDraft.update { draft ->
                         draft.copy(
                             envProbesByServerId = draft.envProbesByServerId + (serverId to uiProbe),
@@ -687,11 +946,12 @@ class RestockMonitorViewModel(
                         )
                     }
                     _isWizardOpen.value = false
+                    val warning = probe.warningSummary?.trim()?.takeIf { it.isNotEmpty() }
                     _snackbarChannel.trySend(
-                        if (state.isAlreadyHosted) {
-                            "已更新并热加载 VPS 云端补货守护进程"
-                        } else {
-                            "已部署并启用 VPS 云端托管，30s 高频蹲守已解锁"
+                        warning ?: when {
+                            wasSwitchingHost -> "已无损热迁移至新托管 VPS，旧主机凭据已清理"
+                            state.isAlreadyHosted -> "已更新并热加载 VPS 云端补货守护进程"
+                            else -> "已部署并启用 VPS 云端托管，30s 高频蹲守已解锁"
                         },
                     )
                 },
@@ -710,19 +970,47 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
+        if (isWizardCoordinatorBusy()) return
         val state = currentWizardUiStateSnapshot()
+        val migrationValidationState = state.copy(
+            selectedServerId = targetServerId,
+            envProbe = _wizardDraft.value.envProbesByServerId[targetServerId],
+        )
+        val readiness = validateRemoteDeployReadiness(migrationValidationState)
+        if (!readiness.isReady) {
+            _wizardDraft.update {
+                it.copy(operationError = readiness.primaryBlockingMessage ?: "请先补全热迁移所需的云端托管配置")
+            }
+            return
+        }
         viewModelScope.launch {
             _wizardDraft.update { it.copy(operationError = null) }
-            if (state.useIsolatedPushOverride && remotePushOverrideStore != null) {
-                val existing = remotePushOverrideStore.ensureLoaded()
-                remotePushOverrideStore.replaceConfig(
-                    state.isolatedPushDraft.toAlertForwardingConfig(existing),
-                )
+            // Never persist pushOverrideDraft before SSH succeeds; pass full wizard settings + draft
+            // directly into coordinator.migrateHost so isolated credentials are honored atomically.
+            val overrideDraftConfig = if (state.useIsolatedPushOverride) {
+                val existing = runCatching { remotePushOverrideStore?.ensureLoaded() }
+                    .getOrNull() ?: RemotePushOverrideStore.defaultEmptyConfig()
+                state.isolatedPushDraft.toAlertForwardingConfig(existing)
+            } else {
+                null
             }
-            val result = coordinator.migrateHost(targetServerId)
+            val result = coordinator.migrateHost(
+                toServerId = targetServerId,
+                flareSolverrMode = state.flareSolverrMode.toDomainMode(),
+                customFlareSolverrUrl = if (state.flareSolverrMode == RemoteFlareSolverrMode.EXTERNAL_URL) {
+                    state.externalFlareSolverrUrl.trim()
+                } else {
+                    ""
+                },
+                flareSolverrTimeoutMillis = state.flareSolverrTimeoutSeconds * 1000,
+                usePushChannelOverride = state.useIsolatedPushOverride,
+                heartbeatDigestMode = state.heartbeatSchedule.toDomainMode(),
+                pushOverrideDraft = overrideDraftConfig,
+            )
             result.fold(
                 onSuccess = { probe ->
                     val uiProbe = probe.toUiModel(probedAtEpochMillis = clockMillis())
+                    hasPreservedWizardDetourDraft = false
                     _wizardDraft.update { draft ->
                         draft.copy(
                             selectedServerId = targetServerId,
@@ -732,7 +1020,10 @@ class RestockMonitorViewModel(
                         )
                     }
                     _isWizardOpen.value = false
-                    _snackbarChannel.trySend("已无损热迁移至新托管 VPS，旧主机凭据已清理")
+                    val warning = probe.warningSummary?.trim()?.takeIf { it.isNotEmpty() }
+                    _snackbarChannel.trySend(
+                        warning ?: "已无损热迁移至新托管 VPS，旧主机凭据已清理",
+                    )
                 },
                 onFailure = { error ->
                     val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "主机迁移失败"
@@ -749,6 +1040,7 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
+        if (isWizardCoordinatorBusy()) return
         viewModelScope.launch {
             _wizardDraft.update { it.copy(operationError = null) }
             val currentServerId = repository.getSettingsSnapshot().cloudHost.hostedServerId
@@ -759,6 +1051,7 @@ class RestockMonitorViewModel(
             )
             result.fold(
                 onSuccess = {
+                    hasPreservedWizardDetourDraft = false
                     _wizardDraft.update {
                         it.copy(
                             operationError = null,
@@ -778,7 +1071,7 @@ class RestockMonitorViewModel(
                     val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "远端擦除失败"
                     _wizardDraft.update {
                         it.copy(
-                            operationError = "远端擦除失败（$detail）；若该 VPS 已销毁，请再次确认解绑以仅解除本机托管",
+                            operationError = "远端擦除失败（$detail）；若该 VPS 已销毁，请再次点击下方解绑按钮以强制解除本机托管",
                             unbindFailedServerId = currentServerId,
                         )
                     }
@@ -794,6 +1087,8 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
+        val coord = coordinatorStateFlow.value
+        if (coord.isSyncing || coord.isCheckingHealth || coord.isDeploying || coord.isMigrating) return
         viewModelScope.launch {
             val result = coordinator.syncConfigNow()
             result.fold(
@@ -814,7 +1109,10 @@ class RestockMonitorViewModel(
             _snackbarChannel.trySend("云端托管服务尚未就绪")
             return
         }
+        val coord = coordinatorStateFlow.value
+        if (coord.isCheckingHealth || coord.isSyncing || coord.isDeploying || coord.isMigrating) return
         viewModelScope.launch {
+            lastScreenCloudPullEpochMillis = clockMillis()
             val result = coordinator.pullLatestNow()
             result.fold(
                 onSuccess = { snapshot ->
@@ -845,47 +1143,81 @@ class RestockMonitorViewModel(
 
     fun onQuickUrlChange(value: String) {
         _quickUrlInput.value = value
+        val trimmed = value.trim()
+        if (activeQuickProbeRawUrl != null && activeQuickProbeRawUrl != trimmed) {
+            cancelActiveQuickProbe()
+        }
         val currentProbe = _quickProbeResult.value
-        if (currentProbe != null && currentProbe.rawUrl.trim() != value.trim()) {
+        if (currentProbe != null && currentProbe.rawUrl.trim() != trimmed) {
             _quickProbeResult.value = null
         }
     }
 
     fun clearQuickUrl() {
+        cancelActiveQuickProbe()
         _quickUrlInput.value = ""
         _quickProbeResult.value = null
     }
 
+    private fun cancelActiveQuickProbe() {
+        activeQuickProbeJob?.cancel()
+        activeQuickProbeJob = null
+        activeQuickProbeRawUrl = null
+        quickProbeGeneration.incrementAndGet()
+        _isProbingQuickUrl.value = false
+    }
+
     fun probeQuickUrl() {
         val raw = _quickUrlInput.value.trim()
-        if (raw.isEmpty()) {
-            _snackbarChannel.trySend("请先粘贴商品或抢购链接")
+        val validation = validateRestockWatchUrl(raw)
+        if (!validation.isValid) {
+            _snackbarChannel.trySend(validation.errorMessage ?: "请先粘贴有效的商品链接")
             return
         }
-        viewModelScope.launch {
+        activeQuickProbeJob?.cancel()
+        val generation = quickProbeGeneration.incrementAndGet()
+        activeQuickProbeRawUrl = raw
+        activeQuickProbeJob = viewModelScope.launch {
             _isProbingQuickUrl.value = true
             try {
                 val result = monitorController.probeUrl(rawUrl = raw)
-                _quickProbeResult.value = result
+                if (quickProbeGeneration.get() == generation && _quickUrlInput.value.trim() == raw) {
+                    _quickProbeResult.value = result
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Throwable) {
+                if (quickProbeGeneration.get() == generation && _quickUrlInput.value.trim() == raw) {
+                    _quickProbeResult.value = StockAnalysisResult(
+                        rawUrl = raw,
+                        resolvedOrderUrl = validation.resolvedUrl,
+                        finalUrl = validation.resolvedUrl,
+                        panelType = MerchantLinkDetector.inferPanelTypeFromUrl(validation.resolvedUrl),
+                        stockStatus = RestockStockStatus.CHECK_ERROR,
+                        matchedSignal = "检测异常",
+                        errorMessage = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "页面探测失败，请稍后重试",
+                        isTransientNetworkError = true,
+                        checkedAtEpochMillis = clockMillis(),
+                    )
+                }
             } finally {
-                _isProbingQuickUrl.value = false
+                if (quickProbeGeneration.get() == generation) {
+                    activeQuickProbeRawUrl = null
+                    _isProbingQuickUrl.value = false
+                }
             }
         }
     }
 
     fun quickAddCurrentUrl() {
+        if (_isSavingQuickAdd.value) return
         val raw = _quickUrlInput.value.trim()
-        if (raw.isEmpty()) {
-            _snackbarChannel.trySend("请先粘贴商品链接")
+        val validation = validateRestockWatchUrl(raw)
+        if (!validation.isValid) {
+            _snackbarChannel.trySend(validation.errorMessage ?: "请输入有效的 http:// 或 https:// 链接")
             return
         }
-        val resolved = MerchantLinkDetector.resolveOrderUrl(raw)
-        if (!resolved.startsWith("http://", ignoreCase = true) &&
-            !resolved.startsWith("https://", ignoreCase = true)
-        ) {
-            _snackbarChannel.trySend("请输入有效的 http:// 或 https:// 链接")
-            return
-        }
+        val resolved = validation.resolvedUrl
 
         val probe = _quickProbeResult.value?.takeIf { it.rawUrl.trim() == raw }
         val defaultInterval = repository.settingsFlow.value.defaultPollIntervalMinutes
@@ -903,15 +1235,27 @@ class RestockMonitorViewModel(
             pollIntervalSeconds = defaultIntervalSeconds,
             initialStockStatus = probe?.stockStatus ?: RestockStockStatus.UNKNOWN,
             initialEvidenceSummary = probe?.matchedSignal.orEmpty(),
+            hasFreshProbe = probe != null,
+            initialErrorMessage = probe?.errorMessage,
         )
 
+        _isSavingQuickAdd.value = true
         viewModelScope.launch {
-            val saved = saveWatchDraftInternal(draft)
-            _quickUrlInput.value = ""
-            _quickProbeResult.value = null
-            _snackbarChannel.trySend("已加入补货蹲守：${saved.title}")
-            if (probe == null) {
-                monitorController.triggerCheckSingle(saved.id)
+            try {
+                val saved = saveWatchDraftInternal(
+                    draft = draft,
+                    hasFreshProbeOverride = probe != null,
+                    initialErrorMessage = probe?.errorMessage,
+                )
+                cancelActiveQuickProbe()
+                _quickUrlInput.value = ""
+                _quickProbeResult.value = null
+                _snackbarChannel.trySend("已加入补货蹲守：${saved.title}")
+                if (probe == null || saved.stockStatus == RestockStockStatus.UNKNOWN) {
+                    monitorController.triggerCheckSingle(saved.id)
+                }
+            } finally {
+                _isSavingQuickAdd.value = false
             }
         }
     }
@@ -926,10 +1270,18 @@ class RestockMonitorViewModel(
         customOutOfStockKeyword = customOutOfStockKeyword,
     )
 
-    fun saveWatchDraft(draft: RestockWatchDraft) {
+    fun saveWatchDraft(
+        draft: RestockWatchDraft,
+        hasFreshProbe: Boolean? = null,
+        initialErrorMessage: String? = null,
+    ) {
         viewModelScope.launch {
             val isEdit = !draft.editingId.isNullOrBlank()
-            val saved = saveWatchDraftInternal(draft)
+            val saved = saveWatchDraftInternal(
+                draft = draft,
+                hasFreshProbeOverride = hasFreshProbe,
+                initialErrorMessage = initialErrorMessage,
+            )
             _snackbarChannel.trySend(
                 if (isEdit) "已更新监控：${saved.title}" else "已加入补货蹲守：${saved.title}",
             )
@@ -939,7 +1291,11 @@ class RestockMonitorViewModel(
         }
     }
 
-    private suspend fun saveWatchDraftInternal(draft: RestockWatchDraft): RestockWatchItem {
+    private suspend fun saveWatchDraftInternal(
+        draft: RestockWatchDraft,
+        hasFreshProbeOverride: Boolean? = null,
+        initialErrorMessage: String? = null,
+    ): RestockWatchItem {
         val existing = draft.editingId?.let { id ->
             repository.getWatchItemsSnapshot().firstOrNull { it.id == id }
         }
@@ -959,12 +1315,18 @@ class RestockMonitorViewModel(
             val keywordsChanged = draft.customInStockKeyword.trim() != existing.customInStockKeyword ||
                 draft.customOutOfStockKeyword.trim() != existing.customOutOfStockKeyword
             val targetChanged = urlChanged || keywordsChanged
-            val hasFreshProbe = draft.initialStockStatus != RestockStockStatus.UNKNOWN &&
-                (draft.initialStockStatus != existing.stockStatus ||
-                    draft.initialEvidenceSummary != existing.lastEvidenceSummary)
+            val hasFreshProbe = hasFreshProbeOverride ?: (
+                draft.hasFreshProbe || (
+                    draft.initialStockStatus != RestockStockStatus.UNKNOWN &&
+                        (draft.initialStockStatus != existing.stockStatus ||
+                            draft.initialEvidenceSummary != existing.lastEvidenceSummary)
+                    )
+                )
+            val resolvedDraftError = initialErrorMessage ?: draft.initialErrorMessage
             val shouldResetState = targetChanged && !hasFreshProbe
             val nextStatus = when {
                 shouldResetState -> RestockStockStatus.UNKNOWN
+                hasFreshProbe -> draft.initialStockStatus
                 draft.initialStockStatus != RestockStockStatus.UNKNOWN -> draft.initialStockStatus
                 else -> existing.stockStatus
             }
@@ -973,6 +1335,19 @@ class RestockMonitorViewModel(
                 nextStatus == RestockStockStatus.OUT_OF_STOCK -> true
                 nextStatus == RestockStockStatus.IN_STOCK -> false
                 else -> existing.alertWaveArmed
+            }
+            val resolvedErrorMsg = when {
+                shouldResetState -> null
+                nextStatus != RestockStockStatus.CHECK_ERROR -> null
+                hasFreshProbe -> resolvedDraftError?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: draft.initialEvidenceSummary.takeIf { it.isNotBlank() }
+                else -> existing.lastErrorMessage
+            }
+            val nextConsecutiveErrors = when {
+                shouldResetState -> 0
+                nextStatus != RestockStockStatus.CHECK_ERROR -> 0
+                hasFreshProbe -> 1
+                else -> existing.consecutiveErrors
             }
             existing.copy(
                 title = title,
@@ -991,10 +1366,11 @@ class RestockMonitorViewModel(
                     hasFreshProbe -> now
                     else -> existing.lastCheckedEpochMillis
                 },
-                consecutiveErrors = if (shouldResetState || hasFreshProbe) 0 else existing.consecutiveErrors,
-                lastErrorMessage = if (shouldResetState || hasFreshProbe) null else existing.lastErrorMessage,
+                consecutiveErrors = nextConsecutiveErrors,
+                lastErrorMessage = resolvedErrorMsg,
                 lastEvidenceSummary = when {
                     shouldResetState -> ""
+                    hasFreshProbe -> draft.initialEvidenceSummary
                     draft.initialEvidenceSummary.isNotBlank() -> draft.initialEvidenceSummary
                     else -> existing.lastEvidenceSummary
                 },
@@ -1004,6 +1380,14 @@ class RestockMonitorViewModel(
             )
         } else {
             val now = clockMillis()
+            val isProbeError = draft.initialStockStatus == RestockStockStatus.CHECK_ERROR
+            val resolvedDraftError = initialErrorMessage ?: draft.initialErrorMessage
+            val errorMsg = if (isProbeError) {
+                resolvedDraftError?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: draft.initialEvidenceSummary.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
             RestockWatchItem(
                 id = UUID.randomUUID().toString(),
                 title = title,
@@ -1018,6 +1402,8 @@ class RestockMonitorViewModel(
                 isEnabled = draft.isEnabled,
                 stockStatus = draft.initialStockStatus,
                 lastCheckedEpochMillis = if (draft.initialStockStatus != RestockStockStatus.UNKNOWN) now else 0L,
+                consecutiveErrors = if (isProbeError) 1 else 0,
+                lastErrorMessage = errorMsg,
                 lastEvidenceSummary = draft.initialEvidenceSummary,
                 sourceTopicId = draft.sourceTopicId,
                 createdAtEpochMillis = now,
@@ -1059,41 +1445,64 @@ class RestockMonitorViewModel(
     }
 
     fun checkSingleWatch(id: String) {
+        if (id in _pendingSingleCheckIds.value || id in monitorController.runtimeStatus.value.checkingItemIds) {
+            return
+        }
+        _pendingSingleCheckIds.update { it + id }
         viewModelScope.launch {
-            val result = monitorController.checkWatchNow(id)
-            if (result != null) {
-                val summary = when (result.stockStatus) {
-                    RestockStockStatus.IN_STOCK -> "检测完成：有货可抢！"
-                    RestockStockStatus.OUT_OF_STOCK -> "检测完成：当前仍缺货"
-                    RestockStockStatus.CHECK_ERROR -> "检测异常：${result.errorMessage ?: result.matchedSignal}"
-                    RestockStockStatus.UNKNOWN -> "检测完成：状态未明，建议配置关键词"
+            try {
+                val result = monitorController.checkWatchNow(id)
+                if (result != null) {
+                    val summary = when (result.stockStatus) {
+                        RestockStockStatus.IN_STOCK -> "检测完成：有货可抢！"
+                        RestockStockStatus.OUT_OF_STOCK -> "检测完成：当前仍缺货"
+                        RestockStockStatus.CHECK_ERROR -> "检测异常：${result.errorMessage ?: result.matchedSignal}"
+                        RestockStockStatus.UNKNOWN -> "检测完成：状态未明，建议配置关键词"
+                    }
+                    _snackbarChannel.trySend(summary)
                 }
-                _snackbarChannel.trySend(summary)
+            } finally {
+                _pendingSingleCheckIds.update { it - id }
             }
         }
     }
 
     fun checkAllNow() {
+        if (_isCheckingAllLocal.value || monitorController.runtimeStatus.value.isCheckingNow) return
+        _isCheckingAllLocal.value = true
         viewModelScope.launch {
-            val items = repository.getWatchItemsSnapshot().filter { it.isEnabled }
-            if (items.isEmpty()) {
-                _snackbarChannel.trySend("暂无已启用的监控项")
-                return@launch
-            }
-            val results = monitorController.checkAllNow(onlyEnabled = true)
-            val inStock = results.count { it.stockStatus == RestockStockStatus.IN_STOCK }
-            val errors = results.count { it.stockStatus == RestockStockStatus.CHECK_ERROR }
-            val isCloudActive = repository.getSettingsSnapshot().cloudHost.shouldPauseLocalPolling
-            val msg = buildString {
-                if (isCloudActive) {
-                    append("已刷新 ${results.size} 项云端状态")
-                } else {
-                    append("已完成 ${results.size} 项巡检")
+            try {
+                val items = repository.getWatchItemsSnapshot().filter { it.isEnabled }
+                if (items.isEmpty()) {
+                    _snackbarChannel.trySend("暂无已启用的监控项")
+                    return@launch
                 }
-                if (inStock > 0) append(" · $inStock 项有货可抢")
-                if (errors > 0) append(" · $errors 项异常")
+                val wasCloudActive = repository.getSettingsSnapshot().cloudHost.shouldPauseLocalPolling
+                val results = monitorController.checkAllNow(onlyEnabled = true)
+                val inStock = results.count { it.stockStatus == RestockStockStatus.IN_STOCK }
+                val errors = results.count { it.stockStatus == RestockStockStatus.CHECK_ERROR }
+                val latestCloud = repository.getSettingsSnapshot().cloudHost
+                val msg = buildString {
+                    when {
+                        wasCloudActive && latestCloud.healthState == CloudHostHealthState.OFFLINE_FALLBACK -> {
+                            append("云端主机失联，已自动回落本机完成 ${results.size} 项巡检")
+                        }
+                        wasCloudActive && latestCloud.shouldPauseLocalPolling -> {
+                            if (!latestCloud.lastErrorSummary.isNullOrBlank()) {
+                                append("云端状态已拉取，但同步异常：${latestCloud.lastErrorSummary}")
+                            } else {
+                                append("已刷新 ${results.size} 项云端状态")
+                            }
+                        }
+                        else -> append("已完成 ${results.size} 项巡检")
+                    }
+                    if (inStock > 0) append(" · $inStock 项有货可抢")
+                    if (errors > 0) append(" · $errors 项异常")
+                }
+                _snackbarChannel.trySend(msg)
+            } finally {
+                _isCheckingAllLocal.value = false
             }
-            _snackbarChannel.trySend(msg)
         }
     }
 
@@ -1169,12 +1578,16 @@ class RestockMonitorViewModel(
     }
 
     fun setFlareSolverrEnabled(enabled: Boolean) {
+        if (!enabled) {
+            _flareSolverrTestFeedback.value = null
+        }
         viewModelScope.launch {
             repository.updateSettings { it.copy(flareSolverr = it.flareSolverr.copy(enabled = enabled)) }
         }
     }
 
     fun setFlareSolverrBaseUrl(baseUrl: String) {
+        _flareSolverrTestFeedback.value = null
         viewModelScope.launch {
             repository.updateSettings { it.copy(flareSolverr = it.flareSolverr.copy(baseUrl = baseUrl.trim())) }
         }
@@ -1186,29 +1599,59 @@ class RestockMonitorViewModel(
         }
     }
 
+    fun clearFlareSolverrTestFeedback() {
+        _flareSolverrTestFeedback.value = null
+    }
+
     fun testFlareSolverrConnection(draftBaseUrl: String? = null) {
         if (_isTestingFlareSolverr.value) return
+        _isTestingFlareSolverr.value = true
+        _flareSolverrTestFeedback.value = null
         viewModelScope.launch {
-            val config = if (draftBaseUrl != null) {
-                repository.updateSettings {
-                    it.copy(flareSolverr = it.flareSolverr.copy(baseUrl = draftBaseUrl.trim()))
-                }.flareSolverr
-            } else {
-                repository.getSettingsSnapshot().flareSolverr
-            }
-            if (config.baseUrl.isBlank()) {
-                _snackbarChannel.trySend("请先填写 FlareSolverr 服务地址")
-                return@launch
-            }
-            _isTestingFlareSolverr.value = true
             try {
-                val reachable = flareSolverrClient.ping(config)
-                _snackbarChannel.trySend(
-                    if (reachable) {
-                        "FlareSolverr 连接成功，CF 盾自动突破已就绪"
-                    } else {
-                        "FlareSolverr 连接失败，请检查服务地址与运行状态"
-                    },
+                // Build an in-memory candidate config so testing an invalid/failed draft URL
+                // NEVER overwrites the user's saved FlareSolverr configuration.
+                val savedConfig = repository.getSettingsSnapshot().flareSolverr
+                val rawInput = (draftBaseUrl ?: savedConfig.baseUrl).trim()
+                if (rawInput.isBlank()) {
+                    _flareSolverrTestFeedback.value = FlareSolverrTestFeedback(
+                        ok = false,
+                        message = "请先填写 FlareSolverr 服务地址",
+                        testedUrl = "",
+                    )
+                    return@launch
+                }
+                val candidateConfig: FlareSolverrConfig = savedConfig.copy(
+                    enabled = true,
+                    baseUrl = rawInput,
+                ).normalized()
+                if (candidateConfig.normalizedBaseUrl.isBlank()) {
+                    _flareSolverrTestFeedback.value = FlareSolverrTestFeedback(
+                        ok = false,
+                        message = "FlareSolverr 地址格式无效，请输入有效的 http:// 或 https:// 地址",
+                        testedUrl = rawInput,
+                    )
+                    return@launch
+                }
+                val pingResult: FlareSolverrPingResult = monitorController.testFlareSolverrConnection(candidateConfig)
+                val feedbackMessage = if (pingResult.ok) {
+                    pingResult.detail.trim().ifBlank { "FlareSolverr 连接成功，CF 盾自动突破已就绪" }
+                } else {
+                    pingResult.detail.trim().ifBlank { "FlareSolverr 连接失败，请检查服务地址与运行状态" }
+                }
+                _flareSolverrTestFeedback.value = FlareSolverrTestFeedback(
+                    ok = pingResult.ok,
+                    message = feedbackMessage,
+                    testedUrl = candidateConfig.normalizedBaseUrl,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Throwable) {
+                val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "连接测试异常"
+                _flareSolverrTestFeedback.value = FlareSolverrTestFeedback(
+                    ok = false,
+                    message = "FlareSolverr 连接测试失败：$detail",
+                    testedUrl = draftBaseUrl?.trim().orEmpty(),
                 )
             } finally {
                 _isTestingFlareSolverr.value = false
@@ -1222,6 +1665,8 @@ class RestockMonitorViewModel(
     }
 
     companion object {
+        private const val RESUME_CLOUD_PULL_THROTTLE_MS = 30_000L
+
         fun factory(
             repository: RestockRepository,
             monitorController: RestockMonitorController,
@@ -1359,6 +1804,14 @@ internal fun buildRemoteRestockBannerUiModel(
         else -> "全局推送 · ${activePushNames.joinToString("/")}"
     }
 
+    val activeOperationLabel = when {
+        coordState.isMigrating -> "正在热迁移托管主机至新 VPS…"
+        coordState.isUninstalling -> "正在解绑并擦除远端守护进程…"
+        coordState.isSyncing -> "正在同步监控规则与推送配置至 VPS…"
+        coordState.isCheckingHealth -> "正在拉取云端 VPS 最新库存状态…"
+        else -> null
+    }
+
     return RemoteRestockBannerUiModel(
         mode = mode,
         serverAlias = serverAlias,
@@ -1369,7 +1822,11 @@ internal fun buildRemoteRestockBannerUiModel(
         lastHeartbeatEpochMillis = cloud.lastRemoteHeartbeatEpochMillis,
         lastSyncedEpochMillis = cloud.lastSyncedEpochMillis,
         errorMessage = cloud.lastErrorSummary,
-        isSyncingNow = coordState.isSyncing || coordState.isCheckingHealth || coordState.isMigrating,
+        isSyncingNow = coordState.isSyncing ||
+            coordState.isCheckingHealth ||
+            coordState.isMigrating ||
+            coordState.isUninstalling,
+        activeOperationLabel = activeOperationLabel,
     )
 }
 
@@ -1391,6 +1848,9 @@ private fun RemoteHostEnvProbe.toUiModel(probedAtEpochMillis: Long): RemoteEnvPr
         loopbackFlareSolverrRunning = localFlareSolverrReachable,
         probedAtEpochMillis = probedAtEpochMillis,
         probeError = null,
+        dockerInstalled = hasDocker,
+        daemonRunning = isDaemonRunning,
+        installedScriptVersion = installedScriptVersion,
     )
 
 private fun AlertForwardingConfig.toRemotePushOverrideDraft(): RemotePushOverrideDraft =

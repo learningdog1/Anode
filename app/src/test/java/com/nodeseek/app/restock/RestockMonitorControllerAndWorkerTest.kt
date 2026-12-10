@@ -11,6 +11,7 @@ import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
 import androidx.work.testing.TestListenableWorkerBuilder
+import com.nodeseek.app.data.restock.FlareSolverrClient
 import com.nodeseek.app.data.restock.RestockCheckWorker
 import com.nodeseek.app.data.restock.RestockMonitorControllerImpl
 import com.nodeseek.app.data.restock.RestockMonitorHost
@@ -21,13 +22,22 @@ import com.nodeseek.app.data.restock.RestockWorkScheduler
 import com.nodeseek.app.data.restock.StockPageAnalyzer
 import com.nodeseek.app.domain.radar.InAppMessageKind
 import com.nodeseek.app.domain.radar.InAppMessagePopup
+import com.nodeseek.app.domain.restock.CloudHostHealthState
+import com.nodeseek.app.domain.restock.CloudRestockHostSettings
+import com.nodeseek.app.domain.restock.FlareSolverrConfig
 import com.nodeseek.app.domain.restock.MerchantPanelType
+import com.nodeseek.app.domain.restock.RemoteHostEnvProbe
+import com.nodeseek.app.domain.restock.RemoteHostHealthCheckResult
+import com.nodeseek.app.domain.restock.RemotePulledSnapshot
+import com.nodeseek.app.domain.restock.RemoteRestockExecutionPort
+import com.nodeseek.app.domain.restock.RemoteRestockSyncPayload
 import com.nodeseek.app.domain.restock.RestockBackgroundPollOutcome
 import com.nodeseek.app.domain.restock.RestockEventRecord
 import com.nodeseek.app.domain.restock.RestockMonitorController
 import com.nodeseek.app.domain.restock.RestockMonitorSettings
 import com.nodeseek.app.domain.restock.RestockStockStatus
 import com.nodeseek.app.domain.restock.RestockWatchItem
+import com.nodeseek.app.domain.restock.StockAnalysisResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -79,6 +89,8 @@ class RestockMonitorControllerAndWorkerTest {
     private class RecordingRestockNotificationHelper : RestockNotificationHelper(FakeAppContext()) {
         val postedEvents = mutableListOf<RestockEventRecord>()
         val summaryCounts = mutableListOf<Int>()
+        val cancelledWatchIds = mutableListOf<String>()
+        var summaryCancelCalls = 0
 
         override fun ensureChannel() = Unit
         override fun hasPostNotificationsPermission(): Boolean = true
@@ -88,6 +100,14 @@ class RestockMonitorControllerAndWorkerTest {
 
         override fun postRestockSummaryNotification(events: List<RestockEventRecord>) {
             summaryCounts.add(events.size)
+        }
+
+        override fun cancelNotificationForWatch(watchId: String) {
+            cancelledWatchIds.add(watchId)
+        }
+
+        override fun cancelSummaryNotification() {
+            summaryCancelCalls += 1
         }
     }
 
@@ -459,12 +479,23 @@ class RestockMonitorControllerAndWorkerTest {
     fun `RestockNotificationHelper exposes expected channel constants and intent metadata`() {
         assertEquals("vps_restock_urgent", RestockNotificationHelper.CHANNEL_VPS_RESTOCK_URGENT)
         assertEquals("VPS 补货抢购提醒", RestockNotificationHelper.CHANNEL_NAME)
+        assertEquals("vps_restock_status", RestockNotificationHelper.CHANNEL_VPS_RESTOCK_STATUS)
         assertEquals("com.nodeseek.app.group.VPS_RESTOCK", RestockNotificationHelper.GROUP_VPS_RESTOCK)
         assertEquals(3, RestockNotificationHelper.MAX_INDIVIDUAL_RESTOCK_NOTIFICATIONS)
         val id1 = RestockNotificationHelper.notificationIdForWatch("watch-a")
         val id2 = RestockNotificationHelper.notificationIdForWatch("watch-b")
         assertTrue(id1 in 60_000..64_500)
         assertTrue(id2 in 60_000..64_500)
+
+        // Verify watch notification IDs and action request codes can NEVER collide with fixed summary/status IDs
+        val maxActionRequestCode = 60_000 + 4_499 + RestockNotificationHelper.ACTION_REQUEST_CODE_OFFSET
+        assertTrue(RestockNotificationHelper.ID_RESTOCK_SUMMARY > maxActionRequestCode)
+        assertTrue(RestockNotificationHelper.ID_CLOUD_HOST_OFFLINE_FALLBACK > maxActionRequestCode)
+        assertTrue(RestockNotificationHelper.ID_RESTOCK_SUMMARY != RestockNotificationHelper.ID_CLOUD_HOST_OFFLINE_FALLBACK)
+
+        assertTrue(RestockNotificationHelper.isValidHttpCheckoutUrl("https://my.racknerd.com/cart.php?a=add&pid=1"))
+        assertFalse(RestockNotificationHelper.isValidHttpCheckoutUrl("javascript:alert(1)"))
+        assertFalse(RestockNotificationHelper.isValidHttpCheckoutUrl("https://bad host/cart"))
     }
 
     @Test
@@ -650,6 +681,216 @@ class RestockMonitorControllerAndWorkerTest {
             controller.stop()
             popupJob.cancel()
             loopScope.cancel()
+        }
+    }
+
+    @Test
+    fun `RestockCheckWorker caps retry attempts so periodic cadence resumes instead of 5h backoff`() = runTest {
+        val exhaustedRetryWorker = TestListenableWorkerBuilder<RestockCheckWorker>(FakeAppContext())
+            .setRunAttemptCount(RestockCheckWorker.MAX_RETRY_ATTEMPTS)
+            .setWorkerFactory(
+                object : WorkerFactory() {
+                    override fun createWorker(
+                        appContext: Context,
+                        workerClassName: String,
+                        workerParameters: WorkerParameters,
+                    ): ListenableWorker = RestockCheckWorker(
+                        appContext = appContext,
+                        workerParams = workerParameters,
+                        backgroundPollRunner = { RestockBackgroundPollOutcome.Retry("Still 503") },
+                    )
+                },
+            )
+            .build()
+        assertEquals(ListenableWorker.Result.success(), exhaustedRetryWorker.doWork())
+    }
+
+    @Test
+    fun `runBackgroundPollPass respects per-item intervals and testFlareSolverrConnection does not mutate settings`() = runTest {
+        val flareServer = MockWebServer()
+        flareServer.start()
+        try {
+            val url = server.url("/cart.php?a=add&pid=60").toString()
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """<html><body><div id="order-standard_cart"><div class="alert alert-danger">Out of Stock</div></div></body></html>""",
+                ),
+            )
+            repository.addOrUpdateWatch(
+                RestockWatchItem(
+                    id = "slow-60m",
+                    title = "Slow Watch",
+                    rawUrl = url,
+                    resolvedOrderUrl = url,
+                    pollIntervalMinutes = 60,
+                    pollIntervalSeconds = 3_600,
+                    stockStatus = RestockStockStatus.OUT_OF_STOCK,
+                    lastCheckedEpochMillis = fakeClockMillis,
+                ),
+            )
+
+            val controller = RestockMonitorControllerImpl(
+                repository = repository,
+                analyzer = analyzer,
+                notificationHelper = notificationSpy,
+                scope = this,
+                clockMillis = { fakeClockMillis },
+                isUnmeteredNetwork = { true },
+                flareSolverrClient = FlareSolverrClient(OkHttpClient()),
+            )
+
+            // Only 15 minutes elapsed for a 60m watch -> background pass skips without hitting network
+            fakeClockMillis += 15 * 60_000L
+            val skippedPass = controller.runBackgroundPollPass() as RestockBackgroundPollOutcome.Completed
+            assertEquals(0, skippedPass.checkedCount)
+            assertEquals(0, server.requestCount)
+
+            // After 60 minutes -> watch IS due and checked
+            fakeClockMillis += 45 * 60_000L
+            val duePass = controller.runBackgroundPollPass() as RestockBackgroundPollOutcome.Completed
+            assertEquals(1, duePass.checkedCount)
+            assertEquals(1, server.requestCount)
+
+            // testFlareSolverrConnection tests draft URL without mutating repository settings
+            flareServer.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"ok","sessions":[]}"""))
+            val draftUrl = flareServer.url("/v1/").toString()
+            val pingResult = controller.testFlareSolverrConnection(
+                FlareSolverrConfig(enabled = true, baseUrl = draftUrl),
+            )
+            assertTrue(pingResult.ok)
+            assertEquals("", repository.getSettingsSnapshot().flareSolverr.baseUrl)
+        } finally {
+            flareServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `checkWatchNow in active cloud mode emits popup on remote wave and does not leak local IP on remote error`() = runTest {
+        val url = server.url("/cart.php?a=add&pid=700").toString()
+        repository.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "cloud-single-1",
+                title = "Cloud Watch",
+                rawUrl = url,
+                resolvedOrderUrl = url,
+                stockStatus = RestockStockStatus.OUT_OF_STOCK,
+                alertWaveArmed = true,
+            ),
+        )
+        repository.updateSettings {
+            it.copy(
+                isMonitorEnabled = true,
+                cloudHost = CloudRestockHostSettings(
+                    enabled = true,
+                    hostedServerId = "vps-1",
+                    healthState = CloudHostHealthState.HEALTHY,
+                ),
+            )
+        }
+
+        var failRemote = true
+        val remotePort = object : RemoteRestockExecutionPort {
+            override val isAvailable: Boolean = true
+            override suspend fun probeEnvironment(serverId: String): Result<RemoteHostEnvProbe> =
+                Result.failure(UnsupportedOperationException())
+            override suspend fun deployOrUpgrade(serverId: String, payload: RemoteRestockSyncPayload): Result<RemoteHostEnvProbe> =
+                Result.failure(UnsupportedOperationException())
+            override suspend fun pushConfigAndReload(serverId: String, payload: RemoteRestockSyncPayload): Result<Unit> =
+                Result.success(Unit)
+            override suspend fun pullStateAndEvents(serverId: String, afterEpochMillis: Long): Result<RemotePulledSnapshot> =
+                Result.failure(UnsupportedOperationException())
+            override suspend fun checkHealth(serverId: String, afterEpochMillis: Long): Result<RemoteHostHealthCheckResult> =
+                Result.failure(UnsupportedOperationException())
+            override suspend fun deployLoopbackFlareSolverr(serverId: String): Result<Unit> = Result.success(Unit)
+            override suspend fun sendRemoteTestPush(serverId: String, payload: RemoteRestockSyncPayload): Result<Unit> =
+                Result.success(Unit)
+            override suspend fun migrateHost(fromServerId: String?, toServerId: String, payload: RemoteRestockSyncPayload): Result<RemoteHostEnvProbe> =
+                Result.failure(UnsupportedOperationException())
+            override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = Result.success(Unit)
+            override suspend fun probeUrlViaRemote(
+                serverId: String,
+                rawUrl: String,
+                customInStockKeyword: String,
+                customOutOfStockKeyword: String,
+                flareSolverrEnabled: Boolean,
+                flareSolverrUrl: String,
+                flareSolverrTimeoutMillis: Int,
+            ): Result<StockAnalysisResult> = if (failRemote) {
+                Result.failure(RuntimeException("SSH connection reset"))
+            } else {
+                Result.success(
+                    StockAnalysisResult(
+                        rawUrl = rawUrl,
+                        resolvedOrderUrl = rawUrl,
+                        finalUrl = rawUrl,
+                        panelType = MerchantPanelType.WHMCS,
+                        stockStatus = RestockStockStatus.IN_STOCK,
+                        matchedSignal = "WHMCS 检测到可配置下单表单",
+                        checkedAtEpochMillis = fakeClockMillis,
+                    ),
+                )
+            }
+        }
+
+        val controller = RestockMonitorControllerImpl(
+            repository = repository,
+            analyzer = analyzer,
+            notificationHelper = notificationSpy,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+            remoteExecutionPort = remotePort,
+        )
+
+        val popups = mutableListOf<InAppMessagePopup>()
+        val popupJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            controller.inAppPopupEvents.collect { popups += it }
+        }
+        try {
+            // 1. Remote SSH error while cloud hosting is active must NOT fall back to local HTTP fetch
+            val errRes = controller.checkWatchNow("cloud-single-1")
+            assertEquals(RestockStockStatus.CHECK_ERROR, errRes?.stockStatus)
+            assertEquals(0, server.requestCount)
+            assertTrue(errRes?.errorMessage.orEmpty().contains("SSH connection reset"))
+            assertEquals(RestockStockStatus.OUT_OF_STOCK, repository.getWatchItemsSnapshot().single().stockStatus)
+
+            // 2. Remote probe success emits in-app popup + urgent notification and cancels stale summary
+            failRemote = false
+            val okRes = controller.checkWatchNow("cloud-single-1")
+            assertEquals(RestockStockStatus.IN_STOCK, okRes?.stockStatus)
+            assertEquals(1, popups.size)
+            assertEquals(1, notificationSpy.postedEvents.size)
+            assertEquals(1, notificationSpy.summaryCancelCalls)
+            assertEquals(0, server.requestCount)
+        } finally {
+            popupJob.cancel()
+        }
+    }
+
+    @Test
+    fun `removing a watch cancels its stale notification via controller observer`() = runTest {
+        val url = server.url("/cart.php?a=add&pid=900").toString()
+        repository.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "cancel-notif-watch",
+                title = "Removable Watch",
+                rawUrl = url,
+                resolvedOrderUrl = url,
+            ),
+        )
+        val controller = RestockMonitorControllerImpl(
+            repository = repository,
+            analyzer = analyzer,
+            notificationHelper = notificationSpy,
+            scope = CoroutineScope(UnconfinedTestDispatcher(testScheduler)),
+            clockMillis = { fakeClockMillis },
+        )
+        controller.onForegroundChanged(false)
+        controller.start()
+        try {
+            repository.removeWatch("cancel-notif-watch")
+            assertTrue("Expected cancelNotificationForWatch on removal", "cancel-notif-watch" in notificationSpy.cancelledWatchIds)
+        } finally {
+            controller.stop()
         }
     }
 }

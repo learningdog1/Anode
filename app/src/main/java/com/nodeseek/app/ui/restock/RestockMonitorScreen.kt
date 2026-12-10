@@ -3,6 +3,7 @@
 package com.nodeseek.app.ui.restock
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -49,7 +50,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -59,17 +62,20 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.HourglassBottom
 import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.PauseCircleOutline
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
@@ -87,6 +93,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -95,11 +102,13 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -107,17 +116,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nodeseek.app.data.restock.FlareSolverrClient
 import com.nodeseek.app.data.restock.MerchantLinkDetector
@@ -127,6 +140,7 @@ import com.nodeseek.app.data.restock.RestockNotificationHelper
 import com.nodeseek.app.domain.alerts.AlertForwarder
 import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
 import com.nodeseek.app.domain.restock.CloudHostHealthState
+import com.nodeseek.app.domain.restock.FlareSolverrConfig
 import com.nodeseek.app.domain.restock.RestockEventRecord
 import com.nodeseek.app.domain.restock.RestockMonitorController
 import com.nodeseek.app.domain.restock.RestockMonitorSettings
@@ -135,7 +149,6 @@ import com.nodeseek.app.domain.restock.RestockRuntimeStatus
 import com.nodeseek.app.domain.restock.RestockStockStatus
 import com.nodeseek.app.domain.restock.RestockWatchItem
 import com.nodeseek.app.domain.ssh.SshVaultRepository
-import com.nodeseek.app.ui.components.CompactCountBadge
 import com.nodeseek.app.ui.components.PulseConfirmDialog
 import com.nodeseek.app.ui.components.PulseDialogTone
 import com.nodeseek.app.ui.components.PulseSnackbarHost
@@ -151,8 +164,9 @@ import com.nodeseek.app.ui.theme.PulseStaggeredEntrance
 import com.nodeseek.app.ui.theme.pulseCard
 import com.nodeseek.app.ui.theme.pulseGlassSurface
 import com.nodeseek.app.ui.theme.withTabularNumbers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.net.URI
 
 private val BACKGROUND_INTERVAL_OPTIONS = listOf(15, 30, 60, 120)
 private val FLARE_SOLVERR_TIMEOUT_OPTIONS_MS = listOf(30_000, 60_000, 90_000)
@@ -212,11 +226,31 @@ fun RestockMonitorScreen(
     val isWizardOpen by viewModel.isWizardOpen.collectAsStateWithLifecycle()
     val wizardUiState by viewModel.wizardUiState.collectAsStateWithLifecycle()
     val isTestingFlareSolverr by viewModel.isTestingFlareSolverr.collectAsStateWithLifecycle()
+    val flareSolverrTestFeedback by viewModel.flareSolverrTestFeedback.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    var activeSnackbarJob by remember { mutableStateOf<Job?>(null) }
+    val showLatestSnackbar: (String) -> Unit = { msg ->
+        activeSnackbarJob?.cancel()
+        snackbarHostState.currentSnackbarData?.dismiss()
+        activeSnackbarJob = coroutineScope.launch {
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    var nowEpochMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lifecycleOwner, previewUiState == null) {
+        if (previewUiState != null) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                nowEpochMillis = System.currentTimeMillis()
+                delay(30_000L)
+            }
+        }
+    }
 
     val pagerState = rememberPagerState(
         initialPage = initialTab.coerceIn(0, 1),
@@ -232,6 +266,7 @@ fun RestockMonitorScreen(
     var pendingDeleteWatchId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmClearHistory by rememberSaveable { mutableStateOf(false) }
     var intervalPickerWatchId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedWatchFilter by rememberSaveable { mutableStateOf(RestockWatchFilter.ALL) }
 
     LaunchedEffect(initialUrl, initialTitle) {
         if (initialUrl.isNotBlank() && !consumedInitialPrefill) {
@@ -245,6 +280,12 @@ fun RestockMonitorScreen(
 
     val editingItem = remember(editingWatchId, uiState.watchItems) {
         editingWatchId?.let { id -> uiState.watchItems.firstOrNull { it.id == id } }
+    }
+    LaunchedEffect(showAddSheet, editingWatchId, editingItem, uiState.watchItems) {
+        if (showAddSheet && editingWatchId != null && editingItem == null && uiState.watchItems.isNotEmpty()) {
+            showAddSheet = false
+            editingWatchId = null
+        }
     }
     val pendingDeleteItem = remember(pendingDeleteWatchId, uiState.watchItems) {
         pendingDeleteWatchId?.let { id -> uiState.watchItems.firstOrNull { it.id == id } }
@@ -262,7 +303,7 @@ fun RestockMonitorScreen(
 
     LaunchedEffect(viewModel) {
         viewModel.snackbarMessages.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
+            showLatestSnackbar(msg)
         }
     }
 
@@ -272,10 +313,11 @@ fun RestockMonitorScreen(
         }
     }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, previewUiState == null) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshNotificationPermission()
+            if (event == Lifecycle.Event.ON_RESUME && previewUiState == null) {
+                nowEpochMillis = System.currentTimeMillis()
+                viewModel.onScreenResumed()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -289,24 +331,34 @@ fun RestockMonitorScreen(
         if (!granted) {
             openNotificationSettings(context)
         } else {
-            coroutineScope.launch {
-                snackbarHostState.showSnackbar("补货高优先级通知权限已开启")
-            }
+            showLatestSnackbar("补货高优先级通知权限已开启")
         }
     }
 
     val openCheckoutUrl: (String) -> Unit = { url ->
         val resolved = MerchantLinkDetector.resolveOrderUrl(url)
-        val launched = runCatching {
+        val isHttpScheme = resolved.startsWith("http://", ignoreCase = true) ||
+            resolved.startsWith("https://", ignoreCase = true)
+        val launched = isHttpScheme && runCatching {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(resolved)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
         }.isSuccess
         if (!launched) {
-            coroutineScope.launch {
-                snackbarHostState.showSnackbar("未找到可打开该下单链接的浏览器")
-            }
+            showLatestSnackbar(
+                if (isHttpScheme) "未找到可打开该下单链接的浏览器" else "下单链接格式无效，仅支持 http/https",
+            )
+        }
+    }
+
+    val copyUrlToClipboard: (String) -> Unit = { url ->
+        val resolved = MerchantLinkDetector.resolveOrderUrl(url).ifBlank { url.trim() }
+        if (resolved.isNotEmpty() && writeClipboardText(context, resolved)) {
+            showLatestSnackbar("已复制商品下单链接")
+        } else {
+            showLatestSnackbar("复制链接失败")
         }
     }
 
@@ -326,6 +378,9 @@ fun RestockMonitorScreen(
             RestockMonitorTopBar(
                 runtimeStatus = uiState.runtimeStatus,
                 settings = uiState.settings,
+                isCloudRefreshing = uiState.isCloudRefreshing,
+                hasEnabledWatches = uiState.watchItems.any { it.isEnabled },
+                nowEpochMillis = nowEpochMillis,
                 onBack = onBack,
                 onCheckAllNow = viewModel::checkAllNow,
                 onOpenSettings = { showSettingsSheet = true },
@@ -384,6 +439,9 @@ fun RestockMonitorScreen(
                     0 -> RestockWatchesTabContent(
                         uiState = uiState,
                         cloudBannerModel = cloudBannerModel,
+                        selectedFilter = selectedWatchFilter,
+                        nowEpochMillis = nowEpochMillis,
+                        onSelectFilter = { selectedWatchFilter = it },
                         onOpenCloudWizard = viewModel::openCloudWizard,
                         onSyncCloudNow = viewModel::syncCloudConfigNow,
                         onReconnectCloudProbe = viewModel::reconnectAndProbeCloudHost,
@@ -391,9 +449,7 @@ fun RestockMonitorScreen(
                         onPasteClipboard = {
                             val pasted = readClipboardText(context)
                             if (pasted.isNullOrBlank()) {
-                                coroutineScope.launch {
-                                    snackbarHostState.showSnackbar("剪贴板暂无可用链接")
-                                }
+                                showLatestSnackbar("剪贴板暂无可用链接")
                             } else {
                                 viewModel.onQuickUrlChange(pasted.trim())
                             }
@@ -414,10 +470,20 @@ fun RestockMonitorScreen(
                             showAddSheet = true
                         },
                         onCheckAllNow = viewModel::checkAllNow,
+                        onPullToRefresh = {
+                            if (uiState.settings.cloudHost.shouldPauseLocalPolling &&
+                                uiState.watchItems.none { it.isEnabled }
+                            ) {
+                                viewModel.reconnectAndProbeCloudHost()
+                            } else {
+                                viewModel.checkAllNow()
+                            }
+                        },
                         onRequestNotificationPermission = requestNotificationPermission,
                         onToggleEnabled = viewModel::setWatchEnabled,
                         onCheckSingle = viewModel::checkSingleWatch,
                         onOpenOrderUrl = openCheckoutUrl,
+                        onCopyOrderUrl = copyUrlToClipboard,
                         onOpenIntervalPicker = { intervalPickerWatchId = it },
                         onEditWatch = { id ->
                             editingWatchId = id
@@ -433,12 +499,14 @@ fun RestockMonitorScreen(
                     else -> RestockHistoryTabContent(
                         events = uiState.eventHistory,
                         unreadCount = uiState.unreadEventCount,
+                        nowEpochMillis = nowEpochMillis,
                         onMarkAllRead = viewModel::markAllEventsRead,
                         onClearHistory = { confirmClearHistory = true },
                         onOpenOrderUrl = { event ->
                             viewModel.markEventRead(event.id)
                             openCheckoutUrl(event.resolvedOrderUrl)
                         },
+                        onCopyOrderUrl = { event -> copyUrlToClipboard(event.resolvedOrderUrl) },
                         onDeleteEvent = viewModel::deleteEvent,
                         onOpenTopic = onOpenTopic,
                     )
@@ -447,7 +515,7 @@ fun RestockMonitorScreen(
         }
     }
 
-    if (showAddSheet) {
+    if (showAddSheet && (editingWatchId == null || editingItem != null)) {
         AddRestockWatchBottomSheet(
             onDismiss = {
                 showAddSheet = false
@@ -457,6 +525,17 @@ fun RestockMonitorScreen(
             },
             onSave = { draft ->
                 viewModel.saveWatchDraft(draft)
+                showAddSheet = false
+                editingWatchId = null
+                pendingPrefillUrl = ""
+                pendingPrefillTitle = ""
+            },
+            onSaveWithProbe = { draft, probe ->
+                viewModel.saveWatchDraft(
+                    draft = draft,
+                    hasFreshProbe = probe != null,
+                    initialErrorMessage = probe?.errorMessage,
+                )
                 showAddSheet = false
                 editingWatchId = null
                 pendingPrefillUrl = ""
@@ -487,6 +566,7 @@ fun RestockMonitorScreen(
             settings = uiState.settings,
             hasNotificationPermission = uiState.hasNotificationPermission,
             isTestingFlareSolverr = isTestingFlareSolverr,
+            flareSolverrTestFeedback = flareSolverrTestFeedback,
             onDismiss = { showSettingsSheet = false },
             onToggleMaster = viewModel::setMonitorEnabled,
             onToggleUrgentNotifications = viewModel::setUrgentNotificationsEnabled,
@@ -498,6 +578,7 @@ fun RestockMonitorScreen(
             onCommitFlareSolverrBaseUrl = viewModel::setFlareSolverrBaseUrl,
             onSelectFlareSolverrTimeout = viewModel::setFlareSolverrMaxTimeout,
             onTestFlareSolverr = viewModel::testFlareSolverrConnection,
+            onClearFlareSolverrTestFeedback = viewModel::clearFlareSolverrTestFeedback,
             onRequestNotificationPermission = requestNotificationPermission,
         )
     }
@@ -510,11 +591,11 @@ fun RestockMonitorScreen(
             onProbeSelectedServer = viewModel::probeSelectedCloudServer,
             onSwitchServerConnectionMode = viewModel::setCloudServerConnectionMode,
             onOpenLiteSshVault = { serverIdToEdit ->
-                viewModel.dismissCloudWizard()
+                viewModel.dismissCloudWizardForDetour()
                 onOpenLiteSshVault?.invoke(serverIdToEdit)
             },
             onOpenNotificationCenter = {
-                viewModel.dismissCloudWizard()
+                viewModel.dismissCloudWizardForDetour()
                 onOpenNotificationCenter?.invoke()
             },
             onToggleIsolatedPushOverride = viewModel::setWizardUseIsolatedPushOverride,
@@ -579,20 +660,45 @@ fun RestockMonitorScreen(
 private fun RestockMonitorTopBar(
     runtimeStatus: RestockRuntimeStatus,
     settings: RestockMonitorSettings,
+    isCloudRefreshing: Boolean,
+    hasEnabledWatches: Boolean,
+    nowEpochMillis: Long,
     onBack: () -> Unit,
     onCheckAllNow: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "restockSpin")
-    val spinAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "restockSpinAngle",
-    )
+    val ext = NodePulseThemeTokens.extendedColors
+    val isSpinning = runtimeStatus.isCheckingNow || isCloudRefreshing
+    val spinAngle = if (isSpinning) {
+        val infiniteTransition = rememberInfiniteTransition(label = "restockSpin")
+        infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "restockSpinAngle",
+        ).value
+    } else {
+        0f
+    }
+
+    val statusDotColor = when {
+        settings.cloudHost.enabled &&
+            settings.cloudHost.healthState == CloudHostHealthState.OFFLINE_FALLBACK ->
+            MaterialTheme.colorScheme.error
+        settings.cloudHost.shouldPauseLocalPolling &&
+            (settings.cloudHost.pendingRemoteSync ||
+                settings.cloudHost.healthState == CloudHostHealthState.SYNC_PENDING) ->
+            ext.drumstickGoldEnd
+        settings.cloudHost.shouldPauseLocalPolling ->
+            MaterialTheme.colorScheme.primary
+        settings.isMonitorEnabled ->
+            MaterialTheme.colorScheme.primary
+        else ->
+            MaterialTheme.colorScheme.outline
+    }
 
     Row(
         modifier = Modifier
@@ -624,19 +730,13 @@ private fun RestockMonitorTopBar(
                 )
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
+                        .size(7.dp)
                         .clip(CircleShape)
-                        .background(
-                            if (settings.isMonitorEnabled) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.outline
-                            },
-                        ),
+                        .background(statusDotColor),
                 )
             }
             val subtitle = when {
-                runtimeStatus.isCheckingNow -> if (settings.cloudHost.shouldPauseLocalPolling) {
+                isSpinning -> if (settings.cloudHost.shouldPauseLocalPolling) {
                     "正在同步云端 VPS 状态…"
                 } else {
                     "正在巡检商品库存状态…"
@@ -654,9 +754,9 @@ private fun RestockMonitorTopBar(
                         "$hostName 7×24 云端托管中"
                     }
                 }
-                !settings.isMonitorEnabled -> "监控总开关已暂停"
+                !settings.isMonitorEnabled -> "本机监控总开关已暂停"
                 runtimeStatus.lastCheckEpochMillis > 0L ->
-                    "上次巡检：${formatRelativeTimeChinese(runtimeStatus.lastCheckEpochMillis.toString())}"
+                    "上次巡检：${formatRelativeTimeChinese(runtimeStatus.lastCheckEpochMillis.toString(), nowEpochMillis = nowEpochMillis)}"
                 else -> "前台快速蹲守 · 后台每 ${settings.backgroundIntervalMinutes} 分钟"
             }
             Text(
@@ -669,12 +769,12 @@ private fun RestockMonitorTopBar(
         }
         IconButton(
             onClick = onCheckAllNow,
-            enabled = !runtimeStatus.isCheckingNow,
+            enabled = !isSpinning && hasEnabledWatches,
         ) {
             Icon(
                 imageVector = Icons.Rounded.Refresh,
-                contentDescription = "立即巡检全部",
-                modifier = if (runtimeStatus.isCheckingNow) {
+                contentDescription = if (settings.cloudHost.shouldPauseLocalPolling) "刷新云端状态" else "立即巡检全部",
+                modifier = if (isSpinning) {
                     Modifier.rotate(spinAngle)
                 } else {
                     Modifier
@@ -722,6 +822,9 @@ private fun RestockTabSwitcher(
 private fun RestockWatchesTabContent(
     uiState: RestockMonitorUiState,
     cloudBannerModel: RemoteRestockBannerUiModel,
+    selectedFilter: RestockWatchFilter,
+    nowEpochMillis: Long,
+    onSelectFilter: (RestockWatchFilter) -> Unit,
     onOpenCloudWizard: () -> Unit,
     onSyncCloudNow: () -> Unit,
     onReconnectCloudProbe: () -> Unit,
@@ -733,109 +836,221 @@ private fun RestockWatchesTabContent(
     onOpenAdvancedAdd: () -> Unit,
     onOpenFreshAdd: () -> Unit,
     onCheckAllNow: () -> Unit,
+    onPullToRefresh: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onToggleEnabled: (String, Boolean) -> Unit,
     onCheckSingle: (String) -> Unit,
     onOpenOrderUrl: (String) -> Unit,
+    onCopyOrderUrl: (String) -> Unit,
     onOpenIntervalPicker: (String) -> Unit,
     onEditWatch: (String) -> Unit,
     onDeleteWatch: (String) -> Unit,
     onOpenTopic: ((Long) -> Unit)?,
     onImportToServerLedger: ((RestockWatchItem) -> Unit)?,
 ) {
-    LazyColumn(
+    val displayedWatches = remember(uiState.watchItems, selectedFilter) {
+        sortAndFilterRestockWatches(uiState.watchItems, selectedFilter)
+    }
+
+    PullToRefreshBox(
+        isRefreshing = uiState.runtimeStatus.isCheckingNow || uiState.isCloudRefreshing,
+        onRefresh = onPullToRefresh,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = 16.dp,
-            end = 16.dp,
-            top = 4.dp,
-            bottom = 96.dp,
-        ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Notification permission alert if disabled
-        if (!uiState.hasNotificationPermission) {
-            item(key = "notif_warning") {
-                NotificationPermissionBanner(onGrantClick = onRequestNotificationPermission)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 4.dp,
+                bottom = 96.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Notification permission alert if disabled
+            if (!uiState.hasNotificationPermission) {
+                item(key = "notif_warning") {
+                    NotificationPermissionBanner(onGrantClick = onRequestNotificationPermission)
+                }
             }
-        }
 
-        // VPS Cloud-Hosted Monitor status & 1-click setup banner
-        item(key = "cloud_host_status_banner") {
-            RemoteRestockStatusCard(
-                model = cloudBannerModel,
-                onOpenCloudWizard = onOpenCloudWizard,
-                onSyncNow = onSyncCloudNow,
-                onReconnectProbe = onReconnectCloudProbe,
-                onSwitchHost = onOpenCloudWizard,
-            )
-        }
-
-        // Hero telemetry overview + 1-click "立即巡检全部"
-        item(key = "hero_summary") {
-            RestockHeroSummaryCard(
-                uiState = uiState,
-                onCheckAllNow = onCheckAllNow,
-            )
-        }
-
-        // Quick Paste URL bar with 1-click "测试检测" preview
-        item(key = "quick_add_bar") {
-            QuickAddUrlBarCard(
-                urlInput = uiState.quickUrlInput,
-                isProbing = uiState.isProbingQuickUrl,
-                probeResult = uiState.quickProbeResult,
-                onUrlChange = onQuickUrlChange,
-                onPasteClipboard = onPasteClipboard,
-                onClear = onClearQuickUrl,
-                onProbe = onProbeQuickUrl,
-                onQuickAdd = onQuickAdd,
-                onOpenAdvanced = onOpenAdvancedAdd,
-            )
-        }
-
-        item(key = "watch_list_header") {
-            PulseSectionHeader(
-                title = "监控任务",
-                subtitle = if (uiState.watchItems.isEmpty()) {
-                    "粘贴商家下单页链接即可开始蹲守补货"
-                } else {
-                    "共 ${uiState.watchItems.size} 项 · ${uiState.watchItems.count { it.isEnabled }} 项运行中"
-                },
-                icon = Icons.Rounded.Bolt,
-                accentColor = MaterialTheme.colorScheme.primary,
-            )
-        }
-
-        if (uiState.watchItems.isEmpty()) {
-            item(key = "empty_watches") {
-                EmptyWatchesPlaceholder(onAddClick = onOpenFreshAdd)
+            // VPS Cloud-Hosted Monitor status & 1-click setup banner
+            item(key = "cloud_host_status_banner") {
+                RemoteRestockStatusCard(
+                    model = cloudBannerModel,
+                    onOpenCloudWizard = onOpenCloudWizard,
+                    onSyncNow = onSyncCloudNow,
+                    onReconnectProbe = onReconnectCloudProbe,
+                    onSwitchHost = onOpenCloudWizard,
+                    nowEpochMillis = nowEpochMillis,
+                )
             }
-        } else {
-            itemsIndexed(
-                items = uiState.watchItems,
-                key = { _, item -> item.id },
-            ) { index, item ->
-                PulseStaggeredEntrance(index = index) {
-                    RestockWatchCard(
-                        item = item,
-                        isCloudHosted = uiState.settings.cloudHost.enabled,
-                        isChecking = item.id in uiState.runtimeStatus.checkingItemIds,
-                        onToggleEnabled = { enabled -> onToggleEnabled(item.id, enabled) },
-                        onCheckNow = { onCheckSingle(item.id) },
-                        onOpenOrderUrl = { onOpenOrderUrl(item.resolvedOrderUrl) },
-                        onOpenIntervalPicker = { onOpenIntervalPicker(item.id) },
-                        onEdit = { onEditWatch(item.id) },
-                        onDelete = { onDeleteWatch(item.id) },
-                        onOpenTopic = item.sourceTopicId?.let { topicId ->
-                            onOpenTopic?.let { handler -> { handler(topicId) } }
-                        },
-                        onImportToServerLedger = onImportToServerLedger?.let { handler ->
-                            { handler(item) }
-                        },
+
+            // Hero telemetry overview + 1-click "立即巡检全部"
+            item(key = "hero_summary") {
+                RestockHeroSummaryCard(
+                    uiState = uiState,
+                    onCheckAllNow = onCheckAllNow,
+                )
+            }
+
+            // Quick Paste URL bar with 1-click "测试检测" preview
+            item(key = "quick_add_bar") {
+                QuickAddUrlBarCard(
+                    urlInput = uiState.quickUrlInput,
+                    isProbing = uiState.isProbingQuickUrl,
+                    isSaving = uiState.isSavingQuickAdd,
+                    probeResult = uiState.quickProbeResult,
+                    onUrlChange = onQuickUrlChange,
+                    onPasteClipboard = onPasteClipboard,
+                    onClear = onClearQuickUrl,
+                    onProbe = onProbeQuickUrl,
+                    onQuickAdd = onQuickAdd,
+                    onOpenAdvanced = onOpenAdvancedAdd,
+                )
+            }
+
+            item(key = "watch_list_header") {
+                val activeCount = uiState.watchItems.count { it.isEnabled }
+                val subtitle = when {
+                    uiState.watchItems.isEmpty() -> "粘贴商家下单页链接即可开始蹲守补货"
+                    uiState.pausedCount > 0 -> "共 ${uiState.watchItems.size} 项 · $activeCount 项运行中 · ${uiState.pausedCount} 项已暂停"
+                    else -> "共 ${uiState.watchItems.size} 项 · $activeCount 项运行中（有货与异常自动置顶）"
+                }
+                PulseSectionHeader(
+                    title = "监控任务",
+                    subtitle = subtitle,
+                    icon = Icons.Rounded.Bolt,
+                    accentColor = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            if (uiState.watchItems.isNotEmpty()) {
+                item(key = "watch_filter_chips") {
+                    RestockWatchFilterBar(
+                        selectedFilter = selectedFilter,
+                        totalCount = uiState.watchItems.size,
+                        inStockCount = uiState.inStockCount,
+                        outOfStockCount = uiState.outOfStockCount,
+                        errorCount = uiState.errorCount,
+                        pausedCount = uiState.pausedCount,
+                        onSelectFilter = onSelectFilter,
                     )
                 }
             }
+
+            if (uiState.watchItems.isEmpty()) {
+                item(key = "empty_watches") {
+                    EmptyWatchesPlaceholder(onAddClick = onOpenFreshAdd)
+                }
+            } else if (displayedWatches.isEmpty()) {
+                item(key = "empty_filtered_watches") {
+                    FilteredWatchesEmptyCard(
+                        filterLabel = selectedFilter.label,
+                        onShowAll = { onSelectFilter(RestockWatchFilter.ALL) },
+                    )
+                }
+            } else {
+                itemsIndexed(
+                    items = displayedWatches,
+                    key = { _, item -> item.id },
+                ) { index, item ->
+                    PulseStaggeredEntrance(index = index) {
+                        RestockWatchCard(
+                            item = item,
+                            isCloudHosted = uiState.settings.cloudHost.enabled,
+                            isChecking = item.id in uiState.runtimeStatus.checkingItemIds ||
+                                item.id in uiState.pendingSingleCheckIds,
+                            nowEpochMillis = nowEpochMillis,
+                            onToggleEnabled = { enabled -> onToggleEnabled(item.id, enabled) },
+                            onCheckNow = { onCheckSingle(item.id) },
+                            onOpenOrderUrl = { onOpenOrderUrl(item.resolvedOrderUrl) },
+                            onCopyOrderUrl = { onCopyOrderUrl(item.resolvedOrderUrl) },
+                            onOpenIntervalPicker = { onOpenIntervalPicker(item.id) },
+                            onEdit = { onEditWatch(item.id) },
+                            onDelete = { onDeleteWatch(item.id) },
+                            onOpenTopic = item.sourceTopicId?.let { topicId ->
+                                onOpenTopic?.let { handler -> { handler(topicId) } }
+                            },
+                            onImportToServerLedger = onImportToServerLedger?.let { handler ->
+                                { handler(item) }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RestockWatchFilterBar(
+    selectedFilter: RestockWatchFilter,
+    totalCount: Int,
+    inStockCount: Int,
+    outOfStockCount: Int,
+    errorCount: Int,
+    pausedCount: Int,
+    onSelectFilter: (RestockWatchFilter) -> Unit,
+) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val entries = buildList {
+            add(RestockWatchFilter.ALL to totalCount)
+            add(RestockWatchFilter.IN_STOCK to inStockCount)
+            add(RestockWatchFilter.OUT_OF_STOCK to outOfStockCount)
+            if (errorCount > 0 || selectedFilter == RestockWatchFilter.ERROR) {
+                add(RestockWatchFilter.ERROR to errorCount)
+            }
+            if (pausedCount > 0 || selectedFilter == RestockWatchFilter.PAUSED) {
+                add(RestockWatchFilter.PAUSED to pausedCount)
+            }
+        }
+        entries.forEach { (filter, count) ->
+            FilterChip(
+                selected = selectedFilter == filter,
+                onClick = { onSelectFilter(filter) },
+                label = {
+                    Text(
+                        text = "${filter.label} ($count)",
+                        style = MaterialTheme.typography.labelMedium.withTabularNumbers(),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun FilteredWatchesEmptyCard(
+    filterLabel: String,
+    onShowAll: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pulseCard()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = "当前「$filterLabel」分类下暂无监控项",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onShowAll) {
+            Text(
+                text = "查看全部",
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }
@@ -906,10 +1121,10 @@ private fun RestockHeroSummaryCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (uiState.inStockCount > 0) {
-                        "发现 ${uiState.inStockCount} 款有货可抢"
-                    } else {
-                        "全天候蹲守特惠机补货"
+                    text = when {
+                        uiState.inStockCount > 0 -> "发现 ${uiState.inStockCount} 款有货可抢"
+                        uiState.errorCount > 0 -> "${uiState.errorCount} 款监控检测异常，建议检查"
+                        else -> "全天候蹲守特惠机补货"
                     },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.ExtraBold,
@@ -921,9 +1136,10 @@ private fun RestockHeroSummaryCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            val isHeroRefreshing = uiState.runtimeStatus.isCheckingNow || uiState.isCloudRefreshing
             FilledTonalButton(
                 onClick = onCheckAllNow,
-                enabled = !uiState.runtimeStatus.isCheckingNow && uiState.watchItems.any { it.isEnabled },
+                enabled = !isHeroRefreshing && uiState.watchItems.any { it.isEnabled },
                 shape = PulseArchitecturalShapes.MediumBadge,
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -931,14 +1147,15 @@ private fun RestockHeroSummaryCard(
                 ),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                if (uiState.runtimeStatus.isCheckingNow) {
+                if (isHeroRefreshing) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(15.dp),
                         strokeWidth = 2.dp,
+                        color = LocalContentColor.current,
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "巡检中",
+                        text = if (uiState.settings.cloudHost.shouldPauseLocalPolling) "同步中" else "巡检中",
                         maxLines = 1,
                         softWrap = false,
                     )
@@ -977,6 +1194,16 @@ private fun RestockHeroSummaryCard(
             RestockHeroStatColumn(
                 label = "缺货蹲守",
                 value = uiState.outOfStockCount.toString(),
+                modifier = Modifier.weight(1f),
+            )
+            RestockHeroStatColumn(
+                label = "检测异常",
+                value = uiState.errorCount.toString(),
+                valueColor = if (uiState.errorCount > 0) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
                 modifier = Modifier.weight(1f),
             )
             RestockHeroStatColumn(
@@ -1020,6 +1247,7 @@ private fun RestockHeroStatColumn(
 private fun QuickAddUrlBarCard(
     urlInput: String,
     isProbing: Boolean,
+    isSaving: Boolean,
     probeResult: com.nodeseek.app.domain.restock.StockAnalysisResult?,
     onUrlChange: (String) -> Unit,
     onPasteClipboard: () -> Unit,
@@ -1070,6 +1298,10 @@ private fun QuickAddUrlBarCard(
             onValueChange = onUrlChange,
             modifier = Modifier.fillMaxWidth(),
             placeholder = "粘贴 cart.php / 商家商品页 / NodeSeek 跳转链接",
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Uri,
+                autoCorrectEnabled = false,
+            ),
             singleLine = true,
             trailingIcon = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1100,7 +1332,7 @@ private fun QuickAddUrlBarCard(
         ) {
             FilledTonalButton(
                 onClick = onProbe,
-                enabled = urlInput.isNotBlank() && !isProbing,
+                enabled = urlInput.isNotBlank() && !isProbing && !isSaving,
                 shape = PulseArchitecturalShapes.MediumBadge,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 modifier = Modifier.weight(1f),
@@ -1109,6 +1341,7 @@ private fun QuickAddUrlBarCard(
                     CircularProgressIndicator(
                         modifier = Modifier.size(15.dp),
                         strokeWidth = 2.dp,
+                        color = LocalContentColor.current,
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
@@ -1135,23 +1368,38 @@ private fun QuickAddUrlBarCard(
 
             Button(
                 onClick = onQuickAdd,
-                enabled = urlInput.isNotBlank() && !isProbing,
+                enabled = urlInput.isNotBlank() && !isProbing && !isSaving,
                 shape = PulseArchitecturalShapes.MediumBadge,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 modifier = Modifier.weight(1f),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(5.dp))
-                Text(
-                    text = "一键蹲守",
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (isSaving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp,
+                        color = LocalContentColor.current,
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "添加中…",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "一键蹲守",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
 
@@ -1172,9 +1420,11 @@ private fun RestockWatchCard(
     item: RestockWatchItem,
     isCloudHosted: Boolean,
     isChecking: Boolean,
+    nowEpochMillis: Long,
     onToggleEnabled: (Boolean) -> Unit,
     onCheckNow: () -> Unit,
     onOpenOrderUrl: () -> Unit,
+    onCopyOrderUrl: () -> Unit,
     onOpenIntervalPicker: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -1183,39 +1433,90 @@ private fun RestockWatchCard(
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val cardShape = PulseArchitecturalShapes.EditorialCard
-    val cardBorderColor = when (item.stockStatus) {
-        RestockStockStatus.IN_STOCK -> MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
-        RestockStockStatus.CHECK_ERROR -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+    val isPaused = !item.isEnabled
+    val cardBorderColor = when {
+        isPaused -> ext.cardBorder
+        item.stockStatus == RestockStockStatus.IN_STOCK -> MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
+        item.stockStatus == RestockStockStatus.CHECK_ERROR -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
         else -> ext.cardBorder
     }
-    val cardBorderWidth = if (item.stockStatus == RestockStockStatus.IN_STOCK) 1.dp else 0.8.dp
-    val hostText = remember(item.resolvedOrderUrl) {
-        runCatching { URI(item.resolvedOrderUrl).host }.getOrNull()
-            ?.removePrefix("www.")
-            ?: item.resolvedOrderUrl
+    val cardBorderWidth = if (!isPaused && item.stockStatus == RestockStockStatus.IN_STOCK) 1.dp else 0.8.dp
+    val compactOrderUrl = remember(item.resolvedOrderUrl) {
+        formatCompactOrderUrl(item.resolvedOrderUrl)
     }
+    val isError = item.stockStatus == RestockStockStatus.CHECK_ERROR
+    val detail = item.lastErrorMessage?.takeIf { isError } ?: item.lastEvidenceSummary
+    var isErrorExpanded by remember(item.id, detail) { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(cardShape)
-            .background(ext.cardSurface)
+            .background(if (isPaused) MaterialTheme.colorScheme.surfaceContainerLow else ext.cardSurface)
             .border(width = cardBorderWidth, color = cardBorderColor, shape = cardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Top status badges & enable toggle
+        // Top status badges (wrapping FlowRow so long price hints never crush Switch) & enable toggle
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            RestockStatusPill(status = item.stockStatus)
-            PanelTypeBadge(panelType = item.panelType)
-            if (item.priceHint.isNotBlank()) {
-                PriceHintBadge(priceHint = item.priceHint)
+            FlowRow(
+                modifier = Modifier
+                    .weight(1f)
+                    .alpha(if (isPaused) 0.72f else 1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                RestockStatusPill(status = item.stockStatus)
+                if (isPaused) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .border(0.75.dp, ext.cardBorder, CircleShape)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PauseCircleOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = "已暂停",
+                            style = NodePulseThemeTokens.extraTypography.microLabel,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                PanelTypeBadge(panelType = item.panelType)
+                if (item.priceHint.isNotBlank()) {
+                    PriceHintBadge(priceHint = item.priceHint)
+                }
+                if (isError && item.consecutiveErrors > 1) {
+                    Row(
+                        modifier = Modifier
+                            .clip(PulseArchitecturalShapes.SmallChip)
+                            .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f))
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "连续异常 ${item.consecutiveErrors} 次",
+                            style = NodePulseThemeTokens.extraTypography.microLabel.withTabularNumbers(),
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
-            Spacer(modifier = Modifier.weight(1f))
             Switch(
                 checked = item.isEnabled,
                 onCheckedChange = onToggleEnabled,
@@ -1223,7 +1524,10 @@ private fun RestockWatchCard(
         }
 
         // Title & URL caption
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(
+            modifier = Modifier.alpha(if (isPaused) 0.74f else 1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             Text(
                 text = item.title,
                 style = MaterialTheme.typography.titleMedium,
@@ -1233,26 +1537,66 @@ private fun RestockWatchCard(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = "$hostText · ${item.resolvedOrderUrl}",
+                text = compactOrderUrl,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val detail = item.lastErrorMessage?.takeIf { item.stockStatus == RestockStockStatus.CHECK_ERROR }
-                ?: item.lastEvidenceSummary
             if (detail.isNotBlank()) {
-                Text(
-                    text = detail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (item.stockStatus == RestockStockStatus.CHECK_ERROR) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (isError) {
+                    val isLikelyLongError = detail.length > 68
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(PulseArchitecturalShapes.CodeBlock)
+                            .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f))
+                            .then(
+                                if (isLikelyLongError) {
+                                    Modifier.clickable { isErrorExpanded = !isErrorExpanded }
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = detail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            maxLines = if (isErrorExpanded) Int.MAX_VALUE else 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (isLikelyLongError) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = if (isErrorExpanded) "收起异常详情" else "点击展开完整诊断",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                Icon(
+                                    imageVector = if (isErrorExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
 
@@ -1260,6 +1604,7 @@ private fun RestockWatchCard(
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             val itemIntervalSeconds = RestockWatchItem.clampPollIntervalSeconds(
                 seconds = item.effectivePollIntervalSeconds,
@@ -1287,21 +1632,21 @@ private fun RestockWatchCard(
                 )
             }
 
-            if (item.lastCheckedEpochMillis > 0L) {
-                Text(
-                    text = "检测于 ${formatRelativeTimeChinese(item.lastCheckedEpochMillis.toString())}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.align(Alignment.CenterVertically),
-                )
-            }
+            Text(
+                text = if (item.lastCheckedEpochMillis > 0L) {
+                    "检测于 ${formatRelativeTimeChinese(item.lastCheckedEpochMillis.toString(), nowEpochMillis = nowEpochMillis)}"
+                } else {
+                    "尚未检测"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             if (item.lastRestockedEpochMillis > 0L) {
                 Text(
-                    text = "上次补货 ${formatRelativeTimeChinese(item.lastRestockedEpochMillis.toString())}",
+                    text = "上次补货 ${formatRelativeTimeChinese(item.lastRestockedEpochMillis.toString(), nowEpochMillis = nowEpochMillis)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = restockStatusAccentColor(RestockStockStatus.IN_STOCK),
-                    modifier = Modifier.align(Alignment.CenterVertically),
                 )
             }
 
@@ -1337,13 +1682,13 @@ private fun RestockWatchCard(
 
         PulseGradientDivider()
 
-        // Action row: 1-click checkout, single check, optional ledger import, edit, delete
+        // Primary action row (360dp-safe: checkout CTA + single-item check)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val isInStock = item.stockStatus == RestockStockStatus.IN_STOCK
+            val isInStock = !isPaused && item.stockStatus == RestockStockStatus.IN_STOCK
             Button(
                 onClick = onOpenOrderUrl,
                 shape = PulseArchitecturalShapes.SmallChip,
@@ -1352,7 +1697,8 @@ private fun RestockWatchCard(
                 } else {
                     ButtonDefaults.filledTonalButtonColors()
                 },
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.weight(1f),
             ) {
                 Icon(
                     imageVector = if (isInStock) {
@@ -1382,12 +1728,20 @@ private fun RestockWatchCard(
                 colors = ButtonDefaults.outlinedButtonColors(
                     contentColor = MaterialTheme.colorScheme.onSurface,
                 ),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 if (isChecking) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
                         strokeWidth = 2.dp,
+                        color = LocalContentColor.current,
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "检测中…",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 } else {
                     Icon(
@@ -1395,10 +1749,35 @@ private fun RestockWatchCard(
                         contentDescription = null,
                         modifier = Modifier.size(15.dp),
                     )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "巡检",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
+            }
+        }
+
+        // Secondary utility bar: copy URL, optional ledger import, edit, delete (comfortable touch targets)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            TextButton(
+                onClick = onCopyOrderUrl,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                )
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
-                    text = "巡检",
+                    text = "复制链接",
                     style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                     softWrap = false,
@@ -1406,15 +1785,21 @@ private fun RestockWatchCard(
             }
 
             if (onImportToServerLedger != null) {
-                IconButton(
+                TextButton(
                     onClick = onImportToServerLedger,
-                    modifier = Modifier.size(36.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.AccountBalanceWallet,
-                        contentDescription = "记入服务器账本",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(19.dp),
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "入账本",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
@@ -1423,23 +1808,23 @@ private fun RestockWatchCard(
 
             IconButton(
                 onClick = onEdit,
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(40.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Edit,
                     contentDescription = "编辑",
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(19.dp),
                 )
             }
             IconButton(
                 onClick = onDelete,
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(40.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
                     contentDescription = "删除",
                     tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(19.dp),
                 )
             }
         }
@@ -1507,9 +1892,11 @@ private fun EmptyWatchesPlaceholder(
 private fun RestockHistoryTabContent(
     events: List<RestockEventRecord>,
     unreadCount: Int,
+    nowEpochMillis: Long,
     onMarkAllRead: () -> Unit,
     onClearHistory: () -> Unit,
     onOpenOrderUrl: (RestockEventRecord) -> Unit,
+    onCopyOrderUrl: (RestockEventRecord) -> Unit,
     onDeleteEvent: (String) -> Unit,
     onOpenTopic: ((Long) -> Unit)?,
 ) {
@@ -1615,7 +2002,9 @@ private fun RestockHistoryTabContent(
                 PulseStaggeredEntrance(index = index) {
                     RestockEventHistoryCard(
                         event = event,
+                        nowEpochMillis = nowEpochMillis,
                         onOpenOrderUrl = { onOpenOrderUrl(event) },
+                        onCopyOrderUrl = { onCopyOrderUrl(event) },
                         onDelete = { onDeleteEvent(event.id) },
                         onOpenTopic = event.sourceTopicId?.let { topicId ->
                             onOpenTopic?.let { handler -> { handler(topicId) } }
@@ -1630,7 +2019,9 @@ private fun RestockHistoryTabContent(
 @Composable
 private fun RestockEventHistoryCard(
     event: RestockEventRecord,
+    nowEpochMillis: Long,
     onOpenOrderUrl: () -> Unit,
+    onCopyOrderUrl: () -> Unit,
     onDelete: () -> Unit,
     onOpenTopic: (() -> Unit)?,
 ) {
@@ -1653,26 +2044,34 @@ private fun RestockEventHistoryCard(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (!event.isRead) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary),
-                )
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!event.isRead) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                    )
+                }
+                RestockStatusPill(status = RestockStockStatus.IN_STOCK)
+                PanelTypeBadge(panelType = event.panelType)
+                if (event.priceHint.isNotBlank()) {
+                    PriceHintBadge(priceHint = event.priceHint)
+                }
             }
-            RestockStatusPill(status = RestockStockStatus.IN_STOCK)
-            PanelTypeBadge(panelType = event.panelType)
-            if (event.priceHint.isNotBlank()) {
-                PriceHintBadge(priceHint = event.priceHint)
-            }
-            Spacer(modifier = Modifier.weight(1f))
             Text(
-                text = formatRelativeTimeChinese(event.detectedAtEpochMillis.toString()),
+                text = formatRelativeTimeChinese(event.detectedAtEpochMillis.toString(), nowEpochMillis = nowEpochMillis),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
             )
         }
 
@@ -1696,7 +2095,7 @@ private fun RestockEventHistoryCard(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Button(
                 onClick = onOpenOrderUrl,
@@ -1733,7 +2132,7 @@ private fun RestockEventHistoryCard(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "查看原帖",
+                        text = "原帖",
                         style = MaterialTheme.typography.labelMedium,
                         maxLines = 1,
                         softWrap = false,
@@ -1744,7 +2143,21 @@ private fun RestockEventHistoryCard(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            IconButton(onClick = onDelete) {
+            IconButton(
+                onClick = onCopyOrderUrl,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = "复制链接",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(40.dp),
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
                     contentDescription = "删除记录",
@@ -1761,6 +2174,7 @@ private fun RestockMonitorSettingsBottomSheet(
     settings: RestockMonitorSettings,
     hasNotificationPermission: Boolean,
     isTestingFlareSolverr: Boolean,
+    flareSolverrTestFeedback: FlareSolverrTestFeedback?,
     onDismiss: () -> Unit,
     onToggleMaster: (Boolean) -> Unit,
     onToggleUrgentNotifications: (Boolean) -> Unit,
@@ -1772,6 +2186,7 @@ private fun RestockMonitorSettingsBottomSheet(
     onCommitFlareSolverrBaseUrl: (String) -> Unit,
     onSelectFlareSolverrTimeout: (Int) -> Unit,
     onTestFlareSolverr: (String) -> Unit,
+    onClearFlareSolverrTestFeedback: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1779,11 +2194,17 @@ private fun RestockMonitorSettingsBottomSheet(
     var flareBaseUrlDraft by rememberSaveable(settings.flareSolverr.baseUrl) {
         mutableStateOf(settings.flareSolverr.baseUrl)
     }
-    val hasPendingFlareUrlChange = flareBaseUrlDraft.trim() != settings.flareSolverr.baseUrl
+    val trimmedDraft = flareBaseUrlDraft.trim()
+    val hasPendingFlareUrlChange = trimmedDraft != settings.flareSolverr.baseUrl
+    val normalizedDraftPreview = remember(trimmedDraft) {
+        FlareSolverrConfig(enabled = true, baseUrl = trimmedDraft).normalizedBaseUrl
+    }
+    val isFlareDraftInvalid = trimmedDraft.isNotEmpty() &&
+        (normalizedDraftPreview.isBlank() || !validateRestockWatchUrl(normalizedDraftPreview).isValid)
 
     ModalBottomSheet(
         onDismissRequest = {
-            if (hasPendingFlareUrlChange) {
+            if (hasPendingFlareUrlChange && !isFlareDraftInvalid && trimmedDraft.isNotEmpty()) {
                 onCommitFlareSolverrBaseUrl(flareBaseUrlDraft)
             }
             onDismiss()
@@ -1811,8 +2232,12 @@ private fun RestockMonitorSettingsBottomSheet(
             )
 
             SettingSwitchRow(
-                title = "启用自动补货监控",
-                subtitle = "应用在前台时按单品间隔快速轮询，退到后台自动交由 WorkManager 巡检",
+                title = "启用本机自动补货监控",
+                subtitle = if (settings.cloudHost.shouldPauseLocalPolling) {
+                    "当前由 VPS 云端 7×24 托管，此开关仅控制本机巡检与失联兜底（不会停止远端 VPS 守护进程）"
+                } else {
+                    "应用在前台时按单品间隔快速轮询，退到后台自动交由 WorkManager 巡检"
+                },
                 checked = settings.isMonitorEnabled,
                 onCheckedChange = onToggleMaster,
             )
@@ -1907,11 +2332,23 @@ private fun RestockMonitorSettingsBottomSheet(
             if (settings.flareSolverr.enabled) {
                 PulseTextField(
                     value = flareBaseUrlDraft,
-                    onValueChange = { flareBaseUrlDraft = it },
+                    onValueChange = {
+                        flareBaseUrlDraft = it
+                        onClearFlareSolverrTestFeedback()
+                    },
                     singleLine = true,
                     label = "FlareSolverr 服务地址",
                     placeholder = "http://192.168.1.10:8191",
-                    supportingText = "部署在 NAS / VPS 上的 FlareSolverr 实例，默认端口 8191",
+                    isError = isFlareDraftInvalid,
+                    supportingText = if (isFlareDraftInvalid) {
+                        "请输入有效的 http:// 或 https:// FlareSolverr 地址（不含空格）"
+                    } else {
+                        "部署在 NAS / VPS 上的 FlareSolverr 实例，默认端口 8191（测试连接不会覆盖已保存地址）"
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        autoCorrectEnabled = false,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -1947,6 +2384,7 @@ private fun RestockMonitorSettingsBottomSheet(
                     if (hasPendingFlareUrlChange) {
                         FilledTonalButton(
                             onClick = { onCommitFlareSolverrBaseUrl(flareBaseUrlDraft) },
+                            enabled = !isFlareDraftInvalid,
                             modifier = Modifier.weight(1f),
                         ) {
                             Text("保存地址")
@@ -1954,19 +2392,64 @@ private fun RestockMonitorSettingsBottomSheet(
                     }
                     OutlinedButton(
                         onClick = { onTestFlareSolverr(flareBaseUrlDraft) },
-                        enabled = !isTestingFlareSolverr,
+                        enabled = !isTestingFlareSolverr && !isFlareDraftInvalid,
                         modifier = Modifier.weight(1f),
                     ) {
                         if (isTestingFlareSolverr) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp,
+                                color = LocalContentColor.current,
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("正在连接…")
                         } else {
                             Text("测试连接")
                         }
+                    }
+                }
+
+                // Inline test result banner directly inside the sheet (never obscured behind ModalBottomSheet)
+                if (flareSolverrTestFeedback != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(PulseArchitecturalShapes.CodeBlock)
+                            .background(
+                                if (flareSolverrTestFeedback.ok) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                } else {
+                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.78f)
+                                },
+                            )
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (flareSolverrTestFeedback.ok) {
+                                Icons.Rounded.CheckCircle
+                            } else {
+                                Icons.Rounded.ErrorOutline
+                            },
+                            contentDescription = null,
+                            tint = if (flareSolverrTestFeedback.ok) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            },
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = flareSolverrTestFeedback.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (flareSolverrTestFeedback.ok) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
             }
@@ -1982,7 +2465,15 @@ private fun SettingSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(PulseArchitecturalShapes.SmallChip)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -1998,7 +2489,7 @@ private fun SettingSwitchRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -2048,6 +2539,12 @@ private fun readClipboardText(context: Context): String? {
     if (clip.itemCount <= 0) return null
     return clip.getItemAt(0).coerceToText(context)?.toString()
 }
+
+private fun writeClipboardText(context: Context, text: String): Boolean = runCatching {
+    val cm = context.getSystemService(ClipboardManager::class.java) ?: return false
+    cm.setPrimaryClip(ClipData.newPlainText("restock_url", text))
+    true
+}.getOrDefault(false)
 
 private fun openNotificationSettings(context: Context) {
     val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {

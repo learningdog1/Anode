@@ -1,7 +1,11 @@
 package com.nodeseek.app.restock
 
 import com.nodeseek.app.data.restock.RestockRepositoryImpl
+import com.nodeseek.app.domain.restock.CloudHostHealthState
+import com.nodeseek.app.domain.restock.CloudRestockHostSettings
 import com.nodeseek.app.domain.restock.MerchantPanelType
+import com.nodeseek.app.domain.restock.RemoteWatchStatusSnapshot
+import com.nodeseek.app.domain.restock.RestockEventRecord
 import com.nodeseek.app.domain.restock.RestockStockStatus
 import com.nodeseek.app.domain.restock.RestockWatchItem
 import com.nodeseek.app.domain.restock.StockAnalysisResult
@@ -241,5 +245,176 @@ class RestockRepositoryAndTransitionTest {
         // First IN_STOCK check on new URL must NOT trigger a false restock event
         val falseEvent = repo.recordCheckResult(afterEdit.id, analysis(RestockStockStatus.IN_STOCK))
         assertEquals(null, falseEvent)
+    }
+
+    @Test
+    fun `editing custom keywords resets status and disarms alert wave without false restock alarm`() = runTest {
+        val repo = createRepo()
+        val added = repo.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "kw-edit-1",
+                title = "Keyword Watch",
+                rawUrl = "https://merchant.example/cart.php?a=add&pid=10",
+                resolvedOrderUrl = "https://merchant.example/cart.php?a=add&pid=10",
+            ),
+        )
+        repo.recordCheckResult(added.id, analysis(RestockStockStatus.OUT_OF_STOCK))
+        val armed = repo.getWatchItemsSnapshot().single()
+        assertTrue(armed.alertWaveArmed)
+
+        // 1. Direct keyword edit (same lastCheckedEpochMillis) resets status & disarms alertWaveArmed
+        fakeClock += 10_000L
+        repo.addOrUpdateWatch(armed.copy(customInStockKeyword = "现货"))
+        val afterDirectEdit = repo.getWatchItemsSnapshot().single()
+        assertEquals(RestockStockStatus.UNKNOWN, afterDirectEdit.stockStatus)
+        assertFalse(afterDirectEdit.alertWaveArmed)
+        assertEquals(0L, afterDirectEdit.lastCheckedEpochMillis)
+        assertEquals("", afterDirectEdit.lastEvidenceSummary)
+        assertNull(repo.recordCheckResult(afterDirectEdit.id, analysis(RestockStockStatus.IN_STOCK)))
+
+        // 2. ViewModel-style reset (explicit UNKNOWN + lastCheckedEpochMillis = 0L + alertWaveArmed = false)
+        //    must NEVER resurrect existing.alertWaveArmed = true
+        fakeClock += 10_000L
+        repo.recordCheckResult(afterDirectEdit.id, analysis(RestockStockStatus.OUT_OF_STOCK))
+        val armedAgain = repo.getWatchItemsSnapshot().single()
+        assertTrue(armedAgain.alertWaveArmed)
+        repo.addOrUpdateWatch(
+            armedAgain.copy(
+                customOutOfStockKeyword = "已售罄",
+                stockStatus = RestockStockStatus.UNKNOWN,
+                lastCheckedEpochMillis = 0L,
+                alertWaveArmed = false,
+            ),
+        )
+        val afterVmEdit = repo.getWatchItemsSnapshot().single()
+        assertFalse(afterVmEdit.alertWaveArmed)
+        assertNull(repo.recordCheckResult(afterVmEdit.id, analysis(RestockStockStatus.IN_STOCK)))
+    }
+
+    @Test
+    fun `case-sensitive URL path change triggers reset while host case difference does not`() = runTest {
+        val repo = createRepo()
+        val added = repo.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "case-url-1",
+                title = "Case Watch",
+                rawUrl = "https://Merchant.Example/store/PlanA",
+                resolvedOrderUrl = "https://Merchant.Example/store/PlanA",
+            ),
+        )
+        repo.recordCheckResult(added.id, analysis(RestockStockStatus.OUT_OF_STOCK))
+        val armed = repo.getWatchItemsSnapshot().single()
+
+        // Host case change only -> NOT treated as target change (keeps OOS & armed)
+        repo.addOrUpdateWatch(
+            armed.copy(
+                rawUrl = "https://merchant.example/store/PlanA",
+                resolvedOrderUrl = "https://merchant.example/store/PlanA",
+            ),
+        )
+        val afterHostCase = repo.getWatchItemsSnapshot().single()
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, afterHostCase.stockStatus)
+        assertTrue(afterHostCase.alertWaveArmed)
+
+        // Path case change -> treated as URL change -> resets to UNKNOWN & disarms
+        repo.addOrUpdateWatch(
+            afterHostCase.copy(
+                rawUrl = "https://merchant.example/store/plana",
+                resolvedOrderUrl = "https://merchant.example/store/plana",
+            ),
+        )
+        val afterPathCase = repo.getWatchItemsSnapshot().single()
+        assertEquals(RestockStockStatus.UNKNOWN, afterPathCase.stockStatus)
+        assertFalse(afterPathCase.alertWaveArmed)
+    }
+
+    @Test
+    fun `auto-upgrades placeholder titles, merges remote metadata, deduplicates local-vs-remote waves, and backs up corrupt store`() = runTest {
+        // 1. Corrupt store creates a .corrupt backup before recovering cleanly
+        storeFile.writeText("{broken-json")
+        val recoveredRepo = createRepo()
+        assertTrue(recoveredRepo.getWatchItemsSnapshot().isEmpty())
+        val corruptBackup = File(tempDir, "${RestockRepositoryImpl.STORE_FILE_NAME}.corrupt")
+        assertTrue(corruptBackup.isFile)
+        assertEquals("{broken-json", corruptBackup.readText())
+
+        // 2. Placeholder host fallback title upgrades automatically on local check result
+        val quickAdded = recoveredRepo.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "upgrade-title-1",
+                title = "my.racknerd.com VPS",
+                rawUrl = "https://my.racknerd.com/cart.php?a=add&pid=801",
+                resolvedOrderUrl = "https://my.racknerd.com/cart.php?a=add&pid=801",
+            ),
+        )
+        recoveredRepo.recordCheckResult(quickAdded.id, analysis(RestockStockStatus.OUT_OF_STOCK))
+        assertEquals("RackNerd 2G", recoveredRepo.getWatchItemsSnapshot().single().title)
+
+        // 3. Local wave followed within 90s by a remote event with a different UUID is deduplicated,
+        //    and remote metadata (detectedTitle/detectedPriceHint/panelType) upgrades placeholders
+        val quickCloud = recoveredRepo.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "upgrade-remote-1",
+                title = "VPS 商品监控",
+                rawUrl = "https://shop.example.com/item/1",
+                resolvedOrderUrl = "https://shop.example.com/item/1",
+                panelType = MerchantPanelType.GENERIC,
+                stockStatus = RestockStockStatus.OUT_OF_STOCK,
+                alertWaveArmed = true,
+            ),
+        )
+        fakeClock += 10_000L
+        val localWave = recoveredRepo.recordCheckResult(
+            quickCloud.id,
+            analysis(RestockStockStatus.IN_STOCK, price = "", panel = MerchantPanelType.GENERIC).copy(
+                rawUrl = quickCloud.rawUrl,
+                resolvedOrderUrl = quickCloud.resolvedOrderUrl,
+                finalUrl = quickCloud.resolvedOrderUrl,
+                detectedTitle = "",
+            ),
+        )
+        assertNotNull(localWave)
+        assertEquals(1, recoveredRepo.getEventHistorySnapshot().size)
+
+        val mergeRes = recoveredRepo.mergeRemoteSnapshot(
+            watchStatuses = mapOf(
+                quickCloud.id to RemoteWatchStatusSnapshot(
+                    watchId = quickCloud.id,
+                    stockStatus = RestockStockStatus.IN_STOCK,
+                    alertWaveArmed = false,
+                    lastCheckedEpochMillis = fakeClock + 15_000L,
+                    detectedTitle = "Remote Detected KVM",
+                    detectedPriceHint = "$29.99/年",
+                    panelType = MerchantPanelType.WHMCS,
+                ),
+            ),
+            remoteEvents = listOf(
+                RestockEventRecord(
+                    id = "remote-uuid-dup",
+                    watchItemId = quickCloud.id,
+                    watchTitle = "Remote Detected KVM",
+                    resolvedOrderUrl = quickCloud.resolvedOrderUrl,
+                    detectedAtEpochMillis = fakeClock + 15_000L,
+                ),
+            ),
+        )
+        assertEquals(1, mergeRes.updatedWatchCount)
+        assertEquals(0, mergeRes.newlyAddedEvents.size)
+        assertEquals(1, recoveredRepo.getEventHistorySnapshot().size)
+        val mergedWatch = recoveredRepo.getWatchItemsSnapshot().first { it.id == quickCloud.id }
+        assertEquals("Remote Detected KVM", mergedWatch.title)
+        assertEquals("$29.99/年", mergedWatch.priceHint)
+        assertEquals(MerchantPanelType.WHMCS, mergedWatch.panelType)
+    }
+
+    @Test
+    fun `CloudRestockHostSettings shouldPauseLocalPolling requires bound serverId and configured health state`() {
+        assertFalse(CloudRestockHostSettings(enabled = true, hostedServerId = null, healthState = CloudHostHealthState.HEALTHY).shouldPauseLocalPolling)
+        assertFalse(CloudRestockHostSettings(enabled = true, hostedServerId = "  ", healthState = CloudHostHealthState.HEALTHY).shouldPauseLocalPolling)
+        assertFalse(CloudRestockHostSettings(enabled = true, hostedServerId = "srv-1", healthState = CloudHostHealthState.UNCONFIGURED).shouldPauseLocalPolling)
+        assertFalse(CloudRestockHostSettings(enabled = true, hostedServerId = "srv-1", healthState = CloudHostHealthState.OFFLINE_FALLBACK).shouldPauseLocalPolling)
+        assertTrue(CloudRestockHostSettings(enabled = true, hostedServerId = "srv-1", healthState = CloudHostHealthState.HEALTHY).shouldPauseLocalPolling)
+        assertTrue(CloudRestockHostSettings(enabled = true, hostedServerId = "srv-1", healthState = CloudHostHealthState.SYNC_PENDING).shouldPauseLocalPolling)
+        assertEquals(0L, CloudRestockHostSettings(lastPulledEventEpochMillis = -50L).normalized().lastPulledEventEpochMillis)
     }
 }

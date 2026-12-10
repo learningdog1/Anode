@@ -529,6 +529,19 @@ class StockPageAnalyzerTest {
         assertNotNull(result.errorMessage)
         assertTrue(result.errorMessage!!.contains("Captcha detected"))
         assertFalse(result.isTransientNetworkError)
+
+        // FlareSolverr HTTP 500 JSON timeout must surface clear timeout diagnosis instead of generic HTTP 500
+        flareServer.enqueue(
+            MockResponse().setResponseCode(500).setBody(
+                """{"status":"error","message":"Error: Error solving the challenge. Timeout after 60.0 seconds."}""",
+            ),
+        )
+        val timeoutResult = fsAnalyzer.analyzeUrl(server.url("/cart.php?a=add&pid=301").toString())
+        assertEquals(RestockStockStatus.CHECK_ERROR, timeoutResult.stockStatus)
+        assertFalse(timeoutResult.usedFlareSolverr)
+        assertTrue(timeoutResult.isTransientNetworkError)
+        assertTrue(timeoutResult.errorMessage.orEmpty().contains("解盾超时"))
+        assertTrue(timeoutResult.errorMessage.orEmpty().contains("Timeout after 60.0 seconds."))
         flareServer.shutdown()
     }
 
@@ -574,6 +587,7 @@ class StockPageAnalyzerTest {
                 customInStockKeyword = "Order Now",
             )
             assertEquals(RestockStockStatus.CHECK_ERROR, stillCf.stockStatus)
+            assertTrue(stillCf.usedFlareSolverr)
             assertFalse(stillCf.isTransientNetworkError)
         } finally {
             flareServer.shutdown()
@@ -703,6 +717,53 @@ class StockPageAnalyzerTest {
             html = """<html><body><main><h1>KVM-2G</h1><div style="display: none"><button type="submit">Order Now</button></div></main></body></html>""",
         )
         assertEquals(RestockStockStatus.UNKNOWN, hiddenBtn.stockStatus)
+
+        // 7. WHMCS 8+ friendly product redirect `aff.php?pid=1563` -> `/billing/store/<group>/<product-slug>`
+        //    with OOS alert and navbar "10Gbps Windows VPS" must return OUT_OF_STOCK (NOT catalog CHECK_ERROR and NOT "£10"!)
+        val whmcsFriendlyOosHtml = """
+            <!doctype html>
+            <html>
+            <head><title>Shopping Cart - GreenCloud</title></head>
+            <body>
+              <header><nav><a href="/billing/store/10gbps-windows-vps">10Gbps Windows VPS</a></nav></header>
+              <div id="order-standard_cart">
+                <h1>Shopping Cart</h1>
+                <h1 class="font-size-36">Oops, there's a problem...</h1>
+                <div class="alert alert-danger error-heading">Out of Stock</div>
+                <p>We are currently out of stock on this item so orders for it have been suspended until more stock is available.</p>
+                <a href="javascript:history.go(-1)" class="btn btn-default">Go back &amp; try again</a>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+        val friendlyOos = analyzer.analyzeHtml(
+            rawUrl = "https://greencloudvps.com/billing/aff.php?pid=1563",
+            finalUrl = "https://greencloudvps.com/billing/store/storage-kvm-sale/jp10gbpsstorage-05tb-iij",
+            html = whmcsFriendlyOosHtml,
+        )
+        assertEquals(MerchantPanelType.WHMCS, friendlyOos.panelType)
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, friendlyOos.stockStatus)
+        assertEquals("", friendlyOos.detectedPriceHint)
+        assertEquals(null, friendlyOos.errorMessage)
+
+        // 8. WHMCS redirect to 1-segment category catalog page `/billing/store/budget-kvm-sale` with other products
+        //    MUST still be blocked as CHECK_ERROR to prevent false IN_STOCK alerts
+        val catalogRedirectHtml = """
+            <html><head><title>Shopping Cart - GreenCloud</title></head>
+            <body>
+              <div id="products">
+                <div class="product"><a href="/billing/store/budget-kvm-sale/p1" class="btn btn-order-now">Order Now</a></div>
+                <div class="product"><a href="/billing/store/budget-kvm-sale/p2" class="btn btn-order-now">Order Now</a></div>
+              </div>
+            </body></html>
+        """.trimIndent()
+        val catalogRedirect = analyzer.analyzeHtml(
+            rawUrl = "https://greencloudvps.com/billing/aff.php?pid=99999",
+            finalUrl = "https://greencloudvps.com/billing/store/budget-kvm-sale",
+            html = catalogRedirectHtml,
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, catalogRedirect.stockStatus)
+        assertTrue(catalogRedirect.errorMessage.orEmpty().contains("目录页"))
     }
 
     @Test
@@ -880,5 +941,325 @@ class StockPageAnalyzerTest {
             httpStatusCode = 503,
         )
         assertEquals(RestockStockStatus.CHECK_ERROR, cf503.stockStatus)
+
+        val tradCnCf = analyzer.analyzeHtml(
+            rawUrl = "https://merchant.example/cart.php?a=add&pid=6",
+            html = """<html><head><title>請稍候…</title></head><body><div id="challenge-form">安全驗證</div></body></html>""",
+            httpStatusCode = 403,
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, tradCnCf.stockStatus)
+    }
+
+    @Test
+    fun `round-number and comma-formatted stock counts do not false-trigger OUT_OF_STOCK`() {
+        for (phrase in listOf("10 Available", "20 available", "50 in stock", "100 Available", "1,000 Available", "1,250 in stock")) {
+            val res = analyzer.analyzeHtml(
+                rawUrl = "https://bwh81.net/cart.php?a=add&pid=131",
+                html = """<html><body><div id="order-boxes"><div class="product"><span class="product-title">BWH Plan</span><span class="qty">$phrase</span></div></div></body></html>""",
+            )
+            assertEquals("Expected IN_STOCK for '$phrase' (signal=${res.matchedSignal})", RestockStockStatus.IN_STOCK, res.stockStatus)
+        }
+
+        for (zeroPhrase in listOf("0 Available", "0 in stock", "Stock: 0", "Qty: 0")) {
+            val res = analyzer.analyzeHtml(
+                rawUrl = "https://bwh81.net/cart.php?a=add&pid=131",
+                html = """<html><body><div id="order-boxes"><div class="product"><span class="product-title">BWH Plan</span><span class="qty">$zeroPhrase</span></div></div></body></html>""",
+            )
+            assertEquals("Expected OUT_OF_STOCK for '$zeroPhrase'", RestockStockStatus.OUT_OF_STOCK, res.stockStatus)
+        }
+
+        // Order-form "Quantity: 1" label must NOT false-trigger IN_STOCK
+        val qtyLabel = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/product/1",
+            html = """<html><body><main><h1>KVM-1G</h1><label>Quantity: 1</label></main></body></html>""",
+        )
+        assertEquals(RestockStockStatus.UNKNOWN, qtyLabel.stockStatus)
+    }
+
+    @Test
+    fun `negated in-stock phrases never false-trigger IN_STOCK`() {
+        val cases = listOf(
+            "Not in stock",
+            "Currently not in stock",
+            "Notify me when back in stock",
+            "Email me when in stock",
+            "当前没有货，请稍后再来",
+            "目前无现货",
+            "暂无现货",
+            "暂无库存",
+            "已售空",
+            "已卖完",
+        )
+        for (phrase in cases) {
+            val res = analyzer.analyzeHtml(
+                rawUrl = "https://shop.example.com/item/1",
+                html = """<html><body><main><h1>Flash VPS</h1><p>$phrase</p></main></body></html>""",
+            )
+            assertEquals("Expected OUT_OF_STOCK for '$phrase' (signal=${res.matchedSignal})", RestockStockStatus.OUT_OF_STOCK, res.stockStatus)
+        }
+    }
+
+    @Test
+    fun `hidden DOM elements, Shopify Dawn hidden badge, unselected select OOS options, and related products do not cause false OOS`() {
+        // 1. Hidden OOS templates inside active product container
+        val hiddenOosTemplate = analyzer.analyzeHtml(
+            rawUrl = "https://my.host.example/cart.php?a=add&pid=7",
+            html = """
+                <html><body>
+                  <div id="order-standard_cart">
+                    <div class="alert alert-danger d-none">Out of Stock</div>
+                    <div style="display: none;">Sold out · 已售罄</div>
+                    <div aria-hidden="true">0 Available</div>
+                    <form id="frmConfigureProduct" action="cart.php?a=confproduct">
+                      <select name="billingcycle"><option selected>$12.00 USD Annually</option></select>
+                      <button type="submit" id="btnCompleteProductConfig">Continue</button>
+                    </form>
+                  </div>
+                </body></html>
+            """.trimIndent(),
+        )
+        assertEquals(RestockStockStatus.IN_STOCK, hiddenOosTemplate.stockStatus)
+
+        // 2. Shopify Dawn renders `.price__badge-sold-out` in DOM even when IN_STOCK (hidden via CSS unless `.price--sold-out`)
+        val shopifyDawnInStock = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/products/kvm-box",
+            html = """
+                <html><body>
+                  <main>
+                    <div class="product-single">
+                      <h1>Mini KVM Box</h1>
+                      <div class="price">
+                        <span class="price-item">$29.00 USD</span>
+                        <span class="badge price__badge-sold-out">Sold out</span>
+                      </div>
+                      <form action="/cart/add" method="post">
+                        <button type="submit" name="add">Add to cart</button>
+                      </form>
+                    </div>
+                  </main>
+                </body></html>
+            """.trimIndent(),
+        )
+        assertEquals(RestockStockStatus.IN_STOCK, shopifyDawnInStock.stockStatus)
+
+        // 3. WHMCS configurable option dropdown with one sold-out datacenter option while plan is IN_STOCK
+        val whmcsConfigOptionOos = analyzer.analyzeHtml(
+            rawUrl = "https://my.host.example/cart.php?a=add&pid=9",
+            html = """
+                <html><body>
+                  <div id="order-standard_cart">
+                    <form id="frmConfigureProduct" action="cart.php?a=confproduct">
+                      <div class="product-info"><p class="product-title">Global KVM 2G</p></div>
+                      <select name="billingcycle"><option selected>$24.00 USD Annually</option></select>
+                      <select name="configoption[1]">
+                        <option value="1" selected>Los Angeles</option>
+                        <option value="2" disabled>Tokyo (Out of Stock)</option>
+                        <option value="3">Hong Kong (已售罄)</option>
+                      </select>
+                      <button type="submit" id="btnCompleteProductConfig">Continue</button>
+                    </form>
+                  </div>
+                </body></html>
+            """.trimIndent(),
+        )
+        assertEquals(RestockStockStatus.IN_STOCK, whmcsConfigOptionOos.stockStatus)
+
+        // 4. WooCommerce related products OOS card inside <main> must not poison in-stock primary product
+        val wooWithRelatedOos = analyzer.analyzeHtml(
+            rawUrl = "https://store.example.com/product/nvme-vps",
+            html = """
+                <html><body>
+                  <main>
+                    <div class="product-page">
+                      <h1>NVMe VPS Pro</h1>
+                      <div class="price">$19.99/mo</div>
+                      <button type="submit" name="add-to-cart">Add to cart</button>
+                      <section class="related products">
+                        <div class="product"><h2>Other Plan</h2><span class="out-of-stock">Out of stock</span></div>
+                      </section>
+                    </div>
+                  </main>
+                </body></html>
+            """.trimIndent(),
+        )
+        assertEquals(RestockStockStatus.IN_STOCK, wooWithRelatedOos.stockStatus)
+    }
+
+    @Test
+    fun `ephemeral CookieJar preserves WHMCS session across 302 add-to-confproduct redirect without leaking across polls`() = runTest {
+        val observedCookies = mutableListOf<String?>()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val cookie = request.getHeader("Cookie")
+                observedCookies.add(cookie)
+                return when {
+                    request.path.orEmpty().contains("a=add") -> MockResponse()
+                        .setResponseCode(302)
+                        .addHeader("Set-Cookie", "WHMCSsess=tok123; Path=/")
+                        .addHeader("Location", "/cart.php?a=confproduct&i=0")
+                    request.path.orEmpty().contains("a=confproduct") -> {
+                        if (cookie?.contains("WHMCSsess=tok123") == true) {
+                            MockResponse().setResponseCode(200).setBody(solvedInStockHtml)
+                        } else {
+                            MockResponse().setResponseCode(302).addHeader("Location", "/cart.php?a=view")
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(200).setBody(
+                        "<html><body><div id='order-standard_cart'><p>Your Shopping Cart is Empty</p></div></body></html>",
+                    )
+                }
+            }
+        }
+
+        val url = server.url("/cart.php?a=add&pid=501").toString()
+        val first = analyzer.analyzeUrl(url)
+        assertEquals(RestockStockStatus.IN_STOCK, first.stockStatus)
+        assertEquals(2, observedCookies.size)
+        assertEquals(null, observedCookies[0])
+        assertTrue(observedCookies[1].orEmpty().contains("WHMCSsess=tok123"))
+
+        // Second poll starts with a fresh ephemeral jar (no stale cookie carried over to initial request)
+        val second = analyzer.analyzeUrl(url)
+        assertEquals(RestockStockStatus.IN_STOCK, second.stockStatus)
+        assertEquals(null, observedCookies[2])
+    }
+
+    @Test
+    fun `WHMCS rp store route, single-product OOS card counting, login wall guards, utility forms, and GBK meta charset`() = runTest {
+        // 1. WHMCS non-rewrite friendly route `/index.php?rp=/store/<group>/<product>`
+        val rpFriendly = analyzer.analyzeHtml(
+            rawUrl = "https://merchant.example/cart.php?a=add&pid=88",
+            finalUrl = "https://merchant.example/index.php?rp=/store/storage-kvm/plan-88",
+            html = """<html><body><div id="order-standard_cart"><div class="alert alert-danger">Out of Stock</div></div></body></html>""",
+        )
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, rpFriendly.stockStatus)
+
+        // 2. Non-product `/store/cart/view` must still be blocked as catalog redirect
+        val storeCartView = analyzer.analyzeHtml(
+            rawUrl = "https://merchant.example/cart.php?a=add&pid=88",
+            finalUrl = "https://merchant.example/store/cart/view",
+            html = """<html><body><div id="products"><div class="product"><a class="btn btn-order-now">Order Now</a></div><div class="product"><a class="btn btn-order-now">Order Now</a></div></div></body></html>""",
+        )
+        assertEquals(RestockStockStatus.CHECK_ERROR, storeCartView.stockStatus)
+
+        // 3. Single-product OOS page on /cart.php where 1 .product wraps 1 .btn-order-now must NOT double-count as 2
+        val singleProductOos = analyzer.analyzeHtml(
+            rawUrl = "https://merchant.example/cart.php?a=add&pid=88",
+            finalUrl = "https://merchant.example/cart.php",
+            html = """
+                <html><body>
+                  <div id="products">
+                    <div class="message-danger">Out of Stock</div>
+                    <div class="product"><a class="btn btn-order-now disabled">Order Now</a></div>
+                  </div>
+                </body></html>
+            """.trimIndent(),
+        )
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, singleProductOos.stockStatus)
+
+        // 4. Hidden login modal + VPS rootpw password input must NOT trigger login wall CHECK_ERROR
+        val vpsRootPwPage = analyzer.analyzeHtml(
+            rawUrl = "https://custom.vps.example/deploy/plan-1",
+            html = """
+                <html><body>
+                  <div class="modal d-none"><h2>Client Login</h2><input type="password" name="login_pw"/></div>
+                  <main>
+                    <h1>Tokyo KVM</h1>
+                    <form action="/order/create" method="post">
+                      <input type="text" name="hostname" />
+                      <input type="password" name="rootpw" />
+                      <button type="submit">Deploy Server</button>
+                    </form>
+                  </main>
+                </body></html>
+            """.trimIndent(),
+        )
+        assertEquals(RestockStockStatus.IN_STOCK, vpsRootPwPage.stockStatus)
+
+        // 5. Promo code / waitlist forms inside cart must NOT trigger hasActiveOrderForm IN_STOCK
+        val promoOnlyForm = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/item/2a",
+            html = """
+                <html><body>
+                  <main>
+                    <h1>Mystery Plan</h1>
+                    <form id="promoForm" action="/cart/promo"><input name="promocode" /><button type="submit">Apply</button></form>
+                  </main>
+                </body></html>
+            """.trimIndent(),
+        )
+        assertEquals(RestockStockStatus.UNKNOWN, promoOnlyForm.stockStatus)
+
+        val waitlistUtilityForm = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/item/2",
+            html = """
+                <html><body>
+                  <main>
+                    <h1>Mystery Plan</h1>
+                    <form id="promoForm" action="/cart/promo"><input name="promocode" /><button type="submit">Apply</button></form>
+                    <form id="waitlistForm" action="/order/notify"><input name="email" /><button type="submit">Notify Me</button></form>
+                  </main>
+                </body></html>
+            """.trimIndent(),
+        )
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, waitlistUtilityForm.stockStatus)
+
+        // 6. Comma-formatted prices, CJK-prefixed prices, and skipping $0.00 cart noise
+        val priceHtml = """
+            <html><body>
+              <header><span class="price">$0.00</span></header>
+              <main><h1>Enterprise Dedicated</h1><p>仅1,299.00 USD/年</p><button>Order Now</button></main>
+            </body></html>
+        """.trimIndent()
+        val priceRes = analyzer.analyzeHtml(rawUrl = "https://shop.example.com/dedi", html = priceHtml)
+        assertEquals("$1,299.00/年", priceRes.detectedPriceHint)
+
+        val cjkPrefixPrice = analyzer.analyzeHtml(
+            rawUrl = "https://shop.example.com/cn",
+            html = """<html><body><main><h1>特惠鸡</h1><p>价格99 CNY/年</p><button>立即购买</button></main></body></html>""",
+        )
+        assertEquals("¥99/年", cjkPrefixPrice.detectedPriceHint)
+
+        // 7. GBK HTML page without charset in Content-Type header decodes Chinese OOS text cleanly
+        val gbkHtml = """<html><head><meta charset="gbk"><title>香港特惠</title></head><body><main><h1>香港特惠 VPS</h1><p>暂时缺货</p></main></body></html>"""
+        val gbkBytes = gbkHtml.toByteArray(java.nio.charset.Charset.forName("GB18030"))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/html")
+                .setBody(okio.Buffer().write(gbkBytes)),
+        )
+        val gbkResult = analyzer.analyzeUrl(server.url("/gbk-plan").toString())
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, gbkResult.stockStatus)
+        assertEquals("香港特惠 VPS", gbkResult.detectedTitle)
+    }
+
+    @Test
+    fun `cached Cloudflare host self-heals via direct fetch when FlareSolverr is unreachable and CF was lifted`() = runTest {
+        val flareServer = MockWebServer()
+        flareServer.start()
+        val fsAnalyzer = flareSolverrAnalyzer(flareServer)
+        val watchedUrl = server.url("/cart.php?a=add&pid=777").toString()
+
+        // First call caches host after CF 403 -> solved via FlareSolverr
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(403)
+                .addHeader("cf-mitigated", "challenge")
+                .setBody("<html><title>Just a moment...</title></html>"),
+        )
+        flareServer.enqueue(
+            MockResponse().setResponseCode(200).setBody(flareSolverrOkBody(solvedInStockHtml, watchedUrl)),
+        )
+        val first = fsAnalyzer.analyzeUrl(watchedUrl)
+        assertTrue(first.usedFlareSolverr)
+        assertEquals(RestockStockStatus.IN_STOCK, first.stockStatus)
+
+        // Shutdown FlareSolverr while merchant lifted CF UAM -> cached bypass self-heals via direct fetch!
+        flareServer.shutdown()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(solvedInStockHtml))
+        val healed = fsAnalyzer.analyzeUrl(watchedUrl)
+        assertFalse(healed.usedFlareSolverr)
+        assertEquals(RestockStockStatus.IN_STOCK, healed.stockStatus)
     }
 }

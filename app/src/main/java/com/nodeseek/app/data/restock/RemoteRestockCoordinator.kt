@@ -53,6 +53,7 @@ data class RemoteRestockCoordinatorState(
     val isMigrating: Boolean = false,
     val isUninstalling: Boolean = false,
     val lastEnvProbe: RemoteHostEnvProbe? = null,
+    val lastEnvProbeServerId: String? = null,
     val lastCheckedHealthAtEpochMillis: Long = 0L,
     val linkedProbeKey: String? = null,
     val linkedProbeOnline: Boolean? = null,
@@ -183,7 +184,12 @@ class RemoteRestockCoordinator(
 
     private suspend fun probeEnvironmentLocked(cleanId: String): Result<RemoteHostEnvProbe> =
         executionPort.probeEnvironment(cleanId).onSuccess { probe ->
-            _stateFlow.update { it.copy(lastEnvProbe = probe) }
+            _stateFlow.update {
+                it.copy(
+                    lastEnvProbe = probe,
+                    lastEnvProbeServerId = cleanId,
+                )
+            }
         }
 
     suspend fun deployAndEnable(
@@ -194,6 +200,7 @@ class RemoteRestockCoordinator(
         usePushChannelOverride: Boolean = false,
         pushCredentialUploadConsented: Boolean = true,
         heartbeatDigestMode: CloudHeartbeatDigestMode = CloudHeartbeatDigestMode.OFF,
+        pushOverrideDraft: AlertForwardingConfig? = null,
     ): Result<RemoteHostEnvProbe> = remoteOpMutex.withLock {
         val cleanServerId = serverId.trim()
         if (cleanServerId.isEmpty()) {
@@ -213,7 +220,12 @@ class RemoteRestockCoordinator(
             previousServerId != null &&
             previousServerId != cleanServerId
         val watches = restockRepository.getWatchItemsSnapshot()
-        val overrideConfig = remotePushOverrideStore.ensureLoaded()
+        val storedOverrideConfig = remotePushOverrideStore.ensureLoaded()
+        val effectiveOverrideConfig = if (usePushChannelOverride && pushOverrideDraft != null) {
+            RemotePushOverrideStore.normalizeConfig(pushOverrideDraft)
+        } else {
+            storedOverrideConfig
+        }
         val globalPushConfig = alertForwarder.configFlow.value
         val serverAlias = resolveServerAlias(
             serverId = cleanServerId,
@@ -239,13 +251,13 @@ class RemoteRestockCoordinator(
             serverAlias = serverAlias,
             watches = watches,
             globalPushConfig = globalPushConfig,
-            overridePushConfig = overrideConfig,
+            overridePushConfig = effectiveOverrideConfig,
         )
         val fingerprint = buildFingerprint(
             cloudSettings = candidateCloudSettings,
             watches = watches,
             globalPushConfig = globalPushConfig,
-            overridePushConfig = overrideConfig,
+            overridePushConfig = effectiveOverrideConfig,
         )
 
         _stateFlow.update { it.copy(isDeploying = true) }
@@ -272,10 +284,24 @@ class RemoteRestockCoordinator(
             }
             deployResult.fold(
                 onSuccess = { envProbe ->
+                    if (!envProbe.isDaemonRunning) {
+                        val reason = "远端守护进程部署完成后未处于运行状态，请检查目标主机日志 ~/.anode/restock/daemon.log"
+                        restockRepository.updateSettings { current ->
+                            current.copy(
+                                cloudHost = previousSettings.cloudHost.copy(
+                                    lastErrorSummary = reason,
+                                ),
+                            )
+                        }
+                        return@fold Result.failure(IllegalStateException(reason))
+                    }
                     val now = clockMillis()
                     cancelPendingDebouncedSync()
                     lastSyncedFingerprint = fingerprint
                     lastHealthCheckAttemptEpochMillis = now
+                    if (usePushChannelOverride && pushOverrideDraft != null) {
+                        remotePushOverrideStore.replaceConfig(pushOverrideDraft)
+                    }
                     val resolvedKeepAlive = if (isSwitchingHost) {
                         envProbe.keepAliveModeLabel
                     } else {
@@ -290,6 +316,11 @@ class RemoteRestockCoordinator(
                                 lastRemoteHeartbeatEpochMillis = now,
                                 healthState = CloudHostHealthState.HEALTHY,
                                 lastErrorSummary = null,
+                                lastPulledEventEpochMillis = if (isSwitchingHost) {
+                                    0L
+                                } else {
+                                    current.cloudHost.lastPulledEventEpochMillis
+                                },
                             ),
                         )
                     }
@@ -297,9 +328,11 @@ class RemoteRestockCoordinator(
                     _stateFlow.update {
                         it.copy(
                             lastEnvProbe = envProbe,
+                            lastEnvProbeServerId = cleanServerId,
                             lastCheckedHealthAtEpochMillis = now,
                         )
                     }
+                    checkAndScheduleIfMutatedDuringDeploy(deployedFingerprint = fingerprint)
                     Result.success(envProbe)
                 },
                 onFailure = { error ->
@@ -352,9 +385,14 @@ class RemoteRestockCoordinator(
         val result = executionPort.deployLoopbackFlareSolverr(cleanId)
         if (result.isSuccess) {
             _stateFlow.update { state ->
-                state.copy(
-                    lastEnvProbe = state.lastEnvProbe?.copy(localFlareSolverrReachable = true),
-                )
+                if (state.lastEnvProbe != null && state.lastEnvProbeServerId == cleanId) {
+                    state.copy(
+                        lastEnvProbe = state.lastEnvProbe.copy(localFlareSolverrReachable = true),
+                        lastEnvProbeServerId = cleanId,
+                    )
+                } else {
+                    state
+                }
             }
         }
         return result
@@ -465,10 +503,11 @@ class RemoteRestockCoordinator(
         }
 
         val now = clockMillis()
+        val effectiveThrottle = effectiveHealthCheckThrottleMillis(initialCloud)
         if (!force &&
             !initialCloud.pendingRemoteSync &&
             lastHealthCheckAttemptEpochMillis > 0L &&
-            (now - lastHealthCheckAttemptEpochMillis) < healthCheckThrottleMillis
+            (now - lastHealthCheckAttemptEpochMillis) < effectiveThrottle
         ) {
             return null
         }
@@ -488,76 +527,142 @@ class RemoteRestockCoordinator(
         return result.getOrNull()?.isHealthy == true
     }
 
-    suspend fun migrateHost(toServerId: String): Result<RemoteHostEnvProbe> = remoteOpMutex.withLock {
+    suspend fun migrateHost(
+        toServerId: String,
+        flareSolverrMode: CloudFlareSolverrMode? = null,
+        customFlareSolverrUrl: String? = null,
+        flareSolverrTimeoutMillis: Int? = null,
+        usePushChannelOverride: Boolean? = null,
+        heartbeatDigestMode: CloudHeartbeatDigestMode? = null,
+        pushOverrideDraft: AlertForwardingConfig? = null,
+    ): Result<RemoteHostEnvProbe> = remoteOpMutex.withLock {
         val cleanTargetId = toServerId.trim()
         if (cleanTargetId.isEmpty()) {
             return@withLock Result.failure(IllegalArgumentException("请选择目标 VPS 主机"))
         }
-        val settings = restockRepository.getSettingsSnapshot()
-        val fromServerId = settings.cloudHost.hostedServerId
-        if (fromServerId == cleanTargetId && settings.cloudHost.enabled) {
+        val previousSettings = restockRepository.getSettingsSnapshot()
+        val fromServerId = previousSettings.cloudHost.hostedServerId
+        if (fromServerId == cleanTargetId && previousSettings.cloudHost.enabled) {
             return@withLock Result.failure(IllegalArgumentException("目标主机与当前托管主机相同"))
         }
 
         cancelPendingDebouncedSync()
 
         val watches = restockRepository.getWatchItemsSnapshot()
-        val overrideConfig = remotePushOverrideStore.ensureLoaded()
+        val effectiveUseOverride = usePushChannelOverride ?: previousSettings.cloudHost.usePushChannelOverride
+        val storedOverrideConfig = remotePushOverrideStore.ensureLoaded()
+        val effectiveOverrideConfig = if (effectiveUseOverride && pushOverrideDraft != null) {
+            RemotePushOverrideStore.normalizeConfig(pushOverrideDraft)
+        } else {
+            storedOverrideConfig
+        }
         val globalPushConfig = alertForwarder.configFlow.value
         val targetAlias = resolveServerAlias(cleanTargetId, "")
 
-        val targetCloudSettings = settings.cloudHost.copy(
+        val targetCloudSettings = previousSettings.cloudHost.copy(
             enabled = true,
             hostedServerId = cleanTargetId,
             hostedServerAliasSnapshot = targetAlias,
+            flareSolverrMode = flareSolverrMode ?: previousSettings.cloudHost.flareSolverrMode,
+            customFlareSolverrUrl = customFlareSolverrUrl ?: previousSettings.cloudHost.customFlareSolverrUrl,
+            flareSolverrTimeoutMillis = flareSolverrTimeoutMillis ?: previousSettings.cloudHost.flareSolverrTimeoutMillis,
+            usePushChannelOverride = effectiveUseOverride,
+            pushCredentialUploadConsented = true,
+            heartbeatDigestMode = heartbeatDigestMode ?: previousSettings.cloudHost.heartbeatDigestMode,
+            healthState = CloudHostHealthState.DEPLOYING,
+            lastErrorSummary = null,
         ).normalized()
         val payload = buildSyncPayload(
             cloudSettings = targetCloudSettings,
             serverAlias = targetAlias,
             watches = watches,
             globalPushConfig = globalPushConfig,
-            overridePushConfig = overrideConfig,
+            overridePushConfig = effectiveOverrideConfig,
         )
         val fingerprint = buildFingerprint(
             cloudSettings = targetCloudSettings,
             watches = watches,
             globalPushConfig = globalPushConfig,
-            overridePushConfig = overrideConfig,
+            overridePushConfig = effectiveOverrideConfig,
         )
 
         _stateFlow.update { it.copy(isMigrating = true) }
         return@withLock try {
+            restockRepository.updateSettings { current ->
+                current.copy(
+                    cloudHost = current.cloudHost.copy(
+                        healthState = CloudHostHealthState.DEPLOYING,
+                        lastErrorSummary = null,
+                    ),
+                )
+            }
             executionPort.migrateHost(
                 fromServerId = fromServerId,
                 toServerId = cleanTargetId,
                 payload = payload,
-            ).onSuccess { envProbe ->
-                val now = clockMillis()
-                cancelPendingDebouncedSync()
-                lastSyncedFingerprint = fingerprint
-                lastHealthCheckAttemptEpochMillis = now
+            ).fold(
+                onSuccess = { envProbe ->
+                    if (!envProbe.isDaemonRunning) {
+                        val reason = "迁移后目标主机守护进程未处于运行状态，请检查目标主机日志 ~/.anode/restock/daemon.log"
+                        restockRepository.updateSettings { current ->
+                            current.copy(
+                                cloudHost = previousSettings.cloudHost.copy(
+                                    lastErrorSummary = reason,
+                                ),
+                            )
+                        }
+                        return@fold Result.failure(IllegalStateException(reason))
+                    }
+                    val now = clockMillis()
+                    cancelPendingDebouncedSync()
+                    lastSyncedFingerprint = fingerprint
+                    lastHealthCheckAttemptEpochMillis = now
+                    if (effectiveUseOverride && pushOverrideDraft != null) {
+                        remotePushOverrideStore.replaceConfig(pushOverrideDraft)
+                    }
+                    restockRepository.updateSettings { current ->
+                        current.copy(
+                            cloudHost = targetCloudSettings.copy(
+                                keepAliveModeLabel = envProbe.keepAliveModeLabel,
+                                pendingRemoteSync = false,
+                                lastSyncedEpochMillis = now,
+                                lastRemoteHeartbeatEpochMillis = now,
+                                healthState = CloudHostHealthState.HEALTHY,
+                                lastErrorSummary = null,
+                                lastPulledEventEpochMillis = 0L,
+                            ),
+                        )
+                    }
+                    notificationHelper?.cancelCloudHostOfflineFallbackNotification()
+                    _stateFlow.update {
+                        it.copy(
+                            lastEnvProbe = envProbe,
+                            lastEnvProbeServerId = cleanTargetId,
+                            lastCheckedHealthAtEpochMillis = now,
+                        )
+                    }
+                    checkAndScheduleIfMutatedDuringDeploy(deployedFingerprint = fingerprint)
+                    Result.success(envProbe)
+                },
+                onFailure = { error ->
+                    val reason = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "托管主机迁移失败"
+                    restockRepository.updateSettings { current ->
+                        current.copy(
+                            cloudHost = previousSettings.cloudHost.copy(
+                                lastErrorSummary = reason,
+                            ),
+                        )
+                    }
+                    Result.failure(error)
+                },
+            )
+        } catch (c: CancellationException) {
+            withContext(NonCancellable) {
                 restockRepository.updateSettings { current ->
-                    current.copy(
-                        cloudHost = targetCloudSettings.copy(
-                            keepAliveModeLabel = envProbe.keepAliveModeLabel.ifBlank {
-                                current.cloudHost.keepAliveModeLabel
-                            },
-                            pendingRemoteSync = false,
-                            lastSyncedEpochMillis = now,
-                            lastRemoteHeartbeatEpochMillis = now,
-                            healthState = CloudHostHealthState.HEALTHY,
-                            lastErrorSummary = null,
-                        ),
-                    )
-                }
-                notificationHelper?.cancelCloudHostOfflineFallbackNotification()
-                _stateFlow.update {
-                    it.copy(
-                        lastEnvProbe = envProbe,
-                        lastCheckedHealthAtEpochMillis = now,
-                    )
+                    current.copy(cloudHost = previousSettings.cloudHost)
                 }
             }
+            throw c
         } finally {
             _stateFlow.update { it.copy(isMigrating = false) }
         }
@@ -592,6 +697,7 @@ class RemoteRestockCoordinator(
                             pendingRemoteSync = false,
                             healthState = CloudHostHealthState.UNCONFIGURED,
                             lastErrorSummary = null,
+                            lastPulledEventEpochMillis = 0L,
                         ),
                     )
                 }
@@ -647,11 +753,13 @@ class RemoteRestockCoordinator(
                     lastObservedFingerprint = observed.fingerprint
                     return@collect
                 }
-                if (!observed.enabled ||
-                    observed.hostedServerId.isNullOrBlank() ||
-                    observed.healthState == CloudHostHealthState.DEPLOYING
-                ) {
+                if (!observed.enabled || observed.hostedServerId.isNullOrBlank()) {
                     lastObservedFingerprint = observed.fingerprint
+                    return@collect
+                }
+                if (observed.healthState == CloudHostHealthState.DEPLOYING) {
+                    // Do NOT advance lastObservedFingerprint while deploying or migrating;
+                    // otherwise mutations made during SSH deploy would be silently swallowed.
                     return@collect
                 }
                 if (observed.fingerprint == lastObservedFingerprint) {
@@ -874,19 +982,18 @@ class RemoteRestockCoordinator(
         }
 
         val now = clockMillis()
+        val effectiveThrottle = effectiveHealthCheckThrottleMillis(cloud)
         if (!force &&
             !cloud.pendingRemoteSync &&
             lastHealthCheckAttemptEpochMillis > 0L &&
-            (now - lastHealthCheckAttemptEpochMillis) < healthCheckThrottleMillis
+            (now - lastHealthCheckAttemptEpochMillis) < effectiveThrottle
         ) {
             return null
         }
         lastHealthCheckAttemptEpochMillis = now
 
         val serverAlias = resolveServerAlias(serverId, cloud.hostedServerAliasSnapshot)
-        val afterEpochMillis = restockRepository.getEventHistorySnapshot()
-            .maxOfOrNull { it.detectedAtEpochMillis }
-            ?: 0L
+        val afterEpochMillis = cloud.lastPulledEventEpochMillis.coerceAtLeast(0L)
 
         _stateFlow.update { it.copy(isCheckingHealth = true) }
         return try {
@@ -898,7 +1005,34 @@ class RemoteRestockCoordinator(
 
             checkResult.fold(
                 onSuccess = { health ->
+                    // Always merge pulled runtime snapshot & incremental events when available
+                    // (even if the daemon later died or hung) so pre-crash restock events are not lost.
+                    val pulledMaxEventAt = health.pulledSnapshot?.let { snapshot ->
+                        restockRepository.mergeRemoteSnapshot(
+                            watchStatuses = snapshot.watchStatuses,
+                            remoteEvents = snapshot.events,
+                        )
+                        snapshot.events.maxOfOrNull { it.detectedAtEpochMillis } ?: 0L
+                    } ?: 0L
+
                     if (!health.isHealthy) {
+                        val heartbeatAt = health.lastHeartbeatEpochMillis.takeIf { it > 0L } ?: 0L
+                        if (pulledMaxEventAt > 0L || heartbeatAt > 0L) {
+                            restockRepository.updateSettings { current ->
+                                current.copy(
+                                    cloudHost = current.cloudHost.copy(
+                                        lastRemoteHeartbeatEpochMillis = maxOf(
+                                            current.cloudHost.lastRemoteHeartbeatEpochMillis,
+                                            heartbeatAt,
+                                        ),
+                                        lastPulledEventEpochMillis = maxOf(
+                                            current.cloudHost.lastPulledEventEpochMillis,
+                                            pulledMaxEventAt,
+                                        ),
+                                    ),
+                                )
+                            }
+                        }
                         val reason = health.errorSummary?.trim()?.takeIf { it.isNotEmpty() }
                             ?: if (!health.reachable) "托管 VPS SSH 无法连接" else "远端补货守护进程已停止"
                         markOfflineFallbackLocked(
@@ -907,12 +1041,6 @@ class RemoteRestockCoordinator(
                         )
                         Result.success(health)
                     } else {
-                        health.pulledSnapshot?.let { snapshot ->
-                            restockRepository.mergeRemoteSnapshot(
-                                watchStatuses = snapshot.watchStatuses,
-                                remoteEvents = snapshot.events,
-                            )
-                        }
                         val heartbeatAt = health.lastHeartbeatEpochMillis.takeIf { it > 0L } ?: clockMillis()
                         val previousHealth = restockRepository.getSettingsSnapshot().cloudHost.healthState
                         var stillPendingSync = restockRepository.getSettingsSnapshot().cloudHost.pendingRemoteSync
@@ -950,6 +1078,10 @@ class RemoteRestockCoordinator(
                                         current.cloudHost.lastRemoteHeartbeatEpochMillis,
                                         heartbeatAt,
                                     ),
+                                    lastPulledEventEpochMillis = maxOf(
+                                        current.cloudHost.lastPulledEventEpochMillis,
+                                        pulledMaxEventAt,
+                                    ),
                                     pendingRemoteSync = stillPendingSync,
                                     healthState = nextHealthState,
                                     lastErrorSummary = syncError,
@@ -977,6 +1109,41 @@ class RemoteRestockCoordinator(
             )
         } finally {
             _stateFlow.update { it.copy(isCheckingHealth = false) }
+        }
+    }
+
+    private fun effectiveHealthCheckThrottleMillis(cloud: CloudRestockHostSettings): Long =
+        if (cloud.healthState == CloudHostHealthState.OFFLINE_FALLBACK ||
+            cloud.healthState == CloudHostHealthState.SYNC_PENDING
+        ) {
+            minOf(healthCheckThrottleMillis, RECOVERY_HEALTH_CHECK_THROTTLE_MILLIS)
+        } else {
+            healthCheckThrottleMillis
+        }
+
+    private suspend fun checkAndScheduleIfMutatedDuringDeploy(
+        deployedFingerprint: CloudSyncFingerprint,
+    ) {
+        val liveSettings = restockRepository.getSettingsSnapshot()
+        val liveWatches = restockRepository.getWatchItemsSnapshot()
+        val liveOverride = remotePushOverrideStore.ensureLoaded()
+        val liveGlobalPush = alertForwarder.configFlow.value
+        val liveFingerprint = buildFingerprint(
+            cloudSettings = liveSettings.cloudHost,
+            watches = liveWatches,
+            globalPushConfig = liveGlobalPush,
+            overridePushConfig = liveOverride,
+        )
+        if (liveFingerprint != deployedFingerprint) {
+            restockRepository.updateSettings { current ->
+                current.copy(
+                    cloudHost = current.cloudHost.copy(
+                        pendingRemoteSync = true,
+                        healthState = CloudHostHealthState.SYNC_PENDING,
+                    ),
+                )
+            }
+            scheduleDebouncedSync()
         }
     }
 
@@ -1009,7 +1176,8 @@ class RemoteRestockCoordinator(
         }
     }
 
-    private fun resolveServerAlias(serverId: String, fallbackSnapshot: String): String {
+    private suspend fun resolveServerAlias(serverId: String, fallbackSnapshot: String): String {
+        runCatching { sshVaultRepository.ensureLoaded() }
         val fromVault = sshVaultRepository.serversFlow.value
             .firstOrNull { it.id == serverId }
             ?.displayName
@@ -1082,5 +1250,6 @@ class RemoteRestockCoordinator(
     companion object {
         const val DEFAULT_SYNC_DEBOUNCE_MILLIS: Long = 1_500L
         const val DEFAULT_HEALTH_CHECK_THROTTLE_MILLIS: Long = 3L * 3_600_000L
+        const val RECOVERY_HEALTH_CHECK_THROTTLE_MILLIS: Long = 5L * 60_000L
     }
 }

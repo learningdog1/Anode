@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,9 +27,12 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
+import java.net.URI
 import java.util.Collections
 import java.util.UUID
 import java.util.WeakHashMap
+import kotlin.math.abs
 
 internal object RestockLoadStateRegistry {
     private val loadedFlows = Collections.synchronizedMap(WeakHashMap<StateFlow<*>, StateFlow<Boolean>>())
@@ -107,6 +111,10 @@ class RestockRepositoryImpl(
         }
     }
 
+    internal fun close() {
+        preloadScope.cancel()
+    }
+
     private suspend fun ensureDiskLoadedLocked() {
         if (diskLoaded) return
         val snapshot = withContext(ioDispatcher) {
@@ -150,14 +158,16 @@ class RestockRepositoryImpl(
             val currentList = _watchItemsFlow.value
             val existing = currentList.firstOrNull { it.id == item.id }
             val urlChanged = existing != null &&
-                !normalizedUrl.equals(existing.resolvedOrderUrl, ignoreCase = true)
+                !urlsEquivalent(normalizedUrl, existing.resolvedOrderUrl)
             val keywordsChanged = existing != null && (
                 item.customInStockKeyword.trim() != existing.customInStockKeyword ||
                     item.customOutOfStockKeyword.trim() != existing.customOutOfStockKeyword
                 )
-            val needsTargetReset = urlChanged &&
-                item.lastCheckedEpochMillis == existing?.lastCheckedEpochMillis
+            val targetChanged = urlChanged || keywordsChanged
+            val needsTargetReset = targetChanged &&
+                item.lastCheckedEpochMillis == existing.lastCheckedEpochMillis
             val effectiveStatus = if (needsTargetReset) RestockStockStatus.UNKNOWN else item.stockStatus
+            val effectiveLastChecked = if (needsTargetReset) 0L else item.lastCheckedEpochMillis
 
             val rawIntervalSeconds = when {
                 item.pollIntervalSeconds <= 0 ->
@@ -175,14 +185,14 @@ class RestockRepositoryImpl(
             )
             val syncedMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds)
             val nextTargetModifiedAt = when {
-                urlChanged || keywordsChanged -> clockMillis()
+                targetChanged -> clockMillis()
                 existing != null -> existing.targetModifiedAtEpochMillis
                 else -> item.targetModifiedAtEpochMillis.coerceAtLeast(0L)
             }
 
             val normalizedItem = item.copy(
                 id = item.id.ifBlank { UUID.randomUUID().toString() },
-                title = item.title.trim().ifBlank { existing?.title ?: "VPS 商品监控" },
+                title = item.title.trim().ifBlank { existing?.title ?: DEFAULT_WATCH_TITLE },
                 rawUrl = item.rawUrl.trim(),
                 resolvedOrderUrl = normalizedUrl,
                 panelType = resolvedPanel,
@@ -192,14 +202,16 @@ class RestockRepositoryImpl(
                 pollIntervalMinutes = syncedMinutes,
                 pollIntervalSeconds = clampedSeconds,
                 stockStatus = effectiveStatus,
-                lastCheckedEpochMillis = if (needsTargetReset) 0L else item.lastCheckedEpochMillis,
+                lastCheckedEpochMillis = effectiveLastChecked,
                 consecutiveErrors = if (needsTargetReset) 0 else item.consecutiveErrors,
                 lastErrorMessage = if (needsTargetReset) null else item.lastErrorMessage,
+                lastEvidenceSummary = if (needsTargetReset) "" else item.lastEvidenceSummary,
                 alertWaveArmed = when {
                     needsTargetReset -> false
                     effectiveStatus == RestockStockStatus.OUT_OF_STOCK -> true
                     effectiveStatus == RestockStockStatus.IN_STOCK -> false
-                    urlChanged -> item.alertWaveArmed
+                    effectiveStatus == RestockStockStatus.UNKNOWN && effectiveLastChecked <= 0L -> false
+                    targetChanged -> item.alertWaveArmed
                     else -> existing?.alertWaveArmed ?: item.alertWaveArmed
                 },
                 targetModifiedAtEpochMillis = nextTargetModifiedAt,
@@ -332,8 +344,12 @@ class RestockRepositoryImpl(
             existing.panelType
         }
 
-        val nextTitle = existing.title.ifBlank { analysis.detectedTitle.ifBlank { "VPS 商品监控" } }
-        val nextPriceHint = existing.priceHint.ifBlank { analysis.detectedPriceHint }
+        val nextTitle = resolveUpgradedTitle(
+            currentTitle = existing.title,
+            detectedTitle = analysis.detectedTitle,
+            resolvedOrderUrl = existing.resolvedOrderUrl,
+        )
+        val nextPriceHint = existing.priceHint.ifBlank { analysis.detectedPriceHint.trim() }
         val nextErrors = if (newStatus == RestockStockStatus.CHECK_ERROR) {
             existing.consecutiveErrors + 1
         } else {
@@ -400,11 +416,17 @@ class RestockRepositoryImpl(
     ): RemoteSnapshotMergeResult = mutex.withLock {
         ensureDiskLoadedLocked()
         val currentItems = _watchItemsFlow.value
+        val nowMillis = clockMillis()
         var updatedWatchCount = 0
         val mergedItems = currentItems.map { item ->
             val remote = watchStatuses[item.id] ?: return@map item
             if (remote.lastCheckedEpochMillis <= 0L) return@map item
-            if (remote.lastCheckedEpochMillis < item.lastCheckedEpochMillis) return@map item
+            val effectiveLocalCheckedAt = if (item.lastCheckedEpochMillis > nowMillis + FUTURE_CLOCK_SKEW_TOLERANCE_MS) {
+                nowMillis
+            } else {
+                item.lastCheckedEpochMillis
+            }
+            if (remote.lastCheckedEpochMillis < effectiveLocalCheckedAt) return@map item
             if (item.targetModifiedAtEpochMillis > 0L &&
                 remote.lastCheckedEpochMillis < item.targetModifiedAtEpochMillis
             ) {
@@ -420,7 +442,24 @@ class RestockRepositoryImpl(
             } else {
                 null
             }
+            val mergedTitle = resolveUpgradedTitle(
+                currentTitle = item.title,
+                detectedTitle = remote.detectedTitle,
+                resolvedOrderUrl = item.resolvedOrderUrl,
+            )
+            val mergedPriceHint = item.priceHint.ifBlank { remote.detectedPriceHint?.trim().orEmpty() }
+            val mergedPanel = if (item.panelType == MerchantPanelType.GENERIC &&
+                remote.panelType != null &&
+                remote.panelType != MerchantPanelType.GENERIC
+            ) {
+                remote.panelType
+            } else {
+                item.panelType
+            }
             val candidate = item.copy(
+                title = mergedTitle,
+                priceHint = mergedPriceHint,
+                panelType = mergedPanel,
                 stockStatus = remote.stockStatus,
                 alertWaveArmed = remote.alertWaveArmed,
                 lastCheckedEpochMillis = remote.lastCheckedEpochMillis,
@@ -444,6 +483,15 @@ class RestockRepositoryImpl(
             if (cleanId.isEmpty()) continue
             if (cleanId in existingEventIds) continue
             if (!seenIncomingIds.add(cleanId)) continue
+            // Deduplicate the same restock wave when a manual remote check already created a local
+            // UUID event shortly before the remote daemon appended its own UUID event to events.jsonl.
+            val matchesExistingLocalWave = currentEvents.any { existing ->
+                existing.watchItemId == event.watchItemId &&
+                    existing.detectedStatus == event.detectedStatus &&
+                    urlsEquivalent(existing.resolvedOrderUrl, event.resolvedOrderUrl) &&
+                    abs(existing.detectedAtEpochMillis - event.detectedAtEpochMillis) <= REMOTE_EVENT_WAVE_DEDUP_WINDOW_MS
+            }
+            if (matchesExistingLocalWave) continue
             newlyAddedEvents.add(if (cleanId == event.id) event else event.copy(id = cleanId))
         }
         newlyAddedEvents.sortByDescending { it.detectedAtEpochMillis }
@@ -654,39 +702,105 @@ class RestockRepositoryImpl(
 
     private fun readSnapshotFromDiskSync(): RestockStoreSnapshot {
         if (!storeFile.isFile) return RestockStoreSnapshot()
+        val raw = runCatching { storeFile.readText(Charsets.UTF_8) }.getOrNull()
+            ?: return RestockStoreSnapshot()
+        if (raw.isBlank()) return RestockStoreSnapshot()
         return runCatching {
-            val raw = storeFile.readText(Charsets.UTF_8)
-            if (raw.isBlank()) {
-                RestockStoreSnapshot()
-            } else {
-                val decoded = json.decodeFromString<RestockStoreSnapshot>(raw)
-                decoded.copy(
-                    watchItems = decoded.watchItems.map { it.normalizedPollInterval(allowSubMinute = true) },
-                    settings = decoded.settings.normalized(),
-                )
-            }
+            val decoded = json.decodeFromString<RestockStoreSnapshot>(raw)
+            decoded.copy(
+                watchItems = decoded.watchItems.map { it.normalizedPollInterval(allowSubMinute = true) },
+                settings = decoded.settings.normalized(),
+            )
         }.getOrElse {
+            preserveCorruptStoreBackup()
             RestockStoreSnapshot()
         }
     }
 
+    private fun preserveCorruptStoreBackup() {
+        runCatching {
+            val parent = storeFile.parentFile ?: File(".")
+            val backupFile = File(parent, "${storeFile.name}.corrupt")
+            storeFile.copyTo(backupFile, overwrite = true)
+        }
+    }
+
     private fun writeSnapshotAtomic(snapshot: RestockStoreSnapshot) {
-        val parent = storeFile.parentFile
-        if (parent != null && !parent.exists()) {
+        val parent = storeFile.parentFile ?: File(".")
+        if (!parent.exists()) {
             parent.mkdirs()
         }
-        val payload = json.encodeToString(snapshot)
-        val tempFile = File(parent ?: File("."), "${storeFile.name}.tmp")
-        tempFile.writeText(payload, Charsets.UTF_8)
-        if (!tempFile.renameTo(storeFile)) {
-            // Fallback for filesystems where renameTo cannot replace an existing target
-            storeFile.writeText(payload, Charsets.UTF_8)
-            tempFile.delete()
+        val payloadBytes = json.encodeToString(snapshot).toByteArray(Charsets.UTF_8)
+        val tempPrefix = if (storeFile.name.length >= 3) "${storeFile.name}." else "restock_store."
+        val tempFile = File.createTempFile(tempPrefix, ".tmp", parent)
+        try {
+            FileOutputStream(tempFile).use { fos ->
+                fos.write(payloadBytes)
+                fos.fd.sync()
+            }
+            if (!tempFile.renameTo(storeFile)) {
+                // Fallback for filesystems where renameTo cannot replace an existing target
+                FileOutputStream(storeFile).use { fos ->
+                    fos.write(payloadBytes)
+                    fos.fd.sync()
+                }
+            }
+        } finally {
+            if (tempFile.exists()) {
+                tempFile.delete()
+            }
         }
+    }
+
+    private fun resolveUpgradedTitle(
+        currentTitle: String,
+        detectedTitle: String?,
+        resolvedOrderUrl: String,
+    ): String {
+        val cleanCurrent = currentTitle.trim()
+        val cleanDetected = detectedTitle?.trim().orEmpty()
+        val currentIsPlaceholder = cleanCurrent.isEmpty() ||
+            cleanCurrent == DEFAULT_WATCH_TITLE ||
+            isHostFallbackTitle(cleanCurrent, resolvedOrderUrl)
+        if (currentIsPlaceholder &&
+            cleanDetected.isNotEmpty() &&
+            cleanDetected != DEFAULT_WATCH_TITLE &&
+            !isHostFallbackTitle(cleanDetected, resolvedOrderUrl)
+        ) {
+            return cleanDetected
+        }
+        return cleanCurrent.ifBlank { cleanDetected.ifBlank { DEFAULT_WATCH_TITLE } }
+    }
+
+    private fun isHostFallbackTitle(title: String, url: String): Boolean {
+        val host = runCatching { URI(url).host }.getOrNull()?.removePrefix("www.").orEmpty()
+        if (host.isEmpty()) return false
+        return title.equals("$host VPS", ignoreCase = true) || title.equals(host, ignoreCase = true)
+    }
+
+    private fun urlsEquivalent(a: String, b: String): Boolean {
+        val trimmedA = a.trim()
+        val trimmedB = b.trim()
+        if (trimmedA == trimmedB) return true
+        val uriA = runCatching { URI(trimmedA) }.getOrNull()
+        val uriB = runCatching { URI(trimmedB) }.getOrNull()
+        if (uriA == null || uriB == null) return trimmedA == trimmedB
+        val schemeMatch = uriA.scheme.orEmpty().equals(uriB.scheme.orEmpty(), ignoreCase = true)
+        val hostMatch = uriA.host.orEmpty().equals(uriB.host.orEmpty(), ignoreCase = true)
+        val portMatch = uriA.port == uriB.port
+        val pathA = uriA.rawPath.orEmpty().ifEmpty { "/" }
+        val pathB = uriB.rawPath.orEmpty().ifEmpty { "/" }
+        return schemeMatch && hostMatch && portMatch &&
+            pathA == pathB &&
+            uriA.rawQuery == uriB.rawQuery &&
+            uriA.rawFragment == uriB.rawFragment
     }
 
     companion object {
         const val STORE_FILE_NAME = "restock_monitor_store.json"
         const val MAX_EVENT_HISTORY = 200
+        private const val DEFAULT_WATCH_TITLE = "VPS 商品监控"
+        private const val FUTURE_CLOCK_SKEW_TOLERANCE_MS = 60_000L
+        private const val REMOTE_EVENT_WAVE_DEDUP_WINDOW_MS = 90_000L
     }
 }

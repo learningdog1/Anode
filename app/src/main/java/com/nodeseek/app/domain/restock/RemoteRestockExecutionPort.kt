@@ -42,6 +42,7 @@ data class RemoteHostEnvProbe(
     val installedScriptVersion: Int? = null,
     val isDaemonRunning: Boolean = false,
     val keepAliveModeLabel: String = "",
+    val warningSummary: String? = null,
 )
 
 /**
@@ -59,6 +60,7 @@ data class RemotePulledSnapshot(
     val localFlareSolverrReachable: Boolean = false,
     val watchStatuses: Map<String, RemoteWatchStatusSnapshot> = emptyMap(),
     val events: List<RestockEventRecord> = emptyList(),
+    val serverNowEpochMillis: Long = 0L,
 )
 
 /**
@@ -137,14 +139,23 @@ interface RemoteRestockExecutionPort {
         afterEpochMillis: Long = 0L,
     ): Result<RemoteHostHealthCheckResult> =
         pullStateAndEvents(serverId = serverId, afterEpochMillis = afterEpochMillis).map { pulled ->
+            val heartbeatStale = pulled.daemonRunning &&
+                pulled.serverNowEpochMillis > 0L &&
+                pulled.lastHeartbeatEpochMillis > 0L &&
+                (pulled.serverNowEpochMillis - pulled.lastHeartbeatEpochMillis) > HUNG_DAEMON_HEARTBEAT_STALE_MILLIS
+            val effectiveRunning = pulled.daemonRunning && !heartbeatStale
             RemoteHostHealthCheckResult(
                 reachable = true,
-                daemonRunning = pulled.daemonRunning,
+                daemonRunning = effectiveRunning,
                 keepAliveModeLabel = pulled.keepAliveModeLabel,
                 lastHeartbeatEpochMillis = pulled.lastHeartbeatEpochMillis,
                 localFlareSolverrReachable = pulled.localFlareSolverrReachable,
                 pulledSnapshot = pulled,
-                errorSummary = if (pulled.daemonRunning) null else "远端补货守护进程未在运行",
+                errorSummary = when {
+                    heartbeatStale -> "远端补货守护进程心跳已停滞超过 10 分钟，可能已卡死"
+                    !pulled.daemonRunning -> "远端补货守护进程未在运行"
+                    else -> null
+                },
             )
         }
 
@@ -183,6 +194,10 @@ interface RemoteRestockExecutionPort {
      * Stops the remote daemon, removes systemd/cron persistence, and wipes `~/.anode/restock`.
      */
     suspend fun uninstallAndWipe(serverId: String): Result<Unit>
+
+    companion object {
+        const val HUNG_DAEMON_HEARTBEAT_STALE_MILLIS: Long = 10L * 60_000L
+    }
 }
 
 /**

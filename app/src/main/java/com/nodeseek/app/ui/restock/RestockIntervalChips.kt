@@ -167,6 +167,14 @@ fun RestockIntervalSecondsSelector(
             }
         }
 
+        if (selectedSeconds !in options) {
+            Text(
+                text = "当前间隔：${formatRestockIntervalChinese(selectedSeconds)}（点选上方预设可快速切换）",
+                style = MaterialTheme.typography.bodySmall.withTabularNumbers(),
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+
         if (!isCloudHosted) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

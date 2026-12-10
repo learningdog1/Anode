@@ -494,4 +494,101 @@ class RemoteRestockGatewayExecutionAdapterTest {
             )
             assertEquals(2, adapter.pullStateAndEvents("srv-1").getOrThrow().scriptVersion)
         }
+
+    @Test
+    fun `RemoteFlareSolverrDto strips trailing v1 and rejects non-http schemes cleanly`() {
+        assertEquals(
+            "http://127.0.0.1:8191",
+            RemoteFlareSolverrDto(enabled = true, baseUrl = "http://127.0.0.1:8191/v1/").normalizedBaseUrl,
+        )
+        assertEquals(
+            "http://127.0.0.1:8191",
+            RemoteFlareSolverrDto(enabled = true, baseUrl = "127.0.0.1:8191/V1").normalizedBaseUrl,
+        )
+        assertEquals(
+            "https://fs.example.com",
+            RemoteFlareSolverrDto(enabled = true, baseUrl = "https://fs.example.com/v1").normalizedBaseUrl,
+        )
+        assertEquals(
+            "",
+            RemoteFlareSolverrDto(enabled = true, baseUrl = "ftp://fs.example.com:8191").normalizedBaseUrl,
+        )
+        assertEquals(
+            "",
+            RemoteFlareSolverrDto(enabled = true, baseUrl = "javascript:alert(1)").normalizedBaseUrl,
+        )
+        assertEquals(
+            "",
+            RemoteFlareSolverrDto(enabled = true, baseUrl = "http://").normalizedBaseUrl,
+        )
+        assertFalse(RemoteFlareSolverrDto(enabled = true, baseUrl = "ftp://fs.example.com").normalized().isConfigured)
+    }
+
+    @Test
+    fun `adapter maps warningSummary optional watch metadata and detects hung daemon via serverNowEpochMillis`() =
+        runTest {
+            val gateway = RecordingGateway().apply {
+                probeEnvResult = Result.success(
+                    RemoteEnvProbeResult(
+                        python3Available = true,
+                        isDaemonRunning = true,
+                        keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                        warningSummary = "旧主机清理失败",
+                    ),
+                )
+                pullResult = Result.success(
+                    RemotePullResult(
+                        daemonRunning = true,
+                        keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                        serverNowEpochMillis = 1_760_001_000_000L,
+                        state = RemoteDaemonStateDto(
+                            scriptVersion = 4,
+                            lastHeartbeatEpochMillis = 1_760_000_000_000L, // 1,000s (> 10m) stale!
+                            watches = mapOf(
+                                "w-meta" to RemoteWatchRuntimeStateDto(
+                                    watchId = "w-meta",
+                                    stockStatus = RestockStockStatus.IN_STOCK,
+                                    detectedTitle = "DMIT LAX.Pro",
+                                    detectedPriceHint = "$36.90/年",
+                                    panelType = MerchantPanelType.WHMCS,
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+            }
+            val adapter = RemoteRestockGatewayExecutionAdapter(gateway)
+
+            val probe = adapter.probeEnvironment("srv-1").getOrThrow()
+            assertEquals("旧主机清理失败", probe.warningSummary)
+
+            val hungHealth = adapter.checkHealth("srv-1").getOrThrow()
+            assertTrue(hungHealth.reachable)
+            assertFalse("Daemon with >10m stale heartbeat must be flagged unhealthy", hungHealth.daemonRunning)
+            assertFalse(hungHealth.isHealthy)
+            assertTrue(hungHealth.errorSummary.orEmpty().contains("心跳已停滞"))
+            val snap = requireNotNull(hungHealth.pulledSnapshot)
+            assertEquals(1_760_001_000_000L, snap.serverNowEpochMillis)
+            val metaWatch = requireNotNull(snap.watchStatuses["w-meta"])
+            assertEquals("DMIT LAX.Pro", metaWatch.detectedTitle)
+            assertEquals("$36.90/年", metaWatch.detectedPriceHint)
+            assertEquals(MerchantPanelType.WHMCS, metaWatch.panelType)
+
+            // Fresh heartbeat (within 10m) -> healthy!
+            gateway.pullResult = Result.success(
+                RemotePullResult(
+                    daemonRunning = true,
+                    keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                    serverNowEpochMillis = 1_760_000_030_000L,
+                    state = RemoteDaemonStateDto(
+                        scriptVersion = 4,
+                        lastHeartbeatEpochMillis = 1_760_000_000_000L,
+                    ),
+                ),
+            )
+            val healthy = adapter.checkHealth("srv-1").getOrThrow()
+            assertTrue(healthy.isHealthy)
+            assertTrue(healthy.daemonRunning)
+            assertNull(healthy.errorSummary)
+        }
 }

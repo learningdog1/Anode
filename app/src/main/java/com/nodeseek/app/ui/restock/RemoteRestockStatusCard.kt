@@ -38,6 +38,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -87,6 +88,7 @@ data class RemoteRestockBannerUiModel(
     val lastSyncedEpochMillis: Long = 0L,
     val errorMessage: String? = null,
     val isSyncingNow: Boolean = false,
+    val activeOperationLabel: String? = null,
 ) {
     val resolvedServerDisplayName: String
         get() = serverAlias.trim().ifBlank {
@@ -106,6 +108,7 @@ fun RemoteRestockStatusCard(
     onSyncNow: () -> Unit = {},
     onReconnectProbe: () -> Unit = {},
     onSwitchHost: () -> Unit = onOpenCloudWizard,
+    nowEpochMillis: Long = System.currentTimeMillis(),
 ) {
     when (model.mode) {
         RemoteRestockBannerMode.LOCAL_ONLY -> {
@@ -130,6 +133,7 @@ fun RemoteRestockStatusCard(
                 model = model,
                 onOpenCloudWizard = onOpenCloudWizard,
                 onSyncNow = onSyncNow,
+                nowEpochMillis = nowEpochMillis,
                 modifier = modifier,
             )
         }
@@ -139,6 +143,7 @@ fun RemoteRestockStatusCard(
                 model = model,
                 onReconnectProbe = onReconnectProbe,
                 onSwitchHost = onSwitchHost,
+                nowEpochMillis = nowEpochMillis,
                 modifier = modifier,
             )
         }
@@ -329,6 +334,7 @@ private fun CloudActiveBannerCard(
     model: RemoteRestockBannerUiModel,
     onOpenCloudWizard: () -> Unit,
     onSyncNow: () -> Unit,
+    nowEpochMillis: Long,
     modifier: Modifier = Modifier,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
@@ -377,6 +383,7 @@ private fun CloudActiveBannerCard(
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     if (isPendingSync) {
                         PulseAccentPill(
@@ -404,6 +411,68 @@ private fun CloudActiveBannerCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                Text(
+                    text = "当前由 VPS 独立巡检并直推，本机轮询已自动暂停省电",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // Active sync/migration/uninstall/health-pull indicator (visible in BOTH healthy & pending modes)
+        if (model.isSyncingNow || !model.activeOperationLabel.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(PulseArchitecturalShapes.CodeBlock)
+                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                Text(
+                    text = model.activeOperationLabel?.takeIf { it.isNotBlank() } ?: "正在与云端 VPS 同步状态…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        // Surface sync error details directly on the card when rules are pending sync
+        if (isPendingSync && !model.errorMessage.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(PulseArchitecturalShapes.CodeBlock)
+                    .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "上次同步异常：${model.errorMessage}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
 
@@ -444,7 +513,7 @@ private fun CloudActiveBannerCard(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             val heartbeatLabel = if (model.lastHeartbeatEpochMillis > 0L) {
-                "上次心跳 ${formatRelativeTimeChinese(model.lastHeartbeatEpochMillis.toString())}"
+                "上次心跳 ${formatRelativeTimeChinese(model.lastHeartbeatEpochMillis.toString(), nowEpochMillis = nowEpochMillis)}"
             } else {
                 "等待首次心跳"
             }
@@ -456,7 +525,7 @@ private fun CloudActiveBannerCard(
 
             if (model.lastSyncedEpochMillis > 0L) {
                 Text(
-                    text = "规则同步 ${formatRelativeTimeChinese(model.lastSyncedEpochMillis.toString())}",
+                    text = "规则同步 ${formatRelativeTimeChinese(model.lastSyncedEpochMillis.toString(), nowEpochMillis = nowEpochMillis)}",
                     style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -483,7 +552,7 @@ private fun CloudActiveBannerCard(
                         CircularProgressIndicator(
                             modifier = Modifier.size(14.dp),
                             strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
+                            color = LocalContentColor.current,
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
@@ -563,6 +632,7 @@ private fun CloudOfflineFallbackBannerCard(
     model: RemoteRestockBannerUiModel,
     onReconnectProbe: () -> Unit,
     onSwitchHost: () -> Unit,
+    nowEpochMillis: Long,
     modifier: Modifier = Modifier,
 ) {
     val isDark = NodePulseThemeTokens.isDark
@@ -662,7 +732,7 @@ private fun CloudOfflineFallbackBannerCard(
 
         if (model.lastHeartbeatEpochMillis > 0L) {
             Text(
-                text = "上次正常心跳：${formatRelativeTimeChinese(model.lastHeartbeatEpochMillis.toString())}",
+                text = "上次正常心跳：${formatRelativeTimeChinese(model.lastHeartbeatEpochMillis.toString(), nowEpochMillis = nowEpochMillis)}",
                 style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -688,7 +758,7 @@ private fun CloudOfflineFallbackBannerCard(
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        color = LocalContentColor.current,
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(

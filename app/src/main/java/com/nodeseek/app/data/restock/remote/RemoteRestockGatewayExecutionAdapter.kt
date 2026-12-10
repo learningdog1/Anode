@@ -81,14 +81,25 @@ class RemoteRestockGatewayExecutionAdapter(
             serverId = serverId,
             afterEpochMillis = afterEpochMillis,
         ).map { pulled ->
+            val heartbeatStale = pulled.daemonRunning &&
+                pulled.serverNowEpochMillis > 0L &&
+                pulled.lastHeartbeatEpochMillis > 0L &&
+                (pulled.serverNowEpochMillis - pulled.lastHeartbeatEpochMillis) >
+                RemoteRestockExecutionPort.HUNG_DAEMON_HEARTBEAT_STALE_MILLIS
+            val effectiveRunning = pulled.daemonRunning && !heartbeatStale
+            val errorMsg = when {
+                !pulled.daemonRunning -> "远端补货守护进程未在运行"
+                heartbeatStale -> "远端补货守护进程心跳已停滞超过 10 分钟，疑似卡死"
+                else -> null
+            }
             RemoteHostHealthCheckResult(
                 reachable = true,
-                daemonRunning = pulled.daemonRunning,
+                daemonRunning = effectiveRunning,
                 keepAliveModeLabel = pulled.keepAliveModeLabel,
                 lastHeartbeatEpochMillis = pulled.lastHeartbeatEpochMillis,
                 localFlareSolverrReachable = pulled.localFlareSolverrReachable,
                 pulledSnapshot = pulled,
-                errorSummary = if (pulled.daemonRunning) null else "远端补货守护进程未在运行",
+                errorSummary = errorMsg,
             )
         }
 
@@ -301,6 +312,7 @@ class RemoteRestockGatewayExecutionAdapter(
                 installedScriptVersion = installedScriptVersion,
                 isDaemonRunning = isDaemonRunning,
                 keepAliveModeLabel = keepAliveMode.toKeepAliveBadgeLabel(),
+                warningSummary = warningSummary?.trim()?.takeIf { it.isNotEmpty() },
             )
 
         internal fun RemotePullResult.toDomainSnapshot(): RemotePulledSnapshot {
@@ -327,6 +339,7 @@ class RemoteRestockGatewayExecutionAdapter(
                 localFlareSolverrReachable = localFlareSolverrReachable,
                 watchStatuses = mappedWatchStatuses,
                 events = events.map { it.toDomainEvent() },
+                serverNowEpochMillis = serverNowEpochMillis.coerceAtLeast(0L),
             )
         }
 
@@ -344,6 +357,9 @@ class RemoteRestockGatewayExecutionAdapter(
             consecutiveErrors = consecutiveErrors.coerceAtLeast(0),
             lastErrorMessage = lastErrorMessage?.trim()?.takeIf { it.isNotEmpty() },
             lastEvidenceSummary = lastEvidenceSummary.trim(),
+            detectedTitle = detectedTitle?.trim()?.takeIf { it.isNotEmpty() },
+            detectedPriceHint = detectedPriceHint?.trim()?.takeIf { it.isNotEmpty() },
+            panelType = panelType,
         )
 
         private fun RemoteRestockWaveEventDto.toDomainEvent(): RestockEventRecord =

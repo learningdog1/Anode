@@ -9,6 +9,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import java.io.IOException
 
 /**
@@ -40,53 +41,72 @@ class RestockCheckWorker internal constructor(
 
     override suspend fun doWork(): Result {
         val outcome = try {
-            val runner = backgroundPollRunner ?: resolveDefaultRunner()
-            runner()
+            executeBackgroundPollPass()
         } catch (c: CancellationException) {
             throw c
         } catch (_: UninitializedPropertyAccessException) {
             // SystemJobService / WorkManager can invoke doWork() during ContentProvider startup
             // before Application.onCreate() finishes initializing AppContainer; retry cleanly later.
-            return Result.retry()
-        } catch (e: IOException) {
-            return Result.retry()
+            return boundedRetryResult()
+        } catch (_: IOException) {
+            return boundedRetryResult()
         } catch (_: Throwable) {
             return Result.failure()
         }
 
         return when (outcome) {
-            is RestockBackgroundPollOutcome.Retry -> Result.retry()
+            is RestockBackgroundPollOutcome.Retry -> boundedRetryResult()
             is RestockBackgroundPollOutcome.Completed,
             is RestockBackgroundPollOutcome.Skipped,
             -> Result.success()
         }
     }
 
-    private fun resolveDefaultRunner(): suspend () -> RestockBackgroundPollOutcome {
+    private fun boundedRetryResult(): Result =
+        if (runAttemptCount < MAX_RETRY_ATTEMPTS) Result.retry() else Result.success()
+
+    private suspend fun executeBackgroundPollPass(): RestockBackgroundPollOutcome {
+        backgroundPollRunner?.let { return it() }
         val app = applicationContext
         if (app is RestockMonitorHost) {
-            return app.restockMonitorController::runBackgroundPollPass
+            return app.restockMonitorController.runBackgroundPollPass()
         }
         registeredControllerProvider?.invoke()?.let { registered ->
-            return registered::runBackgroundPollPass
+            return registered.runBackgroundPollPass()
         }
 
         // Cold-start resilient standalone fallback using the same JSON store file.
+        // Clean up temporary scope, repository preload job, and OkHttp pools before returning.
         val standaloneRepository = RestockRepositoryImpl(app)
+        val standaloneScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val analyzerClient = StockPageAnalyzer.createDefaultHttpClient()
+        val flareHttpClient = FlareSolverrClient.createDefaultHttpClient()
         val standaloneController = RestockMonitorControllerImpl(
             appContext = app,
             repository = standaloneRepository,
             analyzer = StockPageAnalyzer(
-                flareSolverrClient = FlareSolverrClient(),
+                httpClient = analyzerClient,
+                flareSolverrClient = FlareSolverrClient(httpClient = flareHttpClient),
                 settingsProvider = { standaloneRepository.getSettingsSnapshot() },
             ),
             notificationHelper = RestockNotificationHelper(app),
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            scope = standaloneScope,
         )
-        return standaloneController::runBackgroundPollPass
+        return try {
+            standaloneController.runBackgroundPollPass()
+        } finally {
+            standaloneScope.cancel()
+            standaloneRepository.close()
+            runCatching { analyzerClient.dispatcher.executorService.shutdown() }
+            runCatching { analyzerClient.connectionPool.evictAll() }
+            runCatching { flareHttpClient.dispatcher.executorService.shutdown() }
+            runCatching { flareHttpClient.connectionPool.evictAll() }
+        }
     }
 
     companion object {
+        internal const val MAX_RETRY_ATTEMPTS = 2
+
         @Volatile
         private var registeredControllerProvider: (() -> RestockMonitorController)? = null
 

@@ -545,12 +545,25 @@ class RemoteRestockDaemonScriptBuilderTest {
     @Test
     fun `shell script builders enforce loopback Docker binding and safe marker parsing`() {
         val dockerScript = RemoteRestockDaemonScriptBuilder.buildDeployLoopbackFlareSolverrScript()
+        assertTrue(dockerScript.contains("pull ghcr.io/flaresolverr/flaresolverr:latest"))
+        assertTrue(dockerScript.contains("--shm-size=512m"))
+        assertTrue(dockerScript.contains("--log-opt max-size=10m --log-opt max-file=2"))
+        assertTrue(dockerScript.contains("-e LANG=en_US"))
+        assertTrue(dockerScript.contains("-e TZ=UTC"))
+        assertTrue(dockerScript.contains("-e LOG_LEVEL=info"))
+        assertFalse(dockerScript.contains("BROWSER_WAIT_TIMEOUT"))
         assertTrue(dockerScript.contains("-p 127.0.0.1:8191:8191"))
         assertTrue(dockerScript.contains("ghcr.io/flaresolverr/flaresolverr:latest"))
+        assertTrue(dockerScript.contains("ProxyHandler({})"))
+        assertTrue(dockerScript.contains("--noproxy '*'"))
+        assertTrue(dockerScript.contains("DOCKER_CMD inspect -f"))
+        assertTrue(dockerScript.contains("exit 12"))
+        assertTrue(dockerScript.contains("exit 13"))
         assertFalse(dockerScript.contains("0.0.0.0:8191"))
         assertFalse(dockerScript.contains("-p 8191:8191"))
 
         val uninstallScript = RemoteRestockDaemonScriptBuilder.buildUninstallAndWipeScript()
+        assertTrue(uninstallScript.contains("DBUS_SESSION_BUS_ADDRESS"))
         assertTrue(uninstallScript.contains("grep -v 'anode-restock-watchdog'"))
         assertTrue(uninstallScript.contains("*anode_restockd.py*"))
         assertTrue(uninstallScript.contains("rm -rf"))
@@ -611,6 +624,15 @@ class RemoteRestockDaemonScriptBuilderTest {
         assertTrue(parsedProbe!!.python3Available)
         assertEquals("3.11.8", parsedProbe.pythonVersion)
         assertEquals(1024L, parsedProbe.totalMemoryMb)
+
+        // Pull status parses server_now_ms accurately for hung-daemon detection
+        val parsedPull = RemoteRestockDaemonScriptBuilder.parsePullStatusOutput(
+            "__ANODE_RESTOCK_PULL__|running=1|keep_alive=SYSTEMD_SYSTEM|fs_local=1|script_ver=4|server_now_ms=1760000900000\n",
+        )
+        assertNotNull(parsedPull)
+        assertTrue(parsedPull!!.daemonRunning)
+        assertEquals(4, parsedPull.installedScriptVersion)
+        assertEquals(1_760_000_900_000L, parsedPull.serverNowEpochMillis)
     }
 
     @Test
@@ -622,12 +644,17 @@ class RemoteRestockDaemonScriptBuilderTest {
         )
         assertTrue(installScript.contains("""kill -0 "${'$'}_pid""""))
         assertTrue(installScript.contains("""kill -KILL "${'$'}_pid""""))
+        assertTrue(installScript.contains("DBUS_SESSION_BUS_ADDRESS"))
+        assertTrue(installScript.contains("/var/lib/systemd/linger/"))
+        assertTrue(installScript.contains("exit 12"))
 
         val upgradeReloadScript = RemoteRestockDaemonScriptBuilder.buildPromoteConfigAndReloadScript(
             promoteScriptTmp = true,
         )
         assertTrue(upgradeReloadScript.contains("""kill -0 "${'$'}_pid""""))
         assertTrue(upgradeReloadScript.contains("""kill -KILL "${'$'}_pid""""))
+        assertTrue(upgradeReloadScript.contains("""[ -f "${'$'}BASE/${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}" ] || { echo "missing ${RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME}" >&2; exit 2; }"""))
+        assertTrue(upgradeReloadScript.contains("exit 13"))
 
         val testPushCmd = RemoteRestockDaemonScriptBuilder.buildTestPushCommand(
             promoteScriptTmp = false,
@@ -914,9 +941,9 @@ class RemoteRestockDaemonScriptBuilderTest {
             val latestSource = RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript()
             stagedScript.writeText(latestSource, StandardCharsets.UTF_8)
 
-            // Verify version is bumped to 2
-            assertEquals(2, RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION)
-            assertTrue(latestSource.contains("SCRIPT_VERSION = 2"))
+            // Verify version is bumped to 4
+            assertEquals(4, RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION)
+            assertTrue(latestSource.contains("SCRIPT_VERSION = 4"))
 
             // Unsafe stagedScriptTmpName must be rejected
             val badNameRejected = runCatching {
@@ -950,7 +977,7 @@ class RemoteRestockDaemonScriptBuilderTest {
             assertEquals("Probe promote failed: $out", 0, proc.exitValue())
 
             assertFalse(stagedScript.exists())
-            assertTrue(liveScript.readText(StandardCharsets.UTF_8).contains("SCRIPT_VERSION = 2"))
+            assertTrue(liveScript.readText(StandardCharsets.UTF_8).contains("SCRIPT_VERSION = 4"))
             runCatching {
                 val perms = Files.getPosixFilePermissions(liveScript.toPath())
                 assertEquals("rw-------", PosixFilePermissions.toString(perms))
@@ -972,6 +999,428 @@ class RemoteRestockDaemonScriptBuilderTest {
         } finally {
             fakeHome.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `live python daemon parses FlareSolverr HTTP 500 JSON errors, bypasses loopback proxy, and handles WHMCS friendly OOS redirects cleanly`() {
+        assumePython3Available()
+
+        val cfChallengeHtml = """
+            <html><head><title>Just a moment...</title></head>
+            <body><div id="challenge-running">Checking if the site connection is secure</div>
+            <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>
+        """.trimIndent()
+        val greenCloudFriendlyOosHtml = """
+            <!doctype html>
+            <html>
+            <head><title>Shopping Cart - GreenCloud</title></head>
+            <body>
+              <header><nav><a href="/billing/store/10gbps-windows-vps">10Gbps Windows VPS</a></nav></header>
+              <div id="order-standard_cart">
+                <h1>Shopping Cart</h1>
+                <h1 class="font-size-36">Oops, there's a problem...</h1>
+                <div class="alert alert-danger error-heading">Out of Stock</div>
+                <p>We are currently out of stock on this item so orders for it have been suspended until more stock is available.</p>
+                <a href="javascript:history.go(-1)" class="btn btn-default">Go back &amp; try again</a>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+        val catalogRedirectHtml = """
+            <html><head><title>Shopping Cart - GreenCloud</title></head>
+            <body>
+              <div id="products">
+                <div class="product"><a href="/billing/store/budget-kvm-sale/p1" class="btn btn-order-now">Order Now</a></div>
+                <div class="product"><a href="/billing/store/budget-kvm-sale/p2" class="btn btn-order-now">Order Now</a></div>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        var flareStatusCode = 500
+        var flareResponseBody = """{"status":"error","message":"Error: Error solving the challenge. Timeout after 60.0 seconds.","version":"3.5.2"}"""
+
+        server.createContext("/billing/aff.php") { ex ->
+            ex.responseHeaders.add("cf-mitigated", "challenge")
+            respondText(ex, 403, cfChallengeHtml, "text/html; charset=utf-8")
+        }
+        server.createContext("/billing/catalog-aff.php") { ex ->
+            ex.responseHeaders.add("Location", "/billing/store/budget-kvm-sale")
+            respondText(ex, 302, "", "text/html; charset=utf-8")
+        }
+        server.createContext("/billing/store/budget-kvm-sale") { ex ->
+            respondText(ex, 200, catalogRedirectHtml, "text/html; charset=utf-8")
+        }
+        server.createContext("/v1") { ex ->
+            ex.requestBody.readBytes()
+            respondText(ex, flareStatusCode, flareResponseBody, "application/json")
+        }
+
+        fun probeWithEnv(targetUrl: String, extraEnv: Map<String, String> = emptyMap()): Map<String, String?> {
+            val payloadJson = """
+                {
+                  "rawUrl": "$targetUrl",
+                  "customInStockKeyword": "",
+                  "customOutOfStockKeyword": "",
+                  "flareSolverr": {"enabled": true, "baseUrl": "$baseUrl", "maxTimeoutMillis": 30000}
+                }
+            """.trimIndent()
+            val b64 = Base64.getEncoder().encodeToString(payloadJson.toByteArray(StandardCharsets.UTF_8))
+            val proc = ProcessBuilder(
+                "python3",
+                scriptFile.absolutePath,
+                "--dir",
+                tempDir.absolutePath,
+                "--probe-url",
+                b64,
+            ).apply {
+                environment().putAll(extraEnv)
+                redirectErrorStream(true)
+            }.start()
+            val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertTrue("python probe timed out: $out", proc.waitFor(20, TimeUnit.SECONDS))
+            assertEquals("python probe failed: $out", 0, proc.exitValue())
+            val obj = json.parseToJsonElement(out.trim()).jsonObject
+            return obj.mapValues { (_, v) ->
+                runCatching { v.jsonPrimitive.content }.getOrNull()?.takeUnless { it == "null" }
+            }
+        }
+
+        // 1. FlareSolverr HTTP 500 JSON timeout -> clear Chinese timeout diagnostic + transient=true (NOT generic HTTP 500!)
+        val timeoutRes = probeWithEnv("$baseUrl/billing/aff.php?pid=1563")
+        assertEquals("CHECK_ERROR", timeoutRes["stockStatus"])
+        assertEquals("true", timeoutRes["isTransientNetworkError"])
+        assertTrue("Expected timeout diagnostic, got: ${timeoutRes["errorMessage"]}", timeoutRes["errorMessage"].orEmpty().contains("解盾超时"))
+        assertTrue(timeoutRes["errorMessage"].orEmpty().contains("Timeout after 60.0 seconds."))
+
+        // 2. FlareSolverr HTTP 500 IP blocked -> clear Chinese IP-blocked diagnostic + transient=false
+        flareStatusCode = 500
+        flareResponseBody = """{"status":"error","message":"Error: Error solving the challenge. Cloudflare has blocked this request. Probably your IP is banned for this site."}"""
+        val ipBlockedRes = probeWithEnv("$baseUrl/billing/aff.php?pid=1563")
+        assertEquals("CHECK_ERROR", ipBlockedRes["stockStatus"])
+        assertEquals("false", ipBlockedRes["isTransientNetworkError"])
+        assertTrue(ipBlockedRes["errorMessage"].orEmpty().contains("出口 IP 被 Cloudflare 拦截"))
+
+        // 3. FlareSolverr HTTP 500 Chromium crash -> clear browser crash diagnostic + transient=true
+        flareStatusCode = 500
+        flareResponseBody = """{"status":"error","message":"Error: Error solving the challenge. Message: unknown error: session deleted because of page crash"}"""
+        val crashRes = probeWithEnv("$baseUrl/billing/aff.php?pid=1563")
+        assertEquals("CHECK_ERROR", crashRes["stockStatus"])
+        assertEquals("true", crashRes["isTransientNetworkError"])
+        assertTrue(crashRes["errorMessage"].orEmpty().contains("浏览器崩溃或内存不足"))
+
+        // 4. FlareSolverr succeeds and resolves to WHMCS friendly product OOS page (must be OUT_OF_STOCK, NOT catalog error / NOT "£10")
+        flareStatusCode = 200
+        flareResponseBody = buildString {
+            append("""{"status":"ok","message":"Challenge solved!","solution":{""")
+            append(""""url":"$baseUrl/billing/store/storage-kvm-sale/jp10gbpsstorage-05tb-iij","status":200,"userAgent":"Mozilla/5.0","response":""")
+            append(json.encodeToString(greenCloudFriendlyOosHtml))
+            append("}}")
+        }
+        val solvedFriendlyOos = probeWithEnv("$baseUrl/billing/aff.php?pid=1563")
+        assertEquals("OUT_OF_STOCK", solvedFriendlyOos["stockStatus"])
+        assertEquals("true", solvedFriendlyOos["usedFlareSolverr"])
+        assertEquals("", solvedFriendlyOos["detectedPriceHint"])
+        assertNull(solvedFriendlyOos["errorMessage"])
+
+        // 4b. Loopback FlareSolverr call bypasses system http_proxy / HTTP_PROXY env vars
+        val cachedState = """{"scriptVersion":3,"_cfProtectedHosts":{"127.0.0.1":${System.currentTimeMillis()}},"watches":{}}"""
+        File(tempDir, "state.json").writeText(cachedState, StandardCharsets.UTF_8)
+        val proxyCfg = RemoteDaemonConfigDto(
+            serverAlias = "Proxy-Bypass-VPS",
+            flareSolverr = RemoteFlareSolverrDto(enabled = true, baseUrl = baseUrl, maxTimeoutMillis = 30_000),
+            watches = listOf(
+                RemoteWatchRuleDto(
+                    id = "w-proxy-bypass",
+                    title = "GreenCloud JP",
+                    rawUrl = "$baseUrl/billing/aff.php?pid=1563",
+                    resolvedOrderUrl = "$baseUrl/billing/aff.php?pid=1563",
+                    panelType = MerchantPanelType.WHMCS,
+                    pollIntervalSeconds = 60,
+                    isEnabled = true,
+                ),
+            ),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(proxyCfg), StandardCharsets.UTF_8)
+        val proxyProc = ProcessBuilder(
+            "python3",
+            scriptFile.absolutePath,
+            "--dir",
+            tempDir.absolutePath,
+            "--once",
+        ).apply {
+            environment()["http_proxy"] = "http://127.0.0.1:1"
+            environment()["HTTP_PROXY"] = "http://127.0.0.1:1"
+            redirectErrorStream(true)
+        }.start()
+        val proxyOut = proxyProc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+        assertTrue("proxy bypass --once timed out: $proxyOut", proxyProc.waitFor(20, TimeUnit.SECONDS))
+        assertEquals("proxy bypass --once failed: $proxyOut", 0, proxyProc.exitValue())
+        val proxyState = json.decodeFromString<RemoteDaemonStateDto>(File(tempDir, "state.json").readText())
+        assertEquals(RestockStockStatus.OUT_OF_STOCK, proxyState.watches["w-proxy-bypass"]?.stockStatus)
+        assertNull(proxyState.watches["w-proxy-bypass"]?.lastErrorMessage)
+
+        // 5. WHMCS redirect to 1-segment category catalog page `/billing/store/budget-kvm-sale` is still blocked as CHECK_ERROR
+        val catalogRes = probeWithEnv("$baseUrl/billing/catalog-aff.php?pid=999")
+        assertEquals("CHECK_ERROR", catalogRes["stockStatus"])
+        assertTrue(catalogRes["errorMessage"].orEmpty().contains("目录页"))
+    }
+
+    @Test
+    fun `live python v4 enforces 8 parity rules HTTP 308 CookieJar IRI secret redaction push retries and edit-reset`() {
+        assumePython3Available()
+
+        val tgCalls = AtomicInteger(0)
+        val tgHadMarkupFirst = java.util.concurrent.atomic.AtomicBoolean(false)
+        val tgHadMarkupSecond = java.util.concurrent.atomic.AtomicBoolean(true)
+        val whCalls = AtomicInteger(0)
+
+        server.createContext("/p-10-avail") { ex ->
+            respondText(ex, 200, "<html><body><main><div>10 available</div><p>仅10 USD/月</p></main></body></html>", "text/html; charset=utf-8")
+        }
+        server.createContext("/p-inline-span-qty") { ex ->
+            respondText(
+                ex,
+                200,
+                """<html><body><main><span class="product-title">BWH Plan</span><span class="qty">10 Available</span></main></body></html>""",
+                "text/html; charset=utf-8",
+            )
+        }
+        server.createContext("/p-1000-avail") { ex ->
+            respondText(ex, 200, "<html><body><main><div>1,000 available</div><div class='price'>$1,299.00/yr</div></main></body></html>", "text/html; charset=utf-8")
+        }
+        server.createContext("/p-not-in-stock") { ex ->
+            respondText(ex, 200, "<html><body><main><p>Currently not in stock</p></main></body></html>", "text/html; charset=utf-8")
+        }
+        server.createContext("/p-no-cn") { ex ->
+            respondText(ex, 200, "<html><body><main><p>没有货，暂无现货</p></main></body></html>", "text/html; charset=utf-8")
+        }
+        server.createContext("/p-hidden-select") { ex ->
+            val html = """
+                <html><body><main>
+                  <div style="display: none">Out of stock</div>
+                  <div class="price"><span class="price__badge-sold-out">Sold out</span><span>$9.99/mo</span></div>
+                  <form id="frmConfigureProduct" action="cart.php?a=confproduct">
+                    <select name="configoption[1]"><option>Tokyo (In Stock)<option>LA (Out of Stock)</select>
+                    <select name="billingcycle"><option selected>Monthly - $9.99</option></select>
+                    <button id="btnCompleteProductConfig" type="submit">Continue</button>
+                  </form>
+                  <section class="related products"><div>Other Plan - Sold Out</div></section>
+                </main></body></html>
+            """.trimIndent()
+            respondText(ex, 200, html, "text/html; charset=utf-8")
+        }
+        server.createContext("/p-qty-1") { ex ->
+            respondText(ex, 200, "<html><body><main><p>Quantity: 1</p></main></body></html>", "text/html; charset=utf-8")
+        }
+        server.createContext("/p-back-in-stock-cta") { ex ->
+            respondText(
+                ex,
+                200,
+                "<html><body><main><h1>Back in stock!</h1><p>Previously waitlist only, now available!</p><a class='btn' href='/checkout'>Order Now</a></main></body></html>",
+                "text/html; charset=utf-8",
+            )
+        }
+        server.createContext("/p-notify-back-in-stock") { ex ->
+            respondText(
+                ex,
+                200,
+                "<html><body><main><p>Notify me when back in stock</p></main></body></html>",
+                "text/html; charset=utf-8",
+            )
+        }
+        server.createContext("/p-select-with-cta") { ex ->
+            val html = """
+                <html><body><main>
+                  <h1>Tokyo KVM</h1>
+                  <select name="region">
+                    <option value="tyo">Tokyo (In Stock)</option>
+                    <option value="lax">Los Angeles (Out of Stock)</option>
+                  </select>
+                  <a class="btn btn-primary" href="/order/tyo">Order Now</a>
+                </main></body></html>
+            """.trimIndent()
+            respondText(ex, 200, html, "text/html; charset=utf-8")
+        }
+        server.createContext("/whmcs-home-redir") { ex ->
+            ex.responseHeaders.set("Location", "/index.php")
+            ex.sendResponseHeaders(302, -1)
+            ex.close()
+        }
+        server.createContext("/index.php") { ex ->
+            respondText(
+                ex,
+                200,
+                "<html><body><main><h1>Welcome to Host</h1><a class='btn' href='/cart.php'>Order Now</a></main></body></html>",
+                "text/html; charset=utf-8",
+            )
+        }
+        server.createContext("/p-308") { ex ->
+            ex.responseHeaders.set("Location", "/p-10-avail")
+            ex.sendResponseHeaders(308, -1)
+            ex.close()
+        }
+        server.createContext("/cart.php") { ex ->
+            val q = ex.requestURI.rawQuery.orEmpty()
+            if (q.contains("a=add")) {
+                ex.responseHeaders.set("Set-Cookie", "WHMCSsess=tok42; Path=/")
+                ex.responseHeaders.set("Location", "/cart.php?a=confproduct&i=0")
+                ex.sendResponseHeaders(302, -1)
+                ex.close()
+            } else {
+                val cookie = ex.requestHeaders.getFirst("Cookie").orEmpty()
+                val body = if (cookie.contains("WHMCSsess=tok42")) {
+                    """<html><body><div id="order-standard_cart"><form id="frmConfigureProduct" action="cart.php?a=confproduct"><select name="billingcycle"><option>$19.99/yr</option></select><button id="btnCompleteProductConfig" type="submit">Continue</button></form></div></body></html>"""
+                } else {
+                    """<html><body><p>Your Shopping Cart is Empty</p></body></html>"""
+                }
+                respondText(ex, 200, body, "text/html; charset=utf-8")
+            }
+        }
+        val cnVpsHandler: (HttpExchange) -> Unit = { ex ->
+            respondText(ex, 200, "<html><body><main><h1>CN VPS</h1><button>Order Now</button></main></body></html>", "text/html; charset=utf-8")
+        }
+        server.createContext("/产品/vps", cnVpsHandler)
+        server.createContext("/%E4%BA%A7%E5%93%81/vps", cnVpsHandler)
+        server.createContext("/tg/bot123456:SECRET_TG_TOKEN_XYZ/sendMessage") { ex ->
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            val call = tgCalls.incrementAndGet()
+            if (call == 1) {
+                tgHadMarkupFirst.set(body.contains("reply_markup"))
+                respondText(ex, 400, """{"ok":false,"description":"Bad Request: BUTTON_URL_INVALID"}""", "application/json")
+            } else {
+                tgHadMarkupSecond.set(body.contains("reply_markup"))
+                respondText(ex, 200, """{"ok":true}""", "application/json")
+            }
+        }
+        server.createContext("/wh-retry") { ex ->
+            if (whCalls.incrementAndGet() == 1) {
+                respondText(ex, 503, "busy", "text/plain")
+            } else {
+                respondText(ex, 200, """{"ok":true}""", "application/json")
+            }
+        }
+        server.createContext("/wh-leak-test") { ex ->
+            respondText(ex, 401, "rejected secret MY_WEBHOOK_SECRET_999", "text/plain")
+        }
+
+        fun probe(targetUrl: String): Map<String, String?> {
+            val payloadJson = """{"rawUrl":"$targetUrl","customInStockKeyword":"","customOutOfStockKeyword":"","flareSolverr":{"enabled":false,"baseUrl":"","maxTimeoutMillis":30000}}"""
+            val b64 = Base64.getEncoder().encodeToString(payloadJson.toByteArray(StandardCharsets.UTF_8))
+            val (rc, out) = runPythonDaemon("--probe-url", b64)
+            assertEquals("--probe-url failed for $targetUrl: $out", 0, rc)
+            return json.parseToJsonElement(out.trim()).jsonObject.mapValues { (_, v) ->
+                runCatching { v.jsonPrimitive.content }.getOrNull()?.takeUnless { it == "null" }
+            }
+        }
+
+        val r10 = probe("$baseUrl/p-10-avail")
+        assertEquals("IN_STOCK", r10["stockStatus"])
+        assertEquals("$10/月", r10["detectedPriceHint"])
+        assertEquals("IN_STOCK", probe("$baseUrl/p-inline-span-qty")["stockStatus"])
+
+        val r1000 = probe("$baseUrl/p-1000-avail")
+        assertEquals("IN_STOCK", r1000["stockStatus"])
+        assertEquals("$1,299.00/年", r1000["detectedPriceHint"])
+
+        assertEquals("OUT_OF_STOCK", probe("$baseUrl/p-not-in-stock")["stockStatus"])
+        assertEquals("OUT_OF_STOCK", probe("$baseUrl/p-no-cn")["stockStatus"])
+        assertEquals("IN_STOCK", probe("$baseUrl/p-hidden-select")["stockStatus"])
+        assertEquals("UNKNOWN", probe("$baseUrl/p-qty-1")["stockStatus"])
+        assertEquals("IN_STOCK", probe("$baseUrl/p-back-in-stock-cta")["stockStatus"])
+        assertEquals("OUT_OF_STOCK", probe("$baseUrl/p-notify-back-in-stock")["stockStatus"])
+        assertEquals("IN_STOCK", probe("$baseUrl/p-select-with-cta")["stockStatus"])
+        val whmcsHomeRedir = probe("$baseUrl/whmcs-home-redir?cart.php&pid=99")
+        assertEquals("CHECK_ERROR", whmcsHomeRedir["stockStatus"])
+        assertTrue(whmcsHomeRedir["errorMessage"].orEmpty().contains("目录页"))
+        assertEquals("IN_STOCK", probe("$baseUrl/p-308")["stockStatus"])
+        assertEquals("IN_STOCK", probe("$baseUrl/cart.php?a=add&pid=42")["stockStatus"])
+        assertEquals("IN_STOCK", probe("$baseUrl/产品/vps")["stockStatus"])
+
+        // Telegram 400 BUTTON_URL_INVALID fallback + Webhook 503 retry succeed in --test-push
+        val retryCfg = RemoteDaemonConfigDto(
+            serverAlias = "Retry-Test",
+            pushChannels = RemotePushChannelsDto(
+                telegram = RemoteTelegramPushDto(
+                    enabled = true,
+                    botToken = "123456:SECRET_TG_TOKEN_XYZ",
+                    chatId = "777",
+                    apiBaseUrl = "$baseUrl/tg",
+                ),
+                webhook = RemoteWebhookPushDto(
+                    enabled = true,
+                    url = "$baseUrl/wh-retry",
+                ),
+            ),
+            watches = emptyList(),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(retryCfg), StandardCharsets.UTF_8)
+        val testPushProc = ProcessBuilder(
+            "python3", scriptFile.absolutePath, "--dir", tempDir.absolutePath, "--test-push",
+        ).apply {
+            environment()["ANODE_PUSH_RETRY_BASE_SEC"] = "0.02"
+            redirectErrorStream(true)
+        }.start()
+        val testPushOut = testPushProc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+        assertTrue(testPushProc.waitFor(15, TimeUnit.SECONDS))
+        assertEquals("Expected retry test-push to succeed: $testPushOut", 0, testPushProc.exitValue())
+        assertEquals(2, tgCalls.get())
+        assertTrue(tgHadMarkupFirst.get())
+        assertFalse(tgHadMarkupSecond.get())
+        assertEquals(2, whCalls.get())
+
+        // Secret redaction in --test-push failure output
+        val leakCfg = RemoteDaemonConfigDto(
+            serverAlias = "Redact-Test",
+            pushChannels = RemotePushChannelsDto(
+                webhook = RemoteWebhookPushDto(
+                    enabled = true,
+                    url = "$baseUrl/wh-leak-test",
+                    secretValue = "MY_WEBHOOK_SECRET_999",
+                ),
+            ),
+            watches = emptyList(),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(leakCfg), StandardCharsets.UTF_8)
+        val (leakRc, leakOut) = runPythonDaemon("--test-push")
+        assertEquals(1, leakRc)
+        assertFalse("Secret must be redacted from test-push output: $leakOut", leakOut.contains("MY_WEBHOOK_SECRET_999"))
+        assertTrue("Expected [REDACTED] marker in output: $leakOut", leakOut.contains("[REDACTED]"))
+
+        // Edit-reset: changing rawUrl resets armed OOS state so watch doesn't false-alert on a new product
+        val w1OosCfg = RemoteDaemonConfigDto(
+            serverAlias = "EditReset-Test",
+            watches = listOf(
+                RemoteWatchRuleDto(
+                    id = "w-edit",
+                    title = "",
+                    rawUrl = "$baseUrl/p-not-in-stock",
+                    resolvedOrderUrl = "$baseUrl/p-not-in-stock",
+                    pollIntervalSeconds = 60,
+                    isEnabled = true,
+                ),
+            ),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(w1OosCfg), StandardCharsets.UTF_8)
+        assertEquals(0, runPythonDaemon("--once").first)
+        val armedState = json.decodeFromString<RemoteDaemonStateDto>(File(tempDir, "state.json").readText())
+        assertTrue(armedState.watches["w-edit"]!!.alertWaveArmed)
+
+        // Now change rawUrl to an IN_STOCK endpoint -> edit-reset disarms before checking, so NO wave event fires
+        val w1EditedCfg = w1OosCfg.copy(
+            watches = listOf(
+                w1OosCfg.watches.first().copy(
+                    rawUrl = "$baseUrl/p-1000-avail",
+                    resolvedOrderUrl = "$baseUrl/p-1000-avail",
+                ),
+            ),
+        )
+        File(tempDir, "config.json").writeText(json.encodeToString(w1EditedCfg), StandardCharsets.UTF_8)
+        assertEquals(0, runPythonDaemon("--once").first)
+        val editedState = json.decodeFromString<RemoteDaemonStateDto>(File(tempDir, "state.json").readText())
+        val editedWatch = editedState.watches["w-edit"]!!
+        assertEquals(RestockStockStatus.IN_STOCK, editedWatch.stockStatus)
+        assertEquals("$1,299.00/年", editedWatch.detectedPriceHint)
+        assertFalse(File(tempDir, "events.jsonl").exists())
     }
 
     private fun respondText(exchange: HttpExchange, code: Int, body: String, contentType: String) {

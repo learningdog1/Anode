@@ -21,6 +21,8 @@ object MerchantLinkDetector {
         option = RegexOption.IGNORE_CASE,
     )
 
+    private val NON_HTTP_SCHEME_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*:(?://|(?!\d))""")
+
     private val TRAILING_PUNCTUATION = charArrayOf('.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '，', '。', '；')
 
     private val EXCLUDED_HOST_SUFFIXES = setOf(
@@ -368,8 +370,13 @@ object MerchantLinkDetector {
         if (url.startsWith("/jump?", ignoreCase = true)) {
             return "https://www.nodeseek.com$url"
         }
+        // Reject explicit non-http(s) schemes (ftp://, javascript:, file://, data:, etc.)
+        // and whitespace/control characters so downstream validation rejects them cleanly.
+        if (NON_HTTP_SCHEME_REGEX.containsMatchIn(url) || url.any { it.isWhitespace() || it.code < 0x20 }) {
+            return url
+        }
         // Handle bare domains pasted by user like "my.racknerd.com/cart.php?a=add&pid=1"
-        if (url.contains('.') && !url.contains(' ')) {
+        if (url.contains('.')) {
             return "https://$url"
         }
         return url

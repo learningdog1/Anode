@@ -194,6 +194,10 @@ class RestockMonitorViewModelCloudHostingTest {
                 keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
             ),
         )
+        var envProbeByServer: MutableMap<String, Result<RemoteEnvProbeResult>> = mutableMapOf()
+        var deployResultOverride: Result<RemoteEnvProbeResult>? = null
+        var migrateResultOverride: Result<RemoteEnvProbeResult>? = null
+        var loopbackDeployResult: Result<Unit> = Result.success(Unit)
         var pullResult: Result<RemotePullResult> = Result.success(
             RemotePullResult(
                 daemonRunning = true,
@@ -212,7 +216,7 @@ class RestockMonitorViewModelCloudHostingTest {
         var pushResult: Result<Unit> = Result.success(Unit)
 
         override suspend fun probeEnvironment(serverId: String): Result<RemoteEnvProbeResult> =
-            envProbeResult
+            envProbeByServer[serverId] ?: envProbeResult
 
         override suspend fun deployOrUpgradeDaemon(
             serverId: String,
@@ -220,12 +224,12 @@ class RestockMonitorViewModelCloudHostingTest {
             initialState: RemoteDaemonStateDto?,
         ): Result<RemoteEnvProbeResult> {
             deployCalls += serverId to config
-            return envProbeResult
+            return deployResultOverride ?: envProbeByServer[serverId] ?: envProbeResult
         }
 
         override suspend fun deployLoopbackFlareSolverr(serverId: String): Result<Unit> {
             loopbackDeployCalls += serverId
-            return Result.success(Unit)
+            return loopbackDeployResult
         }
 
         override suspend fun pushConfigAndReload(
@@ -278,7 +282,7 @@ class RestockMonitorViewModelCloudHostingTest {
             config: RemoteDaemonConfigDto,
         ): Result<RemoteEnvProbeResult> {
             migrateCalls += Triple(fromServerId, toServerId, config)
-            return envProbeResult
+            return migrateResultOverride ?: envProbeByServer[toServerId] ?: envProbeResult
         }
     }
 
@@ -877,6 +881,287 @@ class RestockMonitorViewModelCloudHostingTest {
                 .first { it.id == "srv-direct-only" }
             assertEquals(SshConnectionMode.DIRECT_SSH, directOnlyAfter.resolvedRemoteExecutionMode)
 
+            wizardJob.cancel()
+        }
+
+    @Test
+    fun `migrateCloudHost validates wizard edits, sends isolated credentials instead of global secrets, and does not persist override on SSH failure`() =
+        runTest(testDispatcher) {
+            val h = createHarness(this)
+            val wizardJob = backgroundScope.launch { h.viewModel.wizardUiState.collect {} }
+            advanceUntilIdle()
+
+            // Initial deploy on srv-hk using global Telegram bot
+            h.coordinator.deployAndEnable(
+                serverId = "srv-hk",
+                flareSolverrMode = CloudFlareSolverrMode.DISABLED,
+                heartbeatDigestMode = CloudHeartbeatDigestMode.OFF,
+                pushCredentialUploadConsented = true,
+            ).getOrThrow()
+            advanceUntilIdle()
+
+            // Open wizard, enable isolated override with INCOMPLETE draft -> migration must be blocked locally
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            h.viewModel.setWizardUseIsolatedPushOverride(true)
+            h.viewModel.updateWizardIsolatedPushDraft(
+                RemotePushOverrideDraft(
+                    telegramEnabled = true,
+                    telegramBotToken = "55555:AA_INCOMPLETE",
+                    telegramChatId = "",
+                ),
+            )
+            h.viewModel.migrateCloudHost("srv-jp")
+            advanceUntilIdle()
+            assertEquals(0, h.gateway.migrateCalls.size)
+            assertNotNull(h.viewModel.wizardUiState.value.operationError)
+            assertEquals("", h.overrideStore.ensureLoaded().telegram.botToken)
+
+            // Complete valid isolated draft + update FlareSolverr & heartbeat, but simulate SSH failure:
+            // remotePushOverrideStore must NOT be mutated when migration fails!
+            h.viewModel.updateWizardIsolatedPushDraft(
+                RemotePushOverrideDraft(
+                    telegramEnabled = true,
+                    telegramBotToken = "77777:AA_ISOLATED_NAT_BOT",
+                    telegramChatId = "-100999888",
+                ),
+            )
+            h.viewModel.setWizardFlareSolverrMode(RemoteFlareSolverrMode.EXTERNAL_URL)
+            h.viewModel.setWizardExternalFlareSolverrUrl("http://10.0.0.5:8191")
+            h.viewModel.setWizardHeartbeatSchedule(RemoteHeartbeatSchedule.WEEKLY)
+            h.gateway.migrateResultOverride = Result.failure(IOException("Target VPS SSH timeout"))
+
+            h.viewModel.migrateCloudHost("srv-jp")
+            advanceUntilIdle()
+            assertEquals(1, h.gateway.migrateCalls.size)
+            // Crucial P0 check: payload sent to srv-jp used the ISOLATED bot token, NEVER the global bot!
+            val failedAttemptCfg = h.gateway.migrateCalls.single().third
+            assertEquals("77777:AA_ISOLATED_NAT_BOT", failedAttemptCfg.pushChannels.telegram.botToken)
+            assertEquals("http://10.0.0.5:8191", failedAttemptCfg.flareSolverr.baseUrl)
+            assertEquals(RemoteHeartbeatDigestMode.WEEKLY, failedAttemptCfg.heartbeatMode)
+            // Failed SSH did NOT persist override store
+            assertEquals("", h.overrideStore.ensureLoaded().telegram.botToken)
+
+            // Retry with SSH succeeding -> override store is persisted and settings updated
+            h.gateway.migrateResultOverride = null
+            h.viewModel.migrateCloudHost("srv-jp")
+            advanceUntilIdle()
+            assertEquals(2, h.gateway.migrateCalls.size)
+            assertEquals("77777:AA_ISOLATED_NAT_BOT", h.overrideStore.ensureLoaded().telegram.botToken)
+            val savedCloud = h.repository.getSettingsSnapshot().cloudHost
+            assertEquals("srv-jp", savedCloud.hostedServerId)
+            assertTrue(savedCloud.usePushChannelOverride)
+            assertEquals(CloudFlareSolverrMode.CUSTOM_URL, savedCloud.flareSolverrMode)
+            assertEquals(CloudHeartbeatDigestMode.WEEKLY, savedCloud.heartbeatDigestMode)
+
+            wizardJob.cancel()
+        }
+
+    @Test
+    fun `probing another server does not contaminate hosted server probe across wizard reopen`() =
+        runTest(testDispatcher) {
+            val h = createHarness(this)
+            val wizardJob = backgroundScope.launch { h.viewModel.wizardUiState.collect {} }
+            advanceUntilIdle()
+
+            h.gateway.envProbeByServer["srv-hk"] = Result.success(
+                RemoteEnvProbeResult(
+                    python3Available = true,
+                    pythonVersion = "3.11.4",
+                    isRoot = true,
+                    hasSystemd = true,
+                    hasDocker = true,
+                    dockerDaemonReady = true,
+                    totalMemoryMb = 4096L,
+                    availableMemoryMb = 3000L,
+                    localFlareSolverrReachable = true,
+                    installedScriptVersion = 4,
+                    isDaemonRunning = true,
+                    keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                ),
+            )
+            h.gateway.envProbeByServer["srv-jp"] = Result.success(
+                RemoteEnvProbeResult(
+                    python3Available = false,
+                    pythonVersion = "",
+                    isRoot = false,
+                    hasSystemd = false,
+                    hasCrontab = false,
+                    hasDocker = false,
+                    dockerDaemonReady = false,
+                    totalMemoryMb = 512L,
+                    availableMemoryMb = 200L,
+                    localFlareSolverrReachable = false,
+                    isDaemonRunning = false,
+                    keepAliveMode = RemoteKeepAliveMode.NONE,
+                ),
+            )
+
+            // Deploy on srv-hk (4GB RAM, Python 3, Docker, FlareSolverr running)
+            h.coordinator.deployAndEnable(
+                serverId = "srv-hk",
+                flareSolverrMode = CloudFlareSolverrMode.LOOPBACK_127_0_0_1,
+                pushCredentialUploadConsented = true,
+            ).getOrThrow()
+            advanceUntilIdle()
+
+            // Open wizard, probe srv-hk, then select & probe srv-jp (512MB RAM, no Python 3)
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            h.viewModel.probeSelectedCloudServer()
+            advanceUntilIdle()
+            assertEquals(4096, h.viewModel.wizardUiState.value.envProbe?.totalMemoryMb)
+            assertTrue(h.viewModel.wizardUiState.value.envProbe?.daemonRunning == true)
+            assertEquals(4, h.viewModel.wizardUiState.value.envProbe?.installedScriptVersion)
+
+            h.viewModel.selectCloudServer("srv-jp")
+            advanceUntilIdle()
+            assertTrue(h.viewModel.wizardUiState.value.isSwitchingHost)
+            h.viewModel.probeSelectedCloudServer()
+            advanceUntilIdle()
+            assertEquals(512, h.viewModel.wizardUiState.value.envProbe?.totalMemoryMb)
+            assertFalse(h.viewModel.wizardUiState.value.envProbe?.python3Available == true)
+
+            // Close and reopen wizard -> srv-hk is selected and MUST keep its 4096MB probe, NOT srv-jp's 512MB probe!
+            h.viewModel.dismissCloudWizard()
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            assertEquals("srv-hk", h.viewModel.wizardUiState.value.selectedServerId)
+            val hkProbe = requireNotNull(h.viewModel.wizardUiState.value.envProbe)
+            assertEquals(4096, hkProbe.totalMemoryMb)
+            assertTrue(hkProbe.python3Available)
+            assertTrue(hkProbe.loopbackFlareSolverrRunning)
+
+            wizardJob.cancel()
+        }
+
+    @Test
+    fun `deployLoopbackFlareSolverr before env probe marks verified, test push validates locally, and detour preserves draft`() =
+        runTest(testDispatcher) {
+            val h = createHarness(this)
+            val wizardJob = backgroundScope.launch { h.viewModel.wizardUiState.collect {} }
+            advanceUntilIdle()
+
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            // Deploy loopback FlareSolverr BEFORE running env probe
+            assertEquals(null, h.viewModel.wizardUiState.value.envProbe)
+            h.viewModel.deployLoopbackFlareSolverrFromWizard()
+            advanceUntilIdle()
+            assertTrue(h.viewModel.wizardUiState.value.isLoopbackFlareSolverrVerified)
+            assertTrue(h.viewModel.wizardUiState.value.isLoopbackFlareSolverrRunningEffective)
+            assertEquals(true, h.viewModel.wizardUiState.value.flareSolverrDeploySuccess)
+
+            // Invalid Thread ID in isolated override blocks test push locally (no gateway call)
+            h.viewModel.setWizardUseIsolatedPushOverride(true)
+            h.viewModel.updateWizardIsolatedPushDraft(
+                RemotePushOverrideDraft(
+                    telegramEnabled = true,
+                    telegramBotToken = "123:abc",
+                    telegramChatId = "456",
+                    telegramThreadId = "not-a-number",
+                ),
+            )
+            h.viewModel.sendRemoteTestPushFromWizard()
+            advanceUntilIdle()
+            assertEquals(0, h.gateway.testPushCalls.size)
+            assertEquals(false, h.viewModel.wizardUiState.value.remoteTestPushSuccess)
+
+            // Detour to SSH vault / notification center preserves unsaved wizard inputs on reopen
+            h.viewModel.setWizardExternalFlareSolverrUrl("http://192.168.50.2:8191")
+            h.viewModel.dismissCloudWizardForDetour()
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            assertEquals("http://192.168.50.2:8191", h.viewModel.wizardUiState.value.externalFlareSolverrUrl)
+            assertTrue(h.viewModel.wizardUiState.value.useIsolatedPushOverride)
+
+            wizardJob.cancel()
+        }
+
+    @Test
+    fun `onScreenResumed throttles cloud pulls within 30s and pulls after throttle window`() =
+        runTest(testDispatcher) {
+            val h = createHarness(this)
+            advanceUntilIdle()
+
+            h.coordinator.deployAndEnable(
+                serverId = "srv-hk",
+                flareSolverrMode = CloudFlareSolverrMode.DISABLED,
+                pushCredentialUploadConsented = true,
+            ).getOrThrow()
+            advanceUntilIdle()
+
+            h.viewModel.onScreenEntered()
+            advanceUntilIdle()
+            assertEquals(1, h.gateway.pullCount)
+
+            // Resuming 10s later is throttled
+            fakeNowMillis += 10_000L
+            h.viewModel.onScreenResumed()
+            advanceUntilIdle()
+            assertEquals(1, h.gateway.pullCount)
+
+            // Resuming after 30s triggers a fresh pull
+            fakeNowMillis += 25_000L
+            h.viewModel.onScreenResumed()
+            advanceUntilIdle()
+            assertEquals(2, h.gateway.pullCount)
+        }
+
+    @Test
+    fun `migrateCloudHost and host-switch deploy surface warningSummary instead of claiming old host wiped`() =
+        runTest(testDispatcher) {
+            val h = createHarness(this)
+            val wizardJob = backgroundScope.launch { h.viewModel.wizardUiState.collect {} }
+            val snackbars = mutableListOf<String>()
+            val snackbarJob = backgroundScope.launch {
+                h.viewModel.snackbarMessages.collect { snackbars += it }
+            }
+            advanceUntilIdle()
+
+            // Initial deploy on srv-hk
+            h.coordinator.deployAndEnable(
+                serverId = "srv-hk",
+                flareSolverrMode = CloudFlareSolverrMode.DISABLED,
+                pushCredentialUploadConsented = true,
+            ).getOrThrow()
+            advanceUntilIdle()
+
+            val partialWipeWarning =
+                "新主机已部署运行，但旧主机清理失败（请手动停用旧主机守护进程）：Connection timed out"
+            h.gateway.migrateResultOverride = Result.success(
+                RemoteEnvProbeResult(
+                    python3Available = true,
+                    pythonVersion = "3.11.4",
+                    isRoot = true,
+                    hasSystemd = true,
+                    hasCrontab = true,
+                    totalMemoryMb = 2048L,
+                    availableMemoryMb = 1400L,
+                    isDaemonRunning = true,
+                    keepAliveMode = RemoteKeepAliveMode.SYSTEMD_SYSTEM,
+                    warningSummary = partialWipeWarning,
+                ),
+            )
+
+            // 1. Direct migrateCloudHost surfaces warningSummary (never claims old host wiped)
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            h.viewModel.migrateCloudHost("srv-jp")
+            advanceUntilIdle()
+            assertEquals(partialWipeWarning, snackbars.last())
+            assertFalse(snackbars.last().contains("旧主机凭据已清理"))
+
+            // 2. Host-switching via confirmDeployOrUpdateCloudHost (srv-jp -> srv-hk) also surfaces warningSummary
+            h.viewModel.openCloudWizard()
+            advanceUntilIdle()
+            h.viewModel.selectCloudServer("srv-hk")
+            h.viewModel.confirmDeployOrUpdateCloudHost()
+            advanceUntilIdle()
+            assertEquals(partialWipeWarning, snackbars.last())
+            assertFalse(snackbars.last().contains("旧主机凭据已清理"))
+
+            snackbarJob.cancel()
             wizardJob.cancel()
         }
 }

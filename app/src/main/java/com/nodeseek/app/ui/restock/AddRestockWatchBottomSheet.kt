@@ -2,6 +2,8 @@
 
 package com.nodeseek.app.ui.restock
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -27,11 +29,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -41,6 +45,7 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -50,13 +55,16 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,7 +75,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -85,11 +95,75 @@ import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
 import com.nodeseek.app.ui.theme.PulseGradientDivider
 import com.nodeseek.app.ui.theme.pulseCard
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.URI
 import java.util.UUID
 
 internal val RESTOCK_POLL_INTERVAL_OPTIONS = listOf(1, 2, 5, 10, 15, 30, 60)
+
+internal data class RestockUrlValidationResult(
+    val isValid: Boolean,
+    val resolvedUrl: String = "",
+    val errorMessage: String? = null,
+)
+
+/**
+ * Shared strict URL validator for restock watch quick-add, add/edit sheet save, and probe actions.
+ * Rejects blank strings, embedded whitespace/newlines, non-http(s) schemes, and missing/malformed hosts.
+ */
+internal fun validateRestockWatchUrl(rawInput: String): RestockUrlValidationResult {
+    val trimmed = rawInput.trim()
+    if (trimmed.isEmpty()) {
+        return RestockUrlValidationResult(
+            isValid = false,
+            errorMessage = "请先输入或粘贴商品链接",
+        )
+    }
+    if (trimmed.any { it.isWhitespace() }) {
+        return RestockUrlValidationResult(
+            isValid = false,
+            errorMessage = "链接中不能包含空格或换行，请仅保留商品网址",
+        )
+    }
+    val resolved = MerchantLinkDetector.resolveOrderUrl(trimmed)
+    val uri = runCatching { URI(resolved) }.getOrNull()
+    val scheme = uri?.scheme?.lowercase()
+    val host = uri?.host?.trim().orEmpty()
+    val hasValidHost = host.isNotEmpty() &&
+        !host.contains("..") &&
+        !host.startsWith('.') &&
+        !host.endsWith('.') &&
+        (host.contains('.') || host.equals("localhost", ignoreCase = true) || host.startsWith("["))
+    if ((scheme != "http" && scheme != "https") || !hasValidHost) {
+        return RestockUrlValidationResult(
+            isValid = false,
+            resolvedUrl = resolved,
+            errorMessage = "请输入有效的 http:// 或 https:// 商品链接（需包含完整域名）",
+        )
+    }
+    return RestockUrlValidationResult(
+        isValid = true,
+        resolvedUrl = resolved,
+    )
+}
+
+/**
+ * Formats an order URL compactly as `host/path?query` without repeating the host or scheme.
+ */
+internal fun formatCompactOrderUrl(resolvedUrl: String): String {
+    val trimmed = resolvedUrl.trim()
+    if (trimmed.isEmpty()) return ""
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+    val host = uri.host?.trim()?.removePrefix("www.")?.takeIf { it.isNotEmpty() } ?: return trimmed
+    val portSuffix = if (uri.port > 0 && uri.port != 80 && uri.port != 443) ":${uri.port}" else ""
+    val path = uri.rawPath.orEmpty().trimEnd('/')
+    val query = uri.rawQuery?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
+    return "$host$portSuffix$path$query"
+}
 
 /**
  * Reusable Material 3 Expressive bottom sheet for adding or editing a VPS restock watch item.
@@ -110,9 +184,11 @@ fun AddRestockWatchBottomSheet(
     onProbeUrl: (suspend (url: String, customInStockKeyword: String, customOutOfStockKeyword: String) -> StockAnalysisResult)? = null,
     isCloudHosted: Boolean = false,
     defaultPollIntervalSeconds: Int = RestockWatchItem.clampPollInterval(defaultPollIntervalMinutes) * 60,
+    onSaveWithProbe: ((draft: RestockWatchDraft, probeResult: StockAnalysisResult?) -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
     val fallbackAnalyzer = remember(onProbeUrl == null) {
         if (onProbeUrl == null) StockPageAnalyzer() else null
     }
@@ -130,13 +206,18 @@ fun AddRestockWatchBottomSheet(
     var selectedPanel by rememberSaveable(editingItem?.id) {
         mutableStateOf<MerchantPanelType?>(editingItem?.panelType)
     }
-    var pollIntervalSeconds by rememberSaveable(editingItem?.id, defaultPollIntervalSeconds, isCloudHosted) {
+    var pollIntervalSeconds by rememberSaveable(editingItem?.id) {
         mutableIntStateOf(
             RestockWatchItem.clampPollIntervalSeconds(
                 seconds = editingItem?.effectivePollIntervalSeconds ?: defaultPollIntervalSeconds,
                 allowSubMinute = isCloudHosted,
             ),
         )
+    }
+    LaunchedEffect(isCloudHosted) {
+        if (!isCloudHosted && pollIntervalSeconds < RestockWatchItem.MIN_LOCAL_POLL_INTERVAL_SECONDS) {
+            pollIntervalSeconds = RestockWatchItem.MIN_LOCAL_POLL_INTERVAL_SECONDS
+        }
     }
     var customInStockKeyword by rememberSaveable(editingItem?.id) {
         mutableStateOf(editingItem?.customInStockKeyword.orEmpty())
@@ -152,9 +233,20 @@ fun AddRestockWatchBottomSheet(
                 ),
         )
     }
-    var isProbing by remember { mutableStateOf(false) }
-    var probeResult by remember { mutableStateOf<StockAnalysisResult?>(null) }
-    var urlError by remember { mutableStateOf<String?>(null) }
+    var isProbing by remember(editingItem?.id) { mutableStateOf(false) }
+    var probeResult by remember(editingItem?.id) { mutableStateOf<StockAnalysisResult?>(null) }
+    var urlError by remember(editingItem?.id) { mutableStateOf<String?>(null) }
+    var isSubmitting by remember(editingItem?.id) { mutableStateOf(false) }
+    var probeGeneration by remember(editingItem?.id) { mutableLongStateOf(0L) }
+    var activeProbeJob by remember(editingItem?.id) { mutableStateOf<Job?>(null) }
+
+    val invalidatePendingProbe: () -> Unit = {
+        activeProbeJob?.cancel()
+        activeProbeJob = null
+        probeGeneration += 1L
+        isProbing = false
+        probeResult = null
+    }
 
     val resolvedPreviewUrl = remember(urlText) {
         MerchantLinkDetector.resolveOrderUrl(urlText)
@@ -252,17 +344,57 @@ fun AddRestockWatchBottomSheet(
                 onValueChange = {
                     urlText = it
                     urlError = null
-                    probeResult = null
+                    invalidatePendingProbe()
                 },
                 modifier = Modifier.fillMaxWidth(),
                 label = "商品 / 下单页链接",
                 placeholder = "https://my.merchant.com/cart.php?a=add&pid=123",
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    autoCorrectEnabled = false,
+                ),
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Rounded.Link,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
+                },
+                trailingIcon = {
+                    if (urlText.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                urlText = ""
+                                urlError = null
+                                invalidatePendingProbe()
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清空链接",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = {
+                                val pasted = readSheetClipboardText(context)?.trim().orEmpty()
+                                if (pasted.isNotEmpty()) {
+                                    urlText = pasted
+                                    urlError = null
+                                    invalidatePendingProbe()
+                                } else {
+                                    urlError = "剪贴板暂无可用链接"
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = "粘贴剪贴板",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
                 },
                 isError = urlError != null,
                 supportingContent = when {
@@ -291,23 +423,30 @@ fun AddRestockWatchBottomSheet(
                 FilledTonalButton(
                     onClick = {
                         val trimmed = urlText.trim()
-                        if (trimmed.isEmpty()) {
-                            urlError = "请先输入或粘贴商品链接"
+                        val validation = validateRestockWatchUrl(trimmed)
+                        if (!validation.isValid) {
+                            urlError = validation.errorMessage
                             return@FilledTonalButton
                         }
-                        coroutineScope.launch {
+                        val capturedInKw = customInStockKeyword.trim()
+                        val capturedOutKw = customOutOfStockKeyword.trim()
+                        activeProbeJob?.cancel()
+                        val currentGen = probeGeneration + 1L
+                        probeGeneration = currentGen
+                        activeProbeJob = coroutineScope.launch {
                             isProbing = true
                             urlError = null
                             try {
                                 val result = if (onProbeUrl != null) {
-                                    onProbeUrl(trimmed, customInStockKeyword, customOutOfStockKeyword)
+                                    onProbeUrl(trimmed, capturedInKw, capturedOutKw)
                                 } else {
                                     (fallbackAnalyzer ?: StockPageAnalyzer()).analyzeUrl(
                                         rawUrl = trimmed,
-                                        customInStockKeyword = customInStockKeyword,
-                                        customOutOfStockKeyword = customOutOfStockKeyword,
+                                        customInStockKeyword = capturedInKw,
+                                        customOutOfStockKeyword = capturedOutKw,
                                     )
                                 }
+                                if (probeGeneration != currentGen) return@launch
                                 probeResult = result
                                 if (titleText.isBlank() && result.detectedTitle.isNotBlank()) {
                                     titleText = result.detectedTitle
@@ -318,12 +457,28 @@ fun AddRestockWatchBottomSheet(
                                 if (selectedPanel == null && result.panelType != MerchantPanelType.GENERIC) {
                                     selectedPanel = result.panelType
                                 }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (error: Throwable) {
+                                if (probeGeneration != currentGen) return@launch
+                                probeResult = StockAnalysisResult(
+                                    rawUrl = trimmed,
+                                    resolvedOrderUrl = validation.resolvedUrl,
+                                    finalUrl = validation.resolvedUrl,
+                                    panelType = MerchantLinkDetector.inferPanelTypeFromUrl(validation.resolvedUrl),
+                                    stockStatus = RestockStockStatus.CHECK_ERROR,
+                                    matchedSignal = "检测异常",
+                                    errorMessage = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "页面探测失败，请稍后重试",
+                                    isTransientNetworkError = true,
+                                )
                             } finally {
-                                isProbing = false
+                                if (probeGeneration == currentGen) {
+                                    isProbing = false
+                                }
                             }
                         }
                     },
-                    enabled = !isProbing,
+                    enabled = !isProbing && !isSubmitting,
                     shape = PulseArchitecturalShapes.MediumBadge,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 ) {
@@ -331,6 +486,7 @@ fun AddRestockWatchBottomSheet(
                         CircularProgressIndicator(
                             modifier = Modifier.size(15.dp),
                             strokeWidth = 2.dp,
+                            color = LocalContentColor.current,
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
@@ -486,7 +642,10 @@ fun AddRestockWatchBottomSheet(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     PulseTextField(
                         value = customInStockKeyword,
-                        onValueChange = { customInStockKeyword = it },
+                        onValueChange = {
+                            customInStockKeyword = it
+                            invalidatePendingProbe()
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         label = "自定义有货关键词（逗号分隔）",
                         placeholder = "例如：Order Now, 立即下单, 现货",
@@ -494,10 +653,14 @@ fun AddRestockWatchBottomSheet(
                     )
                     PulseTextField(
                         value = customOutOfStockKeyword,
-                        onValueChange = { customOutOfStockKeyword = it },
+                        onValueChange = {
+                            customOutOfStockKeyword = it
+                            invalidatePendingProbe()
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         label = "自定义缺货关键词（逗号分隔）",
                         placeholder = "例如：Out of Stock, 已售罄, 补货中",
+                        supportingText = "多个关键词用逗号分隔，不区分大小写；同时命中时缺货词优先",
                         singleLine = true,
                     )
                 }
@@ -506,19 +669,21 @@ fun AddRestockWatchBottomSheet(
             // Confirm button
             Button(
                 onClick = {
+                    if (isSubmitting) return@Button
                     val trimmed = urlText.trim()
-                    val resolved = MerchantLinkDetector.resolveOrderUrl(trimmed)
-                    if (!resolved.startsWith("http://", ignoreCase = true) &&
-                        !resolved.startsWith("https://", ignoreCase = true)
-                    ) {
-                        urlError = "请输入有效的 http:// 或 https:// 商品链接"
+                    val validation = validateRestockWatchUrl(trimmed)
+                    if (!validation.isValid) {
+                        urlError = validation.errorMessage
                         return@Button
                     }
+                    isSubmitting = true
+                    val resolved = validation.resolvedUrl
+                    val currentProbe = probeResult
                     val finalPanel = selectedPanel
-                        ?: probeResult?.panelType
+                        ?: currentProbe?.panelType
                         ?: MerchantLinkDetector.inferPanelTypeFromUrl(resolved)
                     val finalTitle = titleText.trim()
-                        .ifBlank { probeResult?.detectedTitle.orEmpty() }
+                        .ifBlank { currentProbe?.detectedTitle.orEmpty() }
                         .ifBlank {
                             runCatching { URI(resolved).host }.getOrNull()
                                 ?.removePrefix("www.")
@@ -527,7 +692,7 @@ fun AddRestockWatchBottomSheet(
                                 ?: "VPS 商品监控"
                         }
 
-                    val targetChangedWithoutProbe = editingItem != null && probeResult == null && (
+                    val targetChangedWithoutProbe = editingItem != null && currentProbe == null && (
                         !resolved.equals(editingItem.resolvedOrderUrl, ignoreCase = true) ||
                             customInStockKeyword.trim() != editingItem.customInStockKeyword ||
                             customOutOfStockKeyword.trim() != editingItem.customOutOfStockKeyword
@@ -536,32 +701,38 @@ fun AddRestockWatchBottomSheet(
                         seconds = pollIntervalSeconds,
                         allowSubMinute = isCloudHosted,
                     )
-                    onSave(
-                        RestockWatchDraft(
-                            rawUrl = trimmed,
-                            title = finalTitle,
-                            panelType = finalPanel,
-                            priceHint = priceHintText.trim().ifBlank { probeResult?.detectedPriceHint.orEmpty() },
-                            customInStockKeyword = customInStockKeyword.trim(),
-                            customOutOfStockKeyword = customOutOfStockKeyword.trim(),
-                            pollIntervalMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds),
-                            isEnabled = editingItem?.isEnabled ?: true,
-                            sourceTopicId = sourceTopicId ?: editingItem?.sourceTopicId,
-                            initialStockStatus = when {
-                                probeResult != null -> probeResult!!.stockStatus
-                                targetChangedWithoutProbe -> RestockStockStatus.UNKNOWN
-                                else -> editingItem?.stockStatus ?: RestockStockStatus.UNKNOWN
-                            },
-                            initialEvidenceSummary = when {
-                                probeResult != null -> probeResult!!.matchedSignal
-                                targetChangedWithoutProbe -> ""
-                                else -> editingItem?.lastEvidenceSummary.orEmpty()
-                            },
-                            editingId = editingItem?.id,
-                            pollIntervalSeconds = clampedSeconds,
-                        ),
+                    val draft = RestockWatchDraft(
+                        rawUrl = trimmed,
+                        title = finalTitle,
+                        panelType = finalPanel,
+                        priceHint = priceHintText.trim().ifBlank { currentProbe?.detectedPriceHint.orEmpty() },
+                        customInStockKeyword = customInStockKeyword.trim(),
+                        customOutOfStockKeyword = customOutOfStockKeyword.trim(),
+                        pollIntervalMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds),
+                        isEnabled = editingItem?.isEnabled ?: true,
+                        sourceTopicId = sourceTopicId ?: editingItem?.sourceTopicId,
+                        initialStockStatus = when {
+                            currentProbe != null -> currentProbe.stockStatus
+                            targetChangedWithoutProbe -> RestockStockStatus.UNKNOWN
+                            else -> editingItem?.stockStatus ?: RestockStockStatus.UNKNOWN
+                        },
+                        initialEvidenceSummary = when {
+                            currentProbe != null -> currentProbe.matchedSignal
+                            targetChangedWithoutProbe -> ""
+                            else -> editingItem?.lastEvidenceSummary.orEmpty()
+                        },
+                        editingId = editingItem?.id,
+                        pollIntervalSeconds = clampedSeconds,
+                        hasFreshProbe = currentProbe != null,
+                        initialErrorMessage = currentProbe?.errorMessage,
                     )
+                    if (onSaveWithProbe != null) {
+                        onSaveWithProbe(draft, currentProbe)
+                    } else {
+                        onSave(draft)
+                    }
                 },
+                enabled = !isSubmitting,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp),
@@ -607,6 +778,7 @@ fun AddRestockWatchBottomSheet(
     val isCloudHosted = settings.cloudHost.enabled
     val defaultSeconds = RestockWatchItem.clampPollInterval(settings.defaultPollIntervalMinutes) * 60
     val coroutineScope = rememberCoroutineScope()
+    var isSaving by remember { mutableStateOf(false) }
     AddRestockWatchBottomSheet(
         onDismiss = onDismiss,
         initialUrl = initialUrl,
@@ -623,40 +795,56 @@ fun AddRestockWatchBottomSheet(
                 customOutOfStockKeyword = outKw,
             )
         },
-        onSave = { draft ->
-            coroutineScope.launch {
-                val now = System.currentTimeMillis()
-                val resolved = MerchantLinkDetector.resolveOrderUrl(draft.rawUrl)
-                val clampedSeconds = RestockWatchItem.clampPollIntervalSeconds(
-                    seconds = draft.effectivePollIntervalSeconds,
-                    allowSubMinute = isCloudHosted,
-                )
-                val item = RestockWatchItem(
-                    id = UUID.randomUUID().toString(),
-                    title = draft.title,
-                    rawUrl = draft.rawUrl,
-                    resolvedOrderUrl = resolved,
-                    panelType = draft.panelType ?: MerchantLinkDetector.inferPanelTypeFromUrl(resolved),
-                    priceHint = draft.priceHint,
-                    customInStockKeyword = draft.customInStockKeyword,
-                    customOutOfStockKeyword = draft.customOutOfStockKeyword,
-                    pollIntervalMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds),
-                    isEnabled = true,
-                    stockStatus = draft.initialStockStatus,
-                    lastCheckedEpochMillis = if (draft.initialStockStatus != RestockStockStatus.UNKNOWN) now else 0L,
-                    lastEvidenceSummary = draft.initialEvidenceSummary,
-                    sourceTopicId = draft.sourceTopicId,
-                    createdAtEpochMillis = now,
-                    alertWaveArmed = draft.initialStockStatus == RestockStockStatus.OUT_OF_STOCK,
-                    pollIntervalSeconds = clampedSeconds,
-                    targetModifiedAtEpochMillis = now,
-                )
-                val saved = repository.addOrUpdateWatch(item)
-                if (draft.initialStockStatus == RestockStockStatus.UNKNOWN) {
-                    controller.triggerCheckSingle(saved.id)
+        onSave = {},
+        onSaveWithProbe = { draft, probe ->
+            if (!isSaving) {
+                isSaving = true
+                coroutineScope.launch {
+                    val saved = withContext(NonCancellable) {
+                        val now = System.currentTimeMillis()
+                        val resolved = MerchantLinkDetector.resolveOrderUrl(draft.rawUrl)
+                        val clampedSeconds = RestockWatchItem.clampPollIntervalSeconds(
+                            seconds = draft.effectivePollIntervalSeconds,
+                            allowSubMinute = isCloudHosted,
+                        )
+                        val isProbeError = draft.initialStockStatus == RestockStockStatus.CHECK_ERROR
+                        val errorMsg = if (isProbeError) {
+                            probe?.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: draft.initialEvidenceSummary.takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        }
+                        val item = RestockWatchItem(
+                            id = UUID.randomUUID().toString(),
+                            title = draft.title,
+                            rawUrl = draft.rawUrl,
+                            resolvedOrderUrl = resolved,
+                            panelType = draft.panelType ?: MerchantLinkDetector.inferPanelTypeFromUrl(resolved),
+                            priceHint = draft.priceHint,
+                            customInStockKeyword = draft.customInStockKeyword,
+                            customOutOfStockKeyword = draft.customOutOfStockKeyword,
+                            pollIntervalMinutes = RestockWatchItem.minutesFromSeconds(clampedSeconds),
+                            isEnabled = true,
+                            stockStatus = draft.initialStockStatus,
+                            lastCheckedEpochMillis = if (draft.initialStockStatus != RestockStockStatus.UNKNOWN) now else 0L,
+                            consecutiveErrors = if (isProbeError) 1 else 0,
+                            lastErrorMessage = errorMsg,
+                            lastEvidenceSummary = draft.initialEvidenceSummary,
+                            sourceTopicId = draft.sourceTopicId,
+                            createdAtEpochMillis = now,
+                            alertWaveArmed = draft.initialStockStatus == RestockStockStatus.OUT_OF_STOCK,
+                            pollIntervalSeconds = clampedSeconds,
+                            targetModifiedAtEpochMillis = now,
+                        )
+                        val persisted = repository.addOrUpdateWatch(item)
+                        if (probe == null || draft.initialStockStatus == RestockStockStatus.UNKNOWN) {
+                            controller.triggerCheckSingle(persisted.id)
+                        }
+                        persisted
+                    }
+                    onWatchSaved(saved)
+                    onDismiss()
                 }
-                onWatchSaved(saved)
-                onDismiss()
             }
         },
     )
@@ -674,15 +862,39 @@ internal fun StockProbePreviewCard(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             RestockStatusPill(status = result.stockStatus)
             PanelTypeBadge(panelType = result.panelType)
             if (result.detectedPriceHint.isNotBlank()) {
                 PriceHintBadge(priceHint = result.detectedPriceHint)
+            }
+            if (result.usedFlareSolverr) {
+                Row(
+                    modifier = Modifier
+                        .clip(PulseArchitecturalShapes.SmallChip)
+                        .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f))
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(11.dp),
+                    )
+                    Text(
+                        text = "CF 已解盾",
+                        style = NodePulseThemeTokens.extraTypography.microLabel,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                    )
+                }
             }
         }
         if (result.detectedTitle.isNotBlank()) {
@@ -706,7 +918,21 @@ internal fun StockProbePreviewCard(
                 },
             )
         }
+        if (result.stockStatus == RestockStockStatus.UNKNOWN) {
+            Text(
+                text = "未命中默认库存关键词，可展开下方「自定义关键词覆盖」指定该页面的有货/缺货文本。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
     }
+}
+
+private fun readSheetClipboardText(context: Context): String? {
+    val cm = context.getSystemService(ClipboardManager::class.java) ?: return null
+    val clip = cm.primaryClip ?: return null
+    if (clip.itemCount <= 0) return null
+    return clip.getItemAt(0).coerceToText(context)?.toString()
 }
 
 internal data class RestockStatusColors(
@@ -745,9 +971,9 @@ internal fun rememberRestockStatusColors(status: RestockStockStatus): RestockSta
         icon = Icons.Rounded.ErrorOutline,
     )
     RestockStockStatus.UNKNOWN -> RestockStatusColors(
-        container = MaterialTheme.colorScheme.surfaceContainerHigh,
-        content = MaterialTheme.colorScheme.onSurfaceVariant,
-        border = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+        container = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.62f),
+        content = MaterialTheme.colorScheme.onSecondaryContainer,
+        border = MaterialTheme.colorScheme.secondary.copy(alpha = 0.28f),
         icon = Icons.Rounded.Schedule,
     )
 }

@@ -26,7 +26,7 @@ import java.util.zip.GZIPOutputStream
  */
 object RemoteRestockDaemonScriptBuilder {
 
-    const val CURRENT_SCRIPT_VERSION: Int = 2
+    const val CURRENT_SCRIPT_VERSION: Int = 4
 
     const val REMOTE_BASE_DIR_REL: String = ".anode/restock"
     const val REMOTE_SCRIPT_NAME: String = "anode_restockd.py"
@@ -72,6 +72,26 @@ object RemoteRestockDaemonScriptBuilder {
         """kill -TERM "${'$'}_pid" 2>/dev/null || true; _w=0; while [ "${'$'}_w" -lt 20 ] && kill -0 "${'$'}_pid" 2>/dev/null; do sleep 0.2 2>/dev/null || sleep 1; _w=$((_w + 1)); done; if kill -0 "${'$'}_pid" 2>/dev/null; then kill -KILL "${'$'}_pid" 2>/dev/null || true; sleep 0.2 2>/dev/null || sleep 1; fi"""
 
     /**
+     * POSIX snippet exporting `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` (when the user
+     * runtime bus socket exists) so `systemctl --user` works reliably in non-interactive shells.
+     */
+    private const val EXPORT_USER_SYSTEMD_ENV_SHELL: String =
+        """export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u 2>/dev/null || echo 0)}"; if [ -z "${'$'}{DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${'$'}XDG_RUNTIME_DIR/bus" ]; then export DBUS_SESSION_BUS_ADDRESS="unix:path=${'$'}XDG_RUNTIME_DIR/bus"; fi"""
+
+    /**
+     * Collects and stops ALL running `anode_restockd.py` daemon PIDs belonging to `${'$'}BASE`
+     * (from `daemon.pid`, `state.json`, and `/proc` / `ps` scan) so missing/stale PID files
+     * never leave orphaned daemons running after uninstall or fighting over `daemon.lock`.
+     */
+    private val STOP_ALL_DAEMON_PIDS_SHELL: String =
+        """_pids=""; """ +
+            """if [ -f "${'$'}BASE/$REMOTE_PID_NAME" ]; then _p=$(tr -dc '0-9' < "${'$'}BASE/$REMOTE_PID_NAME" 2>/dev/null || true); [ -n "${'$'}_p" ] && _pids="${'$'}_pids ${'$'}_p"; fi; """ +
+            """if [ -f "${'$'}BASE/$REMOTE_STATE_NAME" ]; then _p=$(sed -n 's/.*"daemonPid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${'$'}BASE/$REMOTE_STATE_NAME" 2>/dev/null | head -n 1); [ -n "${'$'}_p" ] && _pids="${'$'}_pids ${'$'}_p"; fi; """ +
+            """if [ -d /proc ]; then for _pf in /proc/[0-9]*/cmdline; do [ -r "${'$'}_pf" ] || continue; _p=${'$'}{_pf#/proc/}; _p=${'$'}{_p%/cmdline}; [ "${'$'}_p" = "${'$'}${'$'}" ] && continue; _c=$(tr '\000' ' ' < "${'$'}_pf" 2>/dev/null || true); case "${'$'}_c" in *anode_restockd.py*--daemon*) case "${'$'}_c" in *"${'$'}BASE"*) _pids="${'$'}_pids ${'$'}_p" ;; esac ;; esac; done; """ +
+            """elif command -v ps >/dev/null 2>&1; then _ps_p=$(ps -eo pid=,args= 2>/dev/null | awk -v b="${'$'}BASE" 'index(${'$'}0,"anode_restockd.py") && index(${'$'}0,"--daemon") && index(${'$'}0,b) {print ${'$'}1}' || true); [ -n "${'$'}_ps_p" ] && _pids="${'$'}_pids ${'$'}_ps_p"; fi; """ +
+            """_seen=" "; for _pid in ${'$'}_pids; do case "${'$'}_seen" in *" ${'$'}_pid "*) continue ;; esac; _seen="${'$'}_seen${'$'}_pid "; if [ -n "${'$'}_pid" ] && [ "${'$'}_pid" -gt 1 ] 2>/dev/null && [ "${'$'}_pid" != "${'$'}${'$'}" ]; then _cmd=""; [ -r "/proc/${'$'}_pid/cmdline" ] && _cmd=$(tr '\000' ' ' < "/proc/${'$'}_pid/cmdline" 2>/dev/null || true); [ -z "${'$'}_cmd" ] && command -v ps >/dev/null 2>&1 && _cmd=$(ps -p "${'$'}_pid" -o args= 2>/dev/null || true); case "${'$'}_cmd" in *anode_restockd.py*) $STOP_VERIFIED_PID_SHELL ;; esac; fi; done"""
+
+    /**
      * Descriptor for a file staged atomically into `~/.anode/restock/` over PTY/exec without SFTP.
      */
     class StagedRemoteFile(
@@ -88,6 +108,7 @@ object RemoteRestockDaemonScriptBuilder {
         val keepAliveMode: RemoteKeepAliveMode,
         val localFlareSolverrReachable: Boolean,
         val installedScriptVersion: Int? = null,
+        val serverNowEpochMillis: Long = 0L,
     )
 
     /**
@@ -102,7 +123,7 @@ object RemoteRestockDaemonScriptBuilder {
      */
     fun buildEnvironmentProbeScript(): String = listOf(
         """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
-        """export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u 2>/dev/null || echo 0)}"""",
+        EXPORT_USER_SYSTEMD_ENV_SHELL,
         buildProbeEmitSnippet(emitFullProbe = true),
     ).joinToString("\n")
 
@@ -120,7 +141,7 @@ object RemoteRestockDaemonScriptBuilder {
     ): String {
         val parts = mutableListOf(
             """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
-            """export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u 2>/dev/null || echo 0)}"""",
+            EXPORT_USER_SYSTEMD_ENV_SHELL,
             buildProbeEmitSnippet(emitFullProbe = false),
         )
         if (includePayloads) {
@@ -233,7 +254,7 @@ object RemoteRestockDaemonScriptBuilder {
         val parts = mutableListOf(
             """set -e""",
             """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
-            """export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u 2>/dev/null || echo 0)}"""",
+            EXPORT_USER_SYSTEMD_ENV_SHELL,
             """BASE="${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
             """mkdir -p "${'$'}HOME/.anode" "${'$'}BASE" && chmod 700 "${'$'}HOME/.anode" "${'$'}BASE"""",
         )
@@ -252,6 +273,7 @@ object RemoteRestockDaemonScriptBuilder {
         parts += """[ -f "${'$'}BASE/$REMOTE_EVENTS_NAME" ] && chmod 600 "${'$'}BASE/$REMOTE_EVENTS_NAME" || true"""
         parts += """PY_BIN=$(command -v python3 2>/dev/null || true)"""
         parts += """[ -n "${'$'}PY_BIN" ] || { echo "python3 not found" >&2; exit 3; }"""
+        parts += """KILL_BIN=$(command -v kill 2>/dev/null || echo /bin/kill)"""
         parts += """RUN_USER=$(id -un 2>/dev/null || whoami 2>/dev/null || echo root)"""
         parts += """IS_ROOT=0; [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ] && IS_ROOT=1"""
         parts += """SUDO_NP=0; if [ "${'$'}IS_ROOT" -eq 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then SUDO_NP=1; fi"""
@@ -260,10 +282,12 @@ object RemoteRestockDaemonScriptBuilder {
         parts += """HAS_USER_SYSTEMD=0; if [ "${'$'}HAS_SYSTEMD" -eq 1 ] && systemctl --user show-environment >/dev/null 2>&1; then HAS_USER_SYSTEMD=1; fi"""
         parts += """HAS_CRONTAB=0; command -v crontab >/dev/null 2>&1 && HAS_CRONTAB=1"""
         parts += """remove_anode_cron() { if [ "${'$'}HAS_CRONTAB" -eq 1 ]; then _cur=$(crontab -l 2>/dev/null || true); _flt=$(printf '%s\n' "${'$'}_cur" | grep -v 'anode-restock-watchdog' || true); if [ -n "${'$'}_flt" ]; then printf '%s\n' "${'$'}_flt" | crontab - 2>/dev/null || true; else crontab -r 2>/dev/null || true; fi; fi; }"""
-        parts += """stop_standalone_daemon() { if [ -f "${'$'}BASE/$REMOTE_PID_NAME" ]; then _pid=$(tr -dc '0-9' < "${'$'}BASE/$REMOTE_PID_NAME" 2>/dev/null || true); if [ -n "${'$'}_pid" ] && [ "${'$'}_pid" -gt 1 ] 2>/dev/null; then _cmd=""; [ -r "/proc/${'$'}_pid/cmdline" ] && _cmd=$(tr '\000' ' ' < "/proc/${'$'}_pid/cmdline" 2>/dev/null || true); [ -z "${'$'}_cmd" ] && command -v ps >/dev/null 2>&1 && _cmd=$(ps -p "${'$'}_pid" -o args= 2>/dev/null || true); case "${'$'}_cmd" in *anode_restockd.py*) $STOP_VERIFIED_PID_SHELL ;; esac; fi; fi; }"""
+        parts += """disable_user_systemd() { if command -v systemctl >/dev/null 2>&1 && [ -f "${'$'}HOME/.config/systemd/user/$SYSTEMD_SERVICE_NAME" ]; then systemctl --user disable --now "$SYSTEMD_SERVICE_NAME" >/dev/null 2>&1 || true; rm -f "${'$'}HOME/.config/systemd/user/$SYSTEMD_SERVICE_NAME" 2>/dev/null || true; systemctl --user daemon-reload >/dev/null 2>&1 || true; fi; }"""
+        parts += """stop_standalone_daemon() { $STOP_ALL_DAEMON_PIDS_SHELL; }"""
         parts += """INSTALLED_MODE="NONE""""
         // 1. Try SYSTEMD_SYSTEM when root or passwordless sudo + systemd active
         parts += """if [ "${'$'}HAS_SYSTEMD" -eq 1 ] && { [ "${'$'}IS_ROOT" -eq 1 ] || [ "${'$'}SUDO_NP" -eq 1 ]; }; then """ +
+            """disable_user_systemd; """ +
             """stop_standalone_daemon; """ +
             """remove_anode_cron; """ +
             """UNIT_TMP="${'$'}BASE/.anode-restock.service.tmp"; """ +
@@ -276,11 +300,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=${'$'}RUN_USER
-WorkingDirectory=${'$'}BASE
-Environment=HOME=${'$'}HOME
+WorkingDirectory="${'$'}BASE"
+Environment="HOME=${'$'}HOME"
 Environment=PYTHONUNBUFFERED=1
-ExecStart=${'$'}PY_BIN ${'$'}BASE/$REMOTE_SCRIPT_NAME --dir ${'$'}BASE --daemon
-ExecReload=/bin/kill -HUP \${'$'}MAINPID
+ExecStart="${'$'}PY_BIN" "${'$'}BASE/$REMOTE_SCRIPT_NAME" --dir "${'$'}BASE" --daemon
+ExecReload=${'$'}KILL_BIN -HUP \${'$'}MAINPID
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -293,8 +317,13 @@ EOF
             """INSTALLED_MODE="SYSTEMD_SYSTEM"; """ +
             """else rm -f "${'$'}UNIT_TMP" 2>/dev/null || true; fi; """ +
             """fi"""
-        // 2. Try SYSTEMD_USER when non-root without passwordless sudo
+        // 2. Try SYSTEMD_USER when non-root without passwordless sudo ONLY if linger is verified enabled
         parts += """if [ "${'$'}INSTALLED_MODE" = "NONE" ] && [ "${'$'}HAS_USER_SYSTEMD" -eq 1 ]; then """ +
+            """command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "${'$'}RUN_USER" >/dev/null 2>&1 || true; """ +
+            """_linger_ok=0; """ +
+            """if [ -f "/var/lib/systemd/linger/${'$'}RUN_USER" ]; then _linger_ok=1; """ +
+            """elif command -v loginctl >/dev/null 2>&1 && loginctl show-user "${'$'}RUN_USER" -p Linger 2>/dev/null | grep -qi 'Linger=yes'; then _linger_ok=1; fi; """ +
+            """if [ "${'$'}_linger_ok" -eq 1 ]; then """ +
             """stop_standalone_daemon; """ +
             """remove_anode_cron; """ +
             """mkdir -p "${'$'}HOME/.config/systemd/user"; """ +
@@ -305,10 +334,10 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${'$'}BASE
+WorkingDirectory="${'$'}BASE"
 Environment=PYTHONUNBUFFERED=1
-ExecStart=${'$'}PY_BIN ${'$'}BASE/$REMOTE_SCRIPT_NAME --dir ${'$'}BASE --daemon
-ExecReload=/bin/kill -HUP \${'$'}MAINPID
+ExecStart="${'$'}PY_BIN" "${'$'}BASE/$REMOTE_SCRIPT_NAME" --dir "${'$'}BASE" --daemon
+ExecReload=${'$'}KILL_BIN -HUP \${'$'}MAINPID
 Restart=always
 RestartSec=5
 
@@ -316,28 +345,44 @@ RestartSec=5
 WantedBy=default.target
 EOF
 """ +
-            """command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "${'$'}RUN_USER" >/dev/null 2>&1 || true; """ +
             """if systemctl --user daemon-reload && systemctl --user enable "$SYSTEMD_SERVICE_NAME" >/dev/null 2>&1 && systemctl --user restart "$SYSTEMD_SERVICE_NAME"; then """ +
             """INSTALLED_MODE="SYSTEMD_USER"; """ +
-            """fi; """ +
+            """else disable_user_systemd; fi; """ +
+            """else disable_user_systemd; fi; """ +
             """fi"""
-        // 3. Fallback to CRON_WATCHDOG (Alpine / LXC / OpenVZ / no systemd)
+        // 3. Fallback to CRON_WATCHDOG (Alpine / LXC / OpenVZ / no systemd / non-root without linger)
         parts += """if [ "${'$'}INSTALLED_MODE" = "NONE" ] && [ "${'$'}HAS_CRONTAB" -eq 1 ]; then """ +
+            """disable_user_systemd; """ +
             """stop_standalone_daemon; """ +
             """_cur=$(crontab -l 2>/dev/null | grep -v 'anode-restock-watchdog' || true); """ +
             """_line1="@reboot ${'$'}PY_BIN \"${'$'}BASE/$REMOTE_SCRIPT_NAME\" --dir \"${'$'}BASE\" --watchdog >/dev/null 2>&1 $CRON_WATCHDOG_MARKER"; """ +
             """_line2="* * * * * ${'$'}PY_BIN \"${'$'}BASE/$REMOTE_SCRIPT_NAME\" --dir \"${'$'}BASE\" --watchdog >/dev/null 2>&1 $CRON_WATCHDOG_MARKER"; """ +
-            """{ [ -n "${'$'}_cur" ] && printf '%s\n' "${'$'}_cur"; printf '%s\n%s\n' "${'$'}_line1" "${'$'}_line2"; } | crontab -; """ +
+            """if { [ -n "${'$'}_cur" ] && printf '%s\n' "${'$'}_cur"; printf '%s\n%s\n' "${'$'}_line1" "${'$'}_line2"; } | crontab - 2>/dev/null; then """ +
             """ "${'$'}PY_BIN" "${'$'}BASE/$REMOTE_SCRIPT_NAME" --dir "${'$'}BASE" --watchdog; """ +
             """INSTALLED_MODE="CRON_WATCHDOG"; """ +
+            """fi; """ +
             """fi"""
-        // 4. Last-resort direct detached watchdog start if even crontab is absent
+        // 4. Last-resort direct detached watchdog start if crontab is absent or denied
         parts += """if [ "${'$'}INSTALLED_MODE" = "NONE" ]; then """ +
+            """disable_user_systemd; """ +
             """stop_standalone_daemon; """ +
             """ "${'$'}PY_BIN" "${'$'}BASE/$REMOTE_SCRIPT_NAME" --dir "${'$'}BASE" --watchdog; """ +
             """fi"""
-        parts += """sleep 0.4 2>/dev/null || sleep 1"""
+        // Poll briefly until daemon is confirmed live (up to ~2s) so slow Python startup settles
+        // while immediate crashes are caught cleanly.
+        parts += """_chk=0; _alive=0; while [ "${'$'}_chk" -lt 5 ]; do """ +
+            """sleep 0.4 2>/dev/null || sleep 1; """ +
+            """if [ "${'$'}INSTALLED_MODE" = "SYSTEMD_SYSTEM" ] && systemctl is-active --quiet "$SYSTEMD_SERVICE_NAME" 2>/dev/null; then _alive=1; break; fi; """ +
+            """if [ "${'$'}INSTALLED_MODE" = "SYSTEMD_USER" ] && systemctl --user is-active --quiet "$SYSTEMD_SERVICE_NAME" 2>/dev/null; then _alive=1; break; fi; """ +
+            """if [ -f "${'$'}BASE/$REMOTE_PID_NAME" ]; then _p=$(tr -dc '0-9' < "${'$'}BASE/$REMOTE_PID_NAME" 2>/dev/null || true); if [ -n "${'$'}_p" ] && [ "${'$'}_p" -gt 1 ] 2>/dev/null && kill -0 "${'$'}_p" 2>/dev/null; then _alive=1; break; fi; fi; """ +
+            """_chk=$((_chk + 1)); done"""
         parts += buildProbeEmitSnippet(emitFullProbe = true)
+        parts += """if [ "${'$'}RUNNING" -ne 1 ]; then """ +
+            """echo "远端补货守护进程启动后未存活（mode=${'$'}INSTALLED_MODE）" >&2; """ +
+            """if [ -f "${'$'}BASE/daemon.log" ]; then tail -n 15 "${'$'}BASE/daemon.log" >&2 || true; fi; """ +
+            """if [ "${'$'}INSTALLED_MODE" = "SYSTEMD_SYSTEM" ] && command -v journalctl >/dev/null 2>&1; then ${'$'}SUDO journalctl -u "$SYSTEMD_SERVICE_NAME" -n 10 --no-pager >&2 2>/dev/null || true; fi; """ +
+            """exit 12; """ +
+            """fi"""
         return parts.joinToString("\n")
     }
 
@@ -350,13 +395,14 @@ EOF
         val parts = mutableListOf(
             """set -e""",
             """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
-            """export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u 2>/dev/null || echo 0)}"""",
+            EXPORT_USER_SYSTEMD_ENV_SHELL,
             """BASE="${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
             """chmod 700 "${'$'}BASE" 2>/dev/null || true""",
         )
         if (promoteScriptTmp) {
             parts += """chmod 700 "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" && mv -f "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" "${'$'}BASE/$REMOTE_SCRIPT_NAME""""
         }
+        parts += """[ -f "${'$'}BASE/$REMOTE_SCRIPT_NAME" ] || { echo "missing $REMOTE_SCRIPT_NAME" >&2; exit 2; }"""
         parts += """chmod 600 "${'$'}BASE/.$REMOTE_CONFIG_NAME.tmp" && mv -f "${'$'}BASE/.$REMOTE_CONFIG_NAME.tmp" "${'$'}BASE/$REMOTE_CONFIG_NAME""""
         parts += """IS_ROOT=0; [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ] && IS_ROOT=1"""
         parts += """SUDO=""; if [ "${'$'}IS_ROOT" -eq 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then SUDO="sudo -n"; fi"""
@@ -396,9 +442,16 @@ EOF
             """case "${'$'}_cmd" in *anode_restockd.py*) $nonSystemdPidAction ;; esac; """ +
             """fi; """ +
             """fi"""
-        parts += """if [ "${'$'}RELOADED" -eq 0 ] && [ -f "${'$'}BASE/$REMOTE_SCRIPT_NAME" ] && command -v python3 >/dev/null 2>&1; then """ +
+        parts += """if [ "${'$'}RELOADED" -eq 0 ] && command -v python3 >/dev/null 2>&1; then """ +
             """python3 "${'$'}BASE/$REMOTE_SCRIPT_NAME" --dir "${'$'}BASE" --watchdog; """ +
             """fi"""
+        // Verify daemon is alive after reload/restart so failed reloads never masquerade as healthy
+        parts += """_alive=0; _chk=0; while [ "${'$'}_chk" -lt 4 ]; do """ +
+            """if command -v systemctl >/dev/null 2>&1 && [ -f "/etc/systemd/system/$SYSTEMD_SERVICE_NAME" ] && systemctl is-active --quiet "$SYSTEMD_SERVICE_NAME" 2>/dev/null; then _alive=1; break; fi; """ +
+            """if command -v systemctl >/dev/null 2>&1 && [ -f "${'$'}HOME/.config/systemd/user/$SYSTEMD_SERVICE_NAME" ] && systemctl --user is-active --quiet "$SYSTEMD_SERVICE_NAME" 2>/dev/null; then _alive=1; break; fi; """ +
+            """if [ -f "${'$'}BASE/$REMOTE_PID_NAME" ]; then _p=$(tr -dc '0-9' < "${'$'}BASE/$REMOTE_PID_NAME" 2>/dev/null || true); if [ -n "${'$'}_p" ] && [ "${'$'}_p" -gt 1 ] 2>/dev/null && kill -0 "${'$'}_p" 2>/dev/null; then _alive=1; break; fi; fi; """ +
+            """sleep 0.3 2>/dev/null || sleep 1; _chk=$((_chk + 1)); done"""
+        parts += """if [ "${'$'}_alive" -ne 1 ]; then echo "配置已写入，但远端守护进程未在运行" >&2; [ -f "${'$'}BASE/daemon.log" ] && tail -n 10 "${'$'}BASE/daemon.log" >&2 || true; exit 13; fi"""
         return parts.joinToString("\n")
     }
 
@@ -417,13 +470,31 @@ EOF
             """if [ -n "${'$'}SUDO" ] && ${'$'}SUDO docker info >/dev/null 2>&1; then DOCKER_CMD="${'$'}SUDO docker"; """ +
             """else echo "Docker 守护进程未运行或当前用户无权访问 Docker Socket" >&2; exit 11; fi; """ +
             """fi""",
+        """PULL_OK=0; PULL_ERR="" """,
+        """if PULL_ERR=$(${'$'}DOCKER_CMD pull $FLARESOLVERR_IMAGE 2>&1); then PULL_OK=1; fi""",
+        """if [ "${'$'}PULL_OK" -eq 0 ]; then """ +
+            """if ! ${'$'}DOCKER_CMD image inspect $FLARESOLVERR_IMAGE >/dev/null 2>&1; then """ +
+            """echo "拉取 FlareSolverr 镜像失败且本地无缓存：$(printf '%s' "${'$'}PULL_ERR" | tail -n 3)" >&2; exit 12; """ +
+            """fi; """ +
+            """echo "WARN: 拉取最新 FlareSolverr 镜像失败，回退使用本地缓存镜像" >&2; """ +
+            """fi""",
         """${'$'}DOCKER_CMD rm -f $FLARESOLVERR_CONTAINER_NAME >/dev/null 2>&1 || true""",
-        """${'$'}DOCKER_CMD run -d --restart unless-stopped --name $FLARESOLVERR_CONTAINER_NAME -p $FLARESOLVERR_LOOPBACK_BIND $FLARESOLVERR_IMAGE""",
-        """READY=0; _i=0; while [ "${'$'}_i" -lt 20 ]; do """ +
-            """if command -v python3 >/dev/null 2>&1 && python3 -c 'import urllib.request; r=urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8191/v1", data=b"{\"cmd\":\"sessions.list\"}", headers={"Content-Type":"application/json"}), timeout=2); raise SystemExit(0 if r.status==200 else 1)' >/dev/null 2>&1; then READY=1; break; fi; """ +
-            """if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 -H "Content-Type: application/json" -d '{"cmd":"sessions.list"}' http://127.0.0.1:8191/v1 >/dev/null 2>&1; then READY=1; break; fi; """ +
+        """${'$'}DOCKER_CMD run -d --restart unless-stopped --name $FLARESOLVERR_CONTAINER_NAME --shm-size=512m --log-opt max-size=10m --log-opt max-file=2 -e LANG=en_US -e TZ=UTC -e LOG_LEVEL=info -p $FLARESOLVERR_LOOPBACK_BIND $FLARESOLVERR_IMAGE""",
+        """READY=0; _i=0; while [ "${'$'}_i" -lt 30 ]; do """ +
+            """_c_run=$(${'$'}DOCKER_CMD inspect -f '{{.State.Running}}' $FLARESOLVERR_CONTAINER_NAME 2>/dev/null || echo "false"); """ +
+            """if [ "${'$'}_c_run" != "true" ] && [ "${'$'}_i" -ge 3 ]; then break; fi; """ +
+            """if command -v python3 >/dev/null 2>&1; then """ +
+            """if python3 -c 'import urllib.request; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); r=op.open(urllib.request.Request("http://127.0.0.1:8191/v1", data=b"{\"cmd\":\"sessions.list\"}", headers={"Content-Type":"application/json"}), timeout=2); r.close(); raise SystemExit(0 if r.status==200 else 1)' >/dev/null 2>&1; then READY=1; break; fi; """ +
+            """elif command -v curl >/dev/null 2>&1; then """ +
+            """if curl -fsS -m 2 --noproxy '*' -H "Content-Type: application/json" -d '{"cmd":"sessions.list"}' http://127.0.0.1:8191/v1 >/dev/null 2>&1; then READY=1; break; fi; """ +
+            """fi; """ +
             """sleep 1; _i=$((_i + 1)); done""",
-        """[ "${'$'}READY" -eq 1 ] || echo "WARN: FlareSolverr 容器已启动，但 20s 内尚未就绪（首次启动 Chromium 可能需要更长时间）"""",
+        """if [ "${'$'}READY" -ne 1 ]; then """ +
+            """_c_st=$(${'$'}DOCKER_CMD inspect -f '{{.State.Status}} (oom={{.State.OOMKilled}}, exit={{.State.ExitCode}})' $FLARESOLVERR_CONTAINER_NAME 2>/dev/null || echo "unknown"); """ +
+            """echo "FlareSolverr 容器 30s 内未就绪（状态：${'$'}_c_st）" >&2; """ +
+            """${'$'}DOCKER_CMD logs --tail 20 $FLARESOLVERR_CONTAINER_NAME >&2 2>/dev/null || true; """ +
+            """exit 13; """ +
+            """fi""",
     ).joinToString("\n")
 
     /**
@@ -472,17 +543,31 @@ EOF
     fun buildTestPushCommand(
         promoteScriptTmp: Boolean,
         useTempConfig: Boolean = true,
+        stagedScriptTmpName: String = ".$REMOTE_SCRIPT_NAME.tmp",
     ): String {
         val parts = mutableListOf(
             """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
             """BASE="${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
         )
-        if (useTempConfig) {
-            parts += """trap 'rm -f "${'$'}BASE/$REMOTE_TEST_CONFIG_NAME" 2>/dev/null || true' EXIT HUP INT TERM"""
+        val cleanTmpName = stagedScriptTmpName.trim()
+        if (promoteScriptTmp) {
+            require(
+                cleanTmpName.isNotEmpty() &&
+                    cleanTmpName != "." &&
+                    !cleanTmpName.contains("..") &&
+                    SAFE_STAGED_FILENAME_REGEX.matches(cleanTmpName),
+            ) { "Unsafe staged script temp filename: $cleanTmpName" }
+        }
+        val trapTargets = buildList {
+            if (useTempConfig) add(""""${'$'}BASE/$REMOTE_TEST_CONFIG_NAME"""")
+            if (promoteScriptTmp) add(""""${'$'}BASE/$cleanTmpName"""")
+        }
+        if (trapTargets.isNotEmpty()) {
+            parts += """trap 'rm -f ${trapTargets.joinToString(" ")} 2>/dev/null || true' EXIT HUP INT TERM"""
         }
         parts += """mkdir -p "${'$'}HOME/.anode" "${'$'}BASE" && chmod 700 "${'$'}HOME/.anode" "${'$'}BASE""""
         if (promoteScriptTmp) {
-            parts += """if [ -f "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" ]; then chmod 700 "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" && mv -f "${'$'}BASE/.$REMOTE_SCRIPT_NAME.tmp" "${'$'}BASE/$REMOTE_SCRIPT_NAME"; fi"""
+            parts += """if [ -f "${'$'}BASE/$cleanTmpName" ]; then chmod 700 "${'$'}BASE/$cleanTmpName" && mv -f "${'$'}BASE/$cleanTmpName" "${'$'}BASE/$REMOTE_SCRIPT_NAME"; fi"""
         }
         val cfgPath = if (useTempConfig) {
             parts += """chmod 600 "${'$'}BASE/$REMOTE_TEST_CONFIG_NAME" 2>/dev/null || true"""
@@ -508,7 +593,7 @@ EOF
      */
     fun buildUninstallAndWipeScript(): String = listOf(
         """export PATH="${'$'}PATH:/usr/local/bin:/usr/sbin:/sbin"""",
-        """export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u 2>/dev/null || echo 0)}"""",
+        EXPORT_USER_SYSTEMD_ENV_SHELL,
         """BASE="${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
         """IS_ROOT=0; [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ] && IS_ROOT=1""",
         """SUDO=""; if [ "${'$'}IS_ROOT" -eq 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then SUDO="sudo -n"; fi""",
@@ -532,15 +617,8 @@ EOF
             """if [ -n "${'$'}_flt" ]; then printf '%s\n' "${'$'}_flt" | crontab - 2>/dev/null || true; else crontab -r 2>/dev/null || true; fi; """ +
             """fi; """ +
             """fi""",
-        // 4. Stop verified PID strictly matching anode_restockd.py
-        """if [ -f "${'$'}BASE/$REMOTE_PID_NAME" ]; then """ +
-            """_pid=$(tr -dc '0-9' < "${'$'}BASE/$REMOTE_PID_NAME" 2>/dev/null || true); """ +
-            """if [ -n "${'$'}_pid" ] && [ "${'$'}_pid" -gt 1 ] 2>/dev/null; then """ +
-            """_cmd=""; [ -r "/proc/${'$'}_pid/cmdline" ] && _cmd=$(tr '\000' ' ' < "/proc/${'$'}_pid/cmdline" 2>/dev/null || true); """ +
-            """[ -z "${'$'}_cmd" ] && command -v ps >/dev/null 2>&1 && _cmd=$(ps -p "${'$'}_pid" -o args= 2>/dev/null || true); """ +
-            """case "${'$'}_cmd" in *anode_restockd.py*) $STOP_VERIFIED_PID_SHELL ;; esac; """ +
-            """fi; """ +
-            """fi""",
+        // 4. Stop all verified PIDs matching anode_restockd.py for $BASE (even if daemon.pid was removed)
+        STOP_ALL_DAEMON_PIDS_SHELL,
         // 5. Wipe all remote files & credentials
         """rm -rf "${'$'}HOME/$REMOTE_BASE_DIR_REL"""",
         """rmdir "${'$'}HOME/.anode" 2>/dev/null || true""",
@@ -581,6 +659,7 @@ EOF
             keepAliveMode = parseKeepAliveMode(kv["keep_alive"]),
             localFlareSolverrReachable = kv["fs_local"] == "1",
             installedScriptVersion = kv["script_ver"]?.toIntOrNull()?.takeIf { it >= 0 },
+            serverNowEpochMillis = kv["server_now_ms"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
         )
     }
 
@@ -704,8 +783,8 @@ EOF
             """SCRIPT_VER=""""",
             """if [ -f "${'$'}BASE/$REMOTE_SCRIPT_NAME" ]; then SCRIPT_VER=$(sed -n 's/^SCRIPT_VERSION = \([0-9][0-9]*\).*/\1/p' "${'$'}BASE/$REMOTE_SCRIPT_NAME" 2>/dev/null | head -n 1); fi""",
             """FS_LOCAL=0""",
-            """if command -v python3 >/dev/null 2>&1; then python3 -c 'import urllib.request; r=urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8191/v1", data=b"{\"cmd\":\"sessions.list\"}", headers={"Content-Type":"application/json"}), timeout=2); raise SystemExit(0 if r.status==200 else 1)' >/dev/null 2>&1 && FS_LOCAL=1 || true; """ +
-                """elif command -v curl >/dev/null 2>&1; then curl -fsS -m 2 -H "Content-Type: application/json" -d '{"cmd":"sessions.list"}' http://127.0.0.1:8191/v1 >/dev/null 2>&1 && FS_LOCAL=1 || true; fi""",
+            """if command -v python3 >/dev/null 2>&1; then python3 -c 'import urllib.request; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); r=op.open(urllib.request.Request("http://127.0.0.1:8191/v1", data=b"{\"cmd\":\"sessions.list\"}", headers={"Content-Type":"application/json"}), timeout=2); raise SystemExit(0 if r.status==200 else 1)' >/dev/null 2>&1 && FS_LOCAL=1 || true; """ +
+                """elif command -v curl >/dev/null 2>&1; then curl -fsS -m 2 --noproxy '*' -H "Content-Type: application/json" -d '{"cmd":"sessions.list"}' http://127.0.0.1:8191/v1 >/dev/null 2>&1 && FS_LOCAL=1 || true; fi""",
             """KEEP_ALIVE="NONE"; RUNNING=0""",
             """if [ -f "/etc/systemd/system/$SYSTEMD_SERVICE_NAME" ]; then KEEP_ALIVE="SYSTEMD_SYSTEM"; if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$SYSTEMD_SERVICE_NAME" 2>/dev/null; then RUNNING=1; fi; """ +
                 """elif [ -f "${'$'}HOME/.config/systemd/user/$SYSTEMD_SERVICE_NAME" ]; then KEEP_ALIVE="SYSTEMD_USER"; if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "$SYSTEMD_SERVICE_NAME" 2>/dev/null; then RUNNING=1; fi; """ +
@@ -720,7 +799,8 @@ EOF
                 """fi""",
         )
         if (!emitFullProbe) {
-            lines += """printf '%s\n' "${PULL_STATUS_MARKER_PREFIX}running=${'$'}RUNNING|keep_alive=${'$'}KEEP_ALIVE|fs_local=${'$'}FS_LOCAL|script_ver=${'$'}SCRIPT_VER""""
+            lines += """SERVER_NOW_MS=0; if command -v python3 >/dev/null 2>&1; then SERVER_NOW_MS=$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0); fi"""
+            lines += """printf '%s\n' "${PULL_STATUS_MARKER_PREFIX}running=${'$'}RUNNING|keep_alive=${'$'}KEEP_ALIVE|fs_local=${'$'}FS_LOCAL|script_ver=${'$'}SCRIPT_VER|server_now_ms=${'$'}SERVER_NOW_MS""""
             return lines.joinToString("\n")
         }
         lines += listOf(
@@ -800,6 +880,7 @@ SCRIPT_VERSION = $CURRENT_SCRIPT_VERSION
 
 import argparse
 import base64
+import concurrent.futures
 import datetime
 import errno
 import fcntl
@@ -807,6 +888,7 @@ import gzip
 import hashlib
 import hmac
 import html.parser
+import http.cookiejar
 import json
 import os
 import random
@@ -816,11 +898,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 MAX_BODY_BYTES = 1500000
@@ -829,6 +913,7 @@ MAX_EVENTS_HISTORY = 300
 MIN_POLL_INTERVAL_SECONDS = 30
 MAX_BACKOFF_INTERVAL_SECONDS = 1800
 CF_HOST_CACHE_TTL_MILLIS = 6 * 60 * 60 * 1000
+MAX_CF_HOST_CACHE_ENTRIES = 128
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -845,6 +930,17 @@ PANEL_DISPLAY_NAMES = {
 VOID_HTML_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img",
     "input", "link", "meta", "param", "source", "track", "wbr",
+}
+INLINE_HTML_TAGS = {
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em",
+    "font", "i", "ins", "kbd", "mark", "q", "s", "samp", "small", "span",
+    "strong", "sub", "sup", "time", "u", "var", "wbr",
+}
+BLOCK_CLOSES_P_TAGS = {
+    "address", "article", "aside", "blockquote", "details", "div", "dl",
+    "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+    "h4", "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol",
+    "p", "pre", "section", "table", "ul",
 }
 SKIP_TEXT_TAGS = {"script", "style", "noscript", "template", "svg"}
 TRAILING_PUNCTUATION = set(".,;:!?)]}\"'，。；")
@@ -868,13 +964,15 @@ SPA_ROOT_ATTR_RE = re.compile(
     r"\bid\s*=\s*[\"'](?:app|root|__nuxt|__next|q-app|svelte|app-root)[\"']",
     re.IGNORECASE,
 )
+STYLE_HIDDEN_RE = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE)
+NON_HTTP_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:(?!\d)")
 
 CUSTOM_KEYWORD_SPLIT_RE = re.compile(r"[,，;；\n\r]+")
 PRICE_RE = re.compile(
-    r"(?:([\$€£¥￥])\s*(\d{1,5}(?:\.\d{1,2})?)(?:\s*(USD|EUR|GBP|CNY|RMB|HKD|JPY|CAD|AUD))?"
-    r"|(\d{1,5}(?:\.\d{1,2})?)\s*(USD|EUR|GBP|CNY|RMB|HKD|JPY|CAD|AUD))"
+    r"(?:([\$€£¥￥])\s*((?:\d{1,3}(?:,\d{3})+|\d{1,6})(?:\.\d{1,2})?)(?:\s*(USD|EUR|GBP|CNY|RMB|HKD|JPY|CAD|AUD)(?![A-Za-z]))?"
+    r"|(?<![A-Za-z0-9_.])((?:\d{1,3}(?:,\d{3})+|\d{1,6})(?:\.\d{1,2})?)\s*(USD|EUR|GBP|CNY|RMB|HKD|JPY|CAD|AUD)(?![A-Za-z]))"
     r"(?:\s*(?:/|per\s+)?(annually|annual|yearly|year|yr|monthly|month|mo|quarterly|quarter|"
-    r"semi-annually|biennially|triennially|年|月|季|半年))?",
+    r"semi-annually|biennially|triennially|年|月|季|半年)(?![A-Za-z]))?",
     re.IGNORECASE,
 )
 LOGIN_URL_PATH_RE = re.compile(
@@ -908,29 +1006,33 @@ EMPTY_CART_RE = re.compile(
 )
 
 STOCK_COUNT_EN_RE = re.compile(
-    r"(?<![/\d.])\b(\d+)\s*(?:available|in\s+stock|left\s+in\s+stock|units?\s+available)\b"
+    r"(?<![/\d.,])\b(\d{1,3}(?:,\d{3})+|\d+)\s*(?:available|in\s+stock|left\s+in\s+stock|units?\s+available)\b"
     r"(?!\s*(?:support|hours?|days?|months?|years?|ips?|ipv[46]|snapshots?|backups?|locations?|"
     r"regions?|zones?|gb|tb|mb|gbps|mbps|cores?|vcpu))",
     re.IGNORECASE,
 )
 STOCK_COUNT_LABEL_RE = re.compile(
-    r"(?:available|stock|qty|quantity)\s*[:：]\s*(\d+)\b",
+    r"\b(?:available(?:\s+stock)?|stock(?:\s+(?:qty|quantity|count|level))?|in\s+stock|remaining(?:\s+stock)?|avail(?:able)?\s+qty)\s*[:：]\s*(\d{1,3}(?:,\d{3})+|\d+)\b",
+    re.IGNORECASE,
+)
+STOCK_COUNT_QTY_ZERO_RE = re.compile(
+    r"\b(?:qty|quantity)\s*[:：]\s*(0)\b",
     re.IGNORECASE,
 )
 STOCK_COUNT_CN_PREFIX_RE = re.compile(
-    r"(?:可用库存|剩余库存|库存|可售)\s*[:：]?\s*(\d+)"
+    r"(?:可用库存|剩余库存|库存|可售)\s*[:：]?\s*(\d{1,3}(?:,\d{3})+|\d+)"
     r"(?!\s*(?:天|日|小时|时|分|分钟|秒|周|月|年|元|块|刀|美元|美金|港币|港元|欧元|英镑|日元|"
     r"CNY|USD|EUR|GBP|GB|TB|MB|KB|GiB|TiB|MiB|G|M|T|%|次|张|折))\s*(?:台|件|个|份|席|名额)?",
     re.IGNORECASE,
 )
 STOCK_COUNT_CN_REMAINING_RE = re.compile(
-    r"(?:剩余|仅剩)\s*[:：]?\s*(\d+)\s*(?:台|件|份|席|名额)(?!\s*(?:天|日|小时|元|GB|TB|MB|%|次|张))"
+    r"(?:剩余|仅剩)\s*[:：]?\s*(\d{1,3}(?:,\d{3})+|\d+)\s*(?:台|件|份|席|名额)(?!\s*(?:天|日|小时|元|GB|TB|MB|%|次|张))"
 )
 REMAINING_BAD_PREFIXES = (
     "余额", "优惠券", "折扣券", "代金券", "活动", "倒计时", "流量", "带宽", "时间", "天数", "免费备份",
 )
 STOCK_COUNT_CN_AVAIL_RE = re.compile(
-    r"(?<![.\d%/])(\d+)\s*(?:台|件|个|份|席|名额)?\s*(?:可用|可售)"
+    r"(?<![.\d%/,])(\d{1,3}(?:,\d{3})+|\d+)\s*(?:台|件|个|份|席|名额)?\s*(?:可用|可售)"
     r"(?!\s*(?:区|区域|地区|ip|ipv4|ipv6|快照|备份|节点|机房|端口|内存|硬盘|带宽|流量|线|线路|地址|核心|cpu|gb|tb|mb))",
     re.IGNORECASE,
 )
@@ -938,9 +1040,8 @@ STOCK_COUNT_CN_AVAIL_RE = re.compile(
 OUT_OF_STOCK_KEYWORDS = [
     "out of stock",
     "currently out of stock",
+    "not in stock",
     "sold out",
-    "0 available",
-    "0 in stock",
     "no stock",
     "no nodes available",
     "currently unavailable",
@@ -948,20 +1049,37 @@ OUT_OF_STOCK_KEYWORDS = [
     "out-of-stock",
     "sold-out",
     "notify me when available",
+    "notify when available",
+    "notify me when back in stock",
+    "when back in stock",
+    "back in stock notification",
+    "back in stock alert",
+    "when in stock",
     "暂时缺货",
     "已售罄",
     "已售完",
+    "已售空",
+    "已卖完",
+    "已卖光",
     "已抢光",
     "已抢完",
     "库存不足",
     "库存为0",
     "库存为 0",
+    "暂无库存",
+    "无库存",
+    "没有库存",
+    "暂无现货",
+    "无现货",
+    "没现货",
+    "没有货",
     "暂不可购买",
     "缺货",
     "售罄",
     "无货",
     "补货中",
     "到货通知",
+    "补货通知",
 ]
 
 NEGATED_OOS_PHRASES = [
@@ -972,6 +1090,21 @@ NEGATED_OOS_PHRASES = [
     "not out of stock",
 ]
 
+NEGATED_IN_STOCK_PHRASES = [
+    "not in stock",
+    "when back in stock",
+    "back in stock",
+    "when in stock",
+    "notify me when available",
+    "没有货",
+    "暂没有货",
+    "暂无现货",
+    "无现货",
+    "没现货",
+    "没有现货",
+    "非现货",
+]
+
 IN_STOCK_KEYWORDS = [
     "in stock",
     "available now",
@@ -980,6 +1113,21 @@ IN_STOCK_KEYWORDS = [
     "有货",
     "库存充足",
 ]
+
+
+def _compile_keyword_pattern(kw: str) -> Any:
+    esc = re.escape(kw)
+    if kw and kw[0].isascii() and kw[0].isalnum():
+        esc = r"(?<![0-9A-Za-z])" + esc
+    if kw and kw[-1].isascii() and kw[-1].isalnum():
+        esc = esc + r"(?![0-9A-Za-z])"
+    return re.compile(esc, re.IGNORECASE)
+
+
+OUT_OF_STOCK_PATTERNS = [(kw, _compile_keyword_pattern(kw)) for kw in OUT_OF_STOCK_KEYWORDS]
+NEGATED_OOS_PATTERNS = [re.compile(re.escape(neg), re.IGNORECASE) for neg in NEGATED_OOS_PHRASES]
+NEGATED_IN_STOCK_PATTERNS = [re.compile(re.escape(neg), re.IGNORECASE) for neg in NEGATED_IN_STOCK_PHRASES]
+IN_STOCK_PATTERNS = [(kw, _compile_keyword_pattern(kw)) for kw in IN_STOCK_KEYWORDS]
 
 PURCHASE_CTA_PHRASES = [
     "order now",
@@ -1006,11 +1154,15 @@ OOS_BUTTON_PHRASES = [
     "out of stock",
     "sold out",
     "unavailable",
+    "notify me",
+    "waitlist",
     "缺货",
     "售罄",
     "无货",
     "已抢光",
     "已售完",
+    "到货通知",
+    "补货通知",
 ]
 
 IGNORED_BUTTON_PHRASES = [
@@ -1031,6 +1183,8 @@ GENERIC_HEADINGS = {
     "configure",
     "checkout",
     "out of stock",
+    "oops, there's a problem...",
+    "oops, there's a problem",
     "client area",
     "order",
     "store",
@@ -1074,8 +1228,14 @@ def atomic_write_text(path: str, content: str, mode: int = 0o600) -> None:
     os.makedirs(directory, mode=0o700, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=directory)
     try:
-        os.chmod(tmp_path, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            try:
+                os.fchmod(fh.fileno(), mode)
+            except (AttributeError, OSError):
+                try:
+                    os.chmod(tmp_path, mode)
+                except OSError:
+                    pass
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
@@ -1118,9 +1278,83 @@ def load_json_file(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+_REDACT_LOCK = threading.Lock()
+_ACTIVE_REDACT_SECRETS: List[str] = []
+_TG_BOT_TOKEN_URL_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]{8,}/")
+_PROXY_USERINFO_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
+
+
+def _collect_secret_values(config: Optional[Dict[str, Any]] = None) -> List[str]:
+    vals: Set[str] = set()
+    if isinstance(config, dict):
+        ch = config.get("pushChannels") if isinstance(config.get("pushChannels"), dict) else {}
+        tg = ch.get("telegram") if isinstance(ch.get("telegram"), dict) else {}
+        bark = ch.get("bark") if isinstance(ch.get("bark"), dict) else {}
+        wh = ch.get("webhook") if isinstance(ch.get("webhook"), dict) else {}
+        for s in (
+            tg.get("botToken"),
+            bark.get("deviceKey"),
+            wh.get("secretValue"),
+        ):
+            cs = str(s or "").strip()
+            if len(cs) >= 4:
+                vals.add(cs)
+        wh_hdrs = wh.get("customHeaders")
+        if isinstance(wh_hdrs, dict):
+            for hv in wh_hdrs.values():
+                cs = str(hv or "").strip()
+                if len(cs) >= 4:
+                    vals.add(cs)
+        wh_url = str(wh.get("url") or "").strip()
+        if wh_url:
+            try:
+                pu = urllib.parse.urlparse(wh_url)
+                for ppart in (pu.username, pu.password):
+                    if ppart:
+                        for cand in (ppart, urllib.parse.unquote(ppart)):
+                            if len(cand) >= 4:
+                                vals.add(cand)
+                for qk, qv in urllib.parse.parse_qsl(pu.query or "", keep_blank_values=False):
+                    if qk.lower() in (
+                        "token", "key", "secret", "access_token",
+                        "apikey", "api_key", "password", "pass", "sign",
+                    ):
+                        if len(qv) >= 4:
+                            vals.add(qv)
+            except Exception:
+                pass
+    return sorted(vals, key=len, reverse=True)
+
+
+def set_active_redaction_context(config: Optional[Dict[str, Any]] = None) -> None:
+    global _ACTIVE_REDACT_SECRETS
+    collected = _collect_secret_values(config)
+    with _REDACT_LOCK:
+        _ACTIVE_REDACT_SECRETS = collected
+
+
+def redact_secrets(text: Any, config: Optional[Dict[str, Any]] = None) -> str:
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _TG_BOT_TOKEN_URL_RE.sub("/bot[REDACTED]/", s)
+    s = _PROXY_USERINFO_RE.sub("://[REDACTED]@", s)
+    s = _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", s)
+    if config is not None:
+        secrets = _collect_secret_values(config)
+    else:
+        with _REDACT_LOCK:
+            secrets = list(_ACTIVE_REDACT_SECRETS)
+    for sec in secrets:
+        if sec and sec in s:
+            s = s.replace(sec, "[REDACTED]")
+    return s
+
+
 def log_line(base_dir: str, message: str) -> None:
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    line = "[%s] %s\n" % (ts, message)
+    line = "[%s] %s\n" % (ts, redact_secrets(message))
     log_path = os.path.join(base_dir, "daemon.log")
     try:
         if os.path.isfile(log_path) and os.path.getsize(log_path) > 2 * 1024 * 1024:
@@ -1256,19 +1490,39 @@ class DomNode:
     def has_class(self, cls_name: str) -> bool:
         return cls_name.lower() in self.classes()
 
+    def is_hidden_self(self) -> bool:
+        if self.tag in ("#document", "#text"):
+            return False
+        if self.tag == "input" and self.attr("type").strip().lower() == "hidden":
+            return True
+        if self.has_attr("hidden"):
+            return True
+        if self.attr("aria-hidden").strip().lower() == "true":
+            return True
+        style = self.attr("style")
+        if style and STYLE_HIDDEN_RE.search(style):
+            return True
+        clz = self.classes()
+        if clz & {"d-none", "hidden", "hide", "sr-only", "visually-hidden"}:
+            return True
+        if "price__badge-sold-out" in clz:
+            cur = self.parent
+            depth = 0
+            while cur is not None and depth < 8:
+                if cur.tag != "#document":
+                    pclz = cur.classes()
+                    if "price" in pclz:
+                        return "price--sold-out" not in pclz
+                cur = cur.parent
+                depth += 1
+        return False
+
     def is_hidden(self) -> bool:
         cur: Optional[DomNode] = self
         depth = 0
-        while cur is not None and depth < 16:
-            if cur.tag != "#document" and cur.tag != "#text":
-                if cur.has_attr("hidden"):
-                    return True
-                style = cur.attr("style").lower().replace(" ", "")
-                if "display:none" in style or "visibility:hidden" in style:
-                    return True
-                clz = cur.classes()
-                if "d-none" in clz or "hidden" in clz or "sr-only" in clz:
-                    return True
+        while cur is not None and depth < 24:
+            if cur.is_hidden_self():
+                return True
             cur = cur.parent
             depth += 1
         return False
@@ -1281,6 +1535,8 @@ class DomNode:
         for cls in self.classes():
             if (
                 cls == "disabled"
+                or cls == "is-disabled"
+                or cls.endswith("--disabled")
                 or "btn-disabled" in cls
                 or "unavailable" in cls
                 or "out-of-stock" in cls
@@ -1289,7 +1545,11 @@ class DomNode:
                 return True
         return False
 
-    def text(self, exclude_pred: Optional[Callable[["DomNode"], bool]] = None) -> str:
+    def text(
+        self,
+        exclude_pred: Optional[Callable[["DomNode"], bool]] = None,
+        skip_hidden: bool = True,
+    ) -> str:
         parts: List[str] = []
 
         def walk(node: DomNode) -> None:
@@ -1299,13 +1559,23 @@ class DomNode:
                 return
             if node.tag in SKIP_TEXT_TAGS:
                 return
+            if skip_hidden and node.is_hidden_self():
+                return
             if exclude_pred is not None and exclude_pred(node):
                 return
+            if node.tag == "br":
+                parts.append(" ")
+                return
+            is_block = (node.tag != "#document") and (node.tag not in INLINE_HTML_TAGS)
+            if is_block:
+                parts.append(" ")
             for child in node.children:
                 walk(child)
+            if is_block:
+                parts.append(" ")
 
         walk(self)
-        return re.sub(r"\s+", " ", " ".join(parts)).strip()
+        return re.sub(r"\s+", " ", "".join(parts)).strip()
 
     def iter_elements(
         self,
@@ -1370,10 +1640,10 @@ class DomNode:
         self,
         exclude_pred: Optional[Callable[["DomNode"], bool]] = None,
     ) -> str:
-        base = self.text(exclude_pred=exclude_pred)
+        base = self.text(exclude_pred=exclude_pred, skip_hidden=True)
         extras: List[str] = []
         for el in self.iter_elements(exclude_pred=exclude_pred):
-            if el.tag == "input" and el.attr("type").lower() in ("submit", "button"):
+            if el.tag == "input" and el.attr("type").lower() in ("submit", "button") and not el.is_hidden():
                 val = el.attr("value").strip()
                 if val:
                     extras.append(val)
@@ -1388,8 +1658,53 @@ class MiniDomParser(html.parser.HTMLParser):
         self.root = DomNode("#document")
         self.stack: List[DomNode] = [self.root]
 
+    def _auto_close_for(self, tag_low: str) -> None:
+        if tag_low == "option":
+            while len(self.stack) > 1 and self.stack[-1].tag == "option":
+                self.stack.pop()
+        elif tag_low == "optgroup":
+            while len(self.stack) > 1 and self.stack[-1].tag in ("option", "optgroup"):
+                self.stack.pop()
+        elif tag_low == "li":
+            for idx in range(len(self.stack) - 1, 0, -1):
+                t = self.stack[idx].tag
+                if t == "li":
+                    del self.stack[idx:]
+                    break
+                if t in ("ul", "ol", "menu"):
+                    break
+        elif tag_low in ("td", "th"):
+            for idx in range(len(self.stack) - 1, 0, -1):
+                t = self.stack[idx].tag
+                if t in ("td", "th"):
+                    del self.stack[idx:]
+                    break
+                if t in ("tr", "table", "tbody", "thead", "tfoot"):
+                    break
+        elif tag_low == "tr":
+            for idx in range(len(self.stack) - 1, 0, -1):
+                t = self.stack[idx].tag
+                if t in ("tr", "td", "th"):
+                    del self.stack[idx:]
+                    if t == "tr":
+                        break
+                elif t in ("table", "tbody", "thead", "tfoot"):
+                    break
+        elif tag_low in ("dt", "dd"):
+            for idx in range(len(self.stack) - 1, 0, -1):
+                t = self.stack[idx].tag
+                if t in ("dt", "dd"):
+                    del self.stack[idx:]
+                    break
+                if t == "dl":
+                    break
+        elif tag_low in BLOCK_CLOSES_P_TAGS:
+            if len(self.stack) > 1 and self.stack[-1].tag == "p":
+                self.stack.pop()
+
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         tag_low = tag.lower()
+        self._auto_close_for(tag_low)
         attr_map: Dict[str, str] = {}
         for k, v in attrs:
             if k:
@@ -1402,6 +1717,7 @@ class MiniDomParser(html.parser.HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         tag_low = tag.lower()
+        self._auto_close_for(tag_low)
         attr_map: Dict[str, str] = {}
         for k, v in attrs:
             if k:
@@ -1421,7 +1737,10 @@ class MiniDomParser(html.parser.HTMLParser):
         if not data:
             return
         parent = self.stack[-1]
-        parent.children.append(DomNode("#text", parent=parent, text_value=data))
+        if parent.children and parent.children[-1].tag == "#text":
+            parent.children[-1].text_value += data
+        else:
+            parent.children.append(DomNode("#text", parent=parent, text_value=data))
 
 
 def parse_html_dom(raw_html: str) -> DomNode:
@@ -1449,6 +1768,27 @@ def is_chrome_layout_node(node: DomNode) -> bool:
         return True
     clz = node.classes()
     return ("navbar" in clz) or ("site-header" in clz) or ("site-footer" in clz)
+
+
+def is_related_or_upsell_section(node: DomNode) -> bool:
+    clz = node.classes()
+    if "related" in clz and "products" in clz:
+        return True
+    if clz & {
+        "related-products",
+        "upsells",
+        "up-sells",
+        "cross-sells",
+        "recommended-products",
+        "product-recommendations",
+    }:
+        return True
+    eid = node.elem_id().lower()
+    return eid in ("related-products", "upsells", "cross-sells", "product-recommendations")
+
+
+def is_non_primary_product_section(node: DomNode) -> bool:
+    return is_chrome_layout_node(node) or is_related_or_upsell_section(node)
 
 
 def has_ancestor(node: DomNode, pred: Callable[[DomNode], bool]) -> bool:
@@ -1484,6 +1824,7 @@ def is_cloudflare_challenge(status_code: int, cf_mitigated: str, body: str) -> b
 
     has_platform_orchestration = "cdn-cgi/challenge-platform" in lower and (
         "orchestrate/chl_page" in lower
+        or "orchestrate/chl_api" in lower
         or "orchestrate/managed" in lower
         or "orchestrate/jsch" in lower
         or "/turnstile/if/" in lower
@@ -1494,9 +1835,13 @@ def is_cloudflare_challenge(status_code: int, cf_mitigated: str, body: str) -> b
         or "<title>just a moment...</title>" in lower
         or "<title>请稍候…</title>" in lower
         or "<title>请稍候...</title>" in lower
+        or "<title>請稍候…</title>" in lower
+        or "<title>請稍候...</title>" in lower
         or title_text == "just a moment..."
         or title_text == "请稍候…"
         or title_text == "请稍候..."
+        or title_text == "請稍候…"
+        or title_text == "請稍候..."
         or "_cf_chl_opt" in lower
         or 'id="challenge-running"' in lower
         or "id='challenge-running'" in lower
@@ -1519,9 +1864,11 @@ def is_cloudflare_challenge(status_code: int, cf_mitigated: str, body: str) -> b
     has_challenge_title = (
         "just a moment" in title_text
         or "请稍候" in title_text
+        or "請稍候" in title_text
         or "attention required" in title_text
         or "security check" in title_text
         or "安全验证" in title_text
+        or "安全驗證" in title_text
         or "verify you are human" in title_text
         or "cloudflare" in title_text
     )
@@ -1529,8 +1876,10 @@ def is_cloudflare_challenge(status_code: int, cf_mitigated: str, body: str) -> b
         "verify you are human" in lower
         or "just a moment" in lower
         or "请稍候" in lower
+        or "請稍候" in lower
         or "security check" in lower
         or "安全验证" in lower
+        or "安全驗證" in lower
         or "ray id" in lower
     )
     has_standalone_turnstile = False
@@ -1550,6 +1899,7 @@ def is_cloudflare_challenge(status_code: int, cf_mitigated: str, body: str) -> b
                     "verify you are human" in visible_body
                     or "just a moment" in visible_body
                     or "请稍候" in visible_body
+                    or "請稍候" in visible_body
                     or "checking if the site connection is secure" in visible_body
                     or "performing security verification" in visible_body
                     or "verify that you are not a robot" in visible_body
@@ -1570,6 +1920,7 @@ def is_cloudflare_challenge(status_code: int, cf_mitigated: str, body: str) -> b
         or has_non_passive_platform
         or "just a moment..." in lower
         or "请稍候" in lower
+        or "請稍候" in lower
         or "cf-turnstile" in lower
         or "verify you are human" in lower
     )
@@ -1577,23 +1928,29 @@ def is_cloudflare_challenge(status_code: int, cf_mitigated: str, body: str) -> b
 
 def strip_negated_oos_phrases(text: str) -> str:
     result = text
-    for neg in NEGATED_OOS_PHRASES:
-        result = re.compile(re.escape(neg), re.IGNORECASE).sub("", result)
+    for pat in NEGATED_OOS_PATTERNS:
+        result = pat.sub(" ", result)
+    return result
+
+
+def strip_negated_in_stock_phrases(text: str) -> str:
+    result = text
+    for pat in NEGATED_IN_STOCK_PATTERNS:
+        result = pat.sub(" ", result)
     return result
 
 
 def find_first_oos_keyword(text: str) -> Optional[str]:
-    lower = text.lower()
-    for kw in OUT_OF_STOCK_KEYWORDS:
-        if kw.lower() in lower:
+    for kw, pat in OUT_OF_STOCK_PATTERNS:
+        if pat.search(text):
             return kw
     return None
 
 
 def find_first_in_stock_keyword(text: str) -> Optional[str]:
-    lower = text.lower()
-    for kw in IN_STOCK_KEYWORDS:
-        if kw.lower() in lower:
+    cleaned = strip_negated_in_stock_phrases(text)
+    for kw, pat in IN_STOCK_PATTERNS:
+        if pat.search(cleaned):
             return kw
     return None
 
@@ -1603,6 +1960,7 @@ def extract_explicit_stock_count(text: str) -> Optional[Tuple[int, str]]:
     regexes = [
         (STOCK_COUNT_EN_RE, False),
         (STOCK_COUNT_LABEL_RE, False),
+        (STOCK_COUNT_QTY_ZERO_RE, False),
         (STOCK_COUNT_CN_PREFIX_RE, False),
         (STOCK_COUNT_CN_REMAINING_RE, True),
         (STOCK_COUNT_CN_AVAIL_RE, False),
@@ -1614,7 +1972,7 @@ def extract_explicit_stock_count(text: str) -> Optional[Tuple[int, str]]:
                 if any(prefix.endswith(bad) for bad in REMAINING_BAD_PREFIXES):
                     continue
             try:
-                num = int(m.group(1))
+                num = int(m.group(1).replace(",", ""))
             except (TypeError, ValueError):
                 continue
             cand = (num, m.group(0).strip())
@@ -1622,6 +1980,33 @@ def extract_explicit_stock_count(text: str) -> Optional[Tuple[int, str]]:
                 return cand
             if first_positive is None:
                 first_positive = cand
+    return first_positive
+
+
+STOCK_COUNT_ELEMENT_CLASSES = {"qty", "stock-status", "availability", "product-status"}
+
+
+def extract_element_stock_count(
+    root: DomNode,
+    exclude_pred: Optional[Callable[[DomNode], bool]],
+) -> Optional[Tuple[int, str]]:
+    first_positive: Optional[Tuple[int, str]] = None
+    els = root.find_all(
+        lambda n: bool(n.classes() & STOCK_COUNT_ELEMENT_CLASSES),
+        exclude_pred=exclude_pred,
+    )
+    for el in els:
+        if el.is_hidden():
+            continue
+        txt = strip_negated_oos_phrases(el.text(exclude_pred=exclude_pred))
+        if not txt or len(txt) > 160:
+            continue
+        cnt = extract_explicit_stock_count(txt)
+        if cnt is not None:
+            if cnt[0] == 0:
+                return cnt
+            if first_positive is None:
+                first_positive = cnt
     return first_positive
 
 
@@ -1674,27 +2059,34 @@ def is_generic_heading(text: str) -> bool:
 
 
 def extract_product_title(doc: DomNode, url: str) -> str:
-    def by_class_under(parent_cls: str, child_pred: Callable[[DomNode], bool]) -> Optional[DomNode]:
-        return doc.find_first(lambda n: child_pred(n) and has_ancestor(n, lambda a: a.has_class(parent_cls)))
+    def all_by_class_under(parent_cls: str, child_pred: Callable[[DomNode], bool]) -> List[DomNode]:
+        return doc.find_all(
+            lambda n: child_pred(n) and has_ancestor(n, lambda a: a.has_class(parent_cls)),
+            exclude_pred=is_related_or_upsell_section,
+        )
 
-    candidates_preds: List[Callable[[], Optional[DomNode]]] = [
-        lambda: by_class_under("product-info", lambda n: n.has_class("product-title")),
-        lambda: by_class_under("product-info", lambda n: n.tag == "p" and n.has_class("product-title")),
-        lambda: by_class_under("product-info", lambda n: n.tag == "strong"),
-        lambda: by_class_under("order-summary", lambda n: n.has_class("product-name")),
-        lambda: by_class_under("summary-container", lambda n: n.has_class("product-name")),
-        lambda: doc.find_first(lambda n: n.has_class("product-title") and has_ancestor(n, lambda a: a.elem_id().lower() == "frmconfigureproduct")),
-        lambda: doc.find_first(lambda n: n.has_class("product_title")),
-        lambda: doc.find_first(lambda n: "product-title" in n.attr("class").lower()),
-        lambda: doc.find_first(lambda n: "product-name" in n.attr("class").lower()),
-        lambda: doc.find_first(lambda n: "plan-name" in n.attr("class").lower()),
-        lambda: doc.find_first(lambda n: n.has_class("package-name")),
-        lambda: doc.find_first(lambda n: n.tag == "h1"),
-        lambda: doc.find_first(lambda n: n.tag == "h2"),
+    candidates_preds: List[Callable[[], List[DomNode]]] = [
+        lambda: all_by_class_under("product-info", lambda n: n.has_class("product-title")),
+        lambda: all_by_class_under("product-info", lambda n: n.tag == "p" and n.has_class("product-title")),
+        lambda: all_by_class_under("product-info", lambda n: n.tag == "strong"),
+        lambda: all_by_class_under("order-summary", lambda n: n.has_class("product-name")),
+        lambda: all_by_class_under("summary-container", lambda n: n.has_class("product-name")),
+        lambda: doc.find_all(
+            lambda n: n.has_class("product-title") and has_ancestor(n, lambda a: a.elem_id().lower() == "frmconfigureproduct"),
+            exclude_pred=is_related_or_upsell_section,
+        ),
+        lambda: doc.find_all(lambda n: n.has_class("product_title"), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: "product-title" in n.attr("class").lower(), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: "product-name" in n.attr("class").lower(), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: "plan-name" in n.attr("class").lower(), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: n.has_class("package-name"), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: n.tag == "h1", exclude_pred=is_non_primary_product_section),
+        lambda: doc.find_all(lambda n: n.tag == "h2", exclude_pred=is_non_primary_product_section),
     ]
     for getter in candidates_preds:
-        el = getter()
-        if el is not None:
+        for el in getter():
+            if el.is_hidden():
+                continue
             cleaned = clean_title_candidate(el.text())
             if cleaned and not is_generic_heading(cleaned):
                 return cleaned[:96]
@@ -1720,10 +2112,7 @@ def extract_product_title(doc: DomNode, url: str) -> str:
     return "VPS 商品监控"
 
 
-def match_price_in_text(text: str) -> Optional[str]:
-    m = PRICE_RE.search(text or "")
-    if m is None:
-        return None
+def _format_price_match(m: Any) -> Optional[str]:
     symbol = (m.group(1) or "").strip()
     amount = (m.group(2) or "").strip() or (m.group(4) or "").strip()
     currency_code = (m.group(3) or "").strip() or (m.group(5) or "").strip()
@@ -1764,28 +2153,63 @@ def match_price_in_text(text: str) -> Optional[str]:
     return (prefix + amount + code_suffix + suffix).strip()
 
 
+def _is_zero_price_amount(amount_str: str) -> bool:
+    try:
+        return float((amount_str or "").replace(",", "")) == 0.0
+    except ValueError:
+        return False
+
+
+def match_price_in_text(text: str) -> Optional[str]:
+    zero_fallback: Optional[str] = None
+    for m in PRICE_RE.finditer(text or ""):
+        formatted = _format_price_match(m)
+        if not formatted:
+            continue
+        amount = (m.group(2) or "").strip() or (m.group(4) or "").strip()
+        if _is_zero_price_amount(amount):
+            if zero_fallback is None:
+                zero_fallback = formatted
+            continue
+        return formatted
+    return zero_fallback
+
+
 def extract_price_hint(doc: DomNode) -> str:
     selector_getters: List[Callable[[], List[DomNode]]] = [
-        lambda: doc.find_all(lambda n: n.tag == "option" and n.has_attr("selected") and has_ancestor(n, lambda a: a.tag == "select" and a.attr("name").lower() == "billingcycle")),
-        lambda: doc.find_all(lambda n: n.tag == "option" and has_ancestor(n, lambda a: a.tag == "select" and a.attr("name").lower() == "billingcycle")),
-        lambda: doc.find_all(lambda n: n.has_class("amt") and has_ancestor(n, lambda a: a.elem_id().lower() == "producttotal")),
-        lambda: doc.find_all(lambda n: n.elem_id().lower() == "producttotal"),
-        lambda: doc.find_all(lambda n: n.has_class("amt") and has_ancestor(n, lambda a: a.has_class("total-due-today"))),
-        lambda: doc.find_all(lambda n: n.has_class("product-pricing")),
-        lambda: doc.find_all(lambda n: n.has_class("price")),
-        lambda: doc.find_all(lambda n: "price" in n.attr("class").lower()),
-        lambda: doc.find_all(lambda n: n.has_class("order-summary")),
+        lambda: doc.find_all(lambda n: n.tag == "option" and n.has_attr("selected") and has_ancestor(n, lambda a: a.tag == "select" and a.attr("name").lower() == "billingcycle"), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: n.tag == "option" and has_ancestor(n, lambda a: a.tag == "select" and a.attr("name").lower() == "billingcycle"), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: n.has_class("amt") and has_ancestor(n, lambda a: a.elem_id().lower() == "producttotal"), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: n.elem_id().lower() == "producttotal", exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: n.has_class("amt") and has_ancestor(n, lambda a: a.has_class("total-due-today")), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: n.has_class("product-pricing"), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: n.has_class("price"), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: "price" in n.attr("class").lower(), exclude_pred=is_related_or_upsell_section),
+        lambda: doc.find_all(lambda n: n.has_class("order-summary"), exclude_pred=is_related_or_upsell_section),
     ]
+    zero_fallback = ""
     for getter in selector_getters:
         for el in getter():
+            if el.is_hidden():
+                continue
             txt = el.text()
             if not txt or len(txt) > 180:
                 continue
             matched = match_price_in_text(txt)
             if matched:
+                amt_m = re.search(r"(\d[\d,]*(?:\.\d+)?)", matched)
+                if amt_m and _is_zero_price_amount(amt_m.group(1)):
+                    if not zero_fallback:
+                        zero_fallback = matched
+                    continue
                 return matched
-    body_sample = get_doc_body(doc).text()[:3000]
-    return match_price_in_text(body_sample) or ""
+    body_sample = get_doc_body(doc).text(exclude_pred=is_non_primary_product_section)[:3000]
+    body_matched = match_price_in_text(body_sample) or ""
+    if body_matched:
+        amt_m = re.search(r"(\d[\d,]*(?:\.\d+)?)", body_matched)
+        if not (amt_m and _is_zero_price_amount(amt_m.group(1))):
+            return body_matched
+    return zero_fallback or body_matched
 
 
 def select_focus_container(doc: DomNode, panel_type: str) -> Tuple[DomNode, Optional[Callable[[DomNode], bool]]]:
@@ -1820,32 +2244,77 @@ def select_focus_container(doc: DomNode, panel_type: str) -> Tuple[DomNode, Opti
         ]
     else:
         preds = [
-            lambda n: n.tag == "main",
-            lambda n: n.elem_id() == "main",
-            lambda n: n.elem_id() == "main-body",
+            lambda n: n.has_class("product-single"),
+            lambda n: n.has_class("product-main"),
+            lambda n: n.has_class("product__info-wrapper"),
+            lambda n: n.has_class("summary") and n.has_class("entry-summary"),
+            lambda n: n.elem_id() == "product-main",
             lambda n: n.has_class("product-detail"),
             lambda n: n.has_class("product-page"),
             lambda n: n.has_class("order-container"),
             lambda n: n.elem_id() == "order-boxes",
+            lambda n: n.tag == "main",
+            lambda n: n.elem_id() == "main",
+            lambda n: n.elem_id() == "main-body",
         ]
 
     for pred in preds:
-        found = doc.find_first(pred)
-        if found is not None and len(found.text()) >= 8:
-            return found, None
+        found = doc.find_first(lambda n: pred(n) and not n.is_hidden())
+        if found is not None:
+            if len(found.text(exclude_pred=is_non_primary_product_section)) >= 8:
+                return found, is_non_primary_product_section
+            if len(found.text()) >= 8:
+                return found, None
 
     body = get_doc_body(doc)
-    stripped_text = body.text(exclude_pred=is_chrome_layout_node)
+    stripped_text = body.text(exclude_pred=is_non_primary_product_section)
     if len(stripped_text) >= 8:
-        return body, is_chrome_layout_node
+        return body, is_non_primary_product_section
     return body, None
 
 
 def has_product_config_element(doc: DomNode) -> bool:
     return doc.find_first(
-        lambda n: n.elem_id() in ("frmConfigureProduct", "inputBillingcycle", "btnCompleteProductConfig")
-        or (n.tag == "select" and n.attr("name").lower() == "billingcycle")
+        lambda n: not n.is_hidden()
+        and (
+            n.elem_id() in ("frmConfigureProduct", "inputBillingcycle", "btnCompleteProductConfig")
+            or (n.tag == "select" and n.attr("name").lower() == "billingcycle")
+        )
     ) is not None
+
+
+VPS_CONFIG_PASSWORD_NAMES = {
+    "rootpw",
+    "root_password",
+    "rootpassword",
+    "server_password",
+    "vps_password",
+    "os_password",
+    "vm_password",
+    "ssh_password",
+}
+
+
+def _is_login_password_input(n: DomNode) -> bool:
+    if n.tag != "input" or n.attr("type").lower() != "password" or n.is_hidden():
+        return False
+    name = n.attr("name").strip().lower()
+    eid = n.elem_id().lower()
+    if name in VPS_CONFIG_PASSWORD_NAMES or eid in VPS_CONFIG_PASSWORD_NAMES:
+        return False
+    if "rootpw" in name or "rootpw" in eid or "root_pass" in name or "root-pass" in eid:
+        return False
+    parent = n.parent
+    while parent is not None:
+        if parent.tag == "form":
+            if parent.find_first(
+                lambda c: c.tag in ("input", "select")
+                and c.attr("name").strip().lower() in ("hostname", "ns1prefix", "ns2prefix", "billingcycle", "pid")
+            ) is not None:
+                return False
+            break
+        parent = parent.parent
+    return True
 
 
 def detect_login_wall(final_url_lower: str, doc: DomNode) -> Optional[Dict[str, Any]]:
@@ -1858,9 +2327,10 @@ def detect_login_wall(final_url_lower: str, doc: DomNode) -> Optional[Dict[str, 
     is_login_path = bool(LOGIN_URL_PATH_RE.search(path_lower)) or (
         path_lower.endswith("/clientarea.php") and "action=product" not in final_url_lower
     )
-    has_pw = doc.find_first(lambda n: n.tag == "input" and n.attr("type").lower() == "password") is not None
+    has_pw = doc.find_first(_is_login_password_input) is not None
     headings = [get_doc_title(doc)]
-    for h in doc.find_all(lambda n: n.tag in ("h1", "h2"))[:2]:
+    visible_headings = [h for h in doc.find_all(lambda n: n.tag in ("h1", "h2")) if not h.is_hidden()][:2]
+    for h in visible_headings:
         headings.append(h.text())
     title_and_heading = " ".join(headings).lower()
     has_login_heading = bool(LOGIN_HEADING_RE.search(title_and_heading))
@@ -1878,12 +2348,14 @@ def detect_soft_not_found_or_maintenance(doc: DomNode) -> Optional[Dict[str, Any
     if has_product_config_element(doc):
         return None
     chunks = [get_doc_title(doc)]
-    els = doc.find_all(
-        lambda n: n.tag in ("h1", "h2") or n.has_class("alert-danger") or n.has_class("errorbox")
-    )[:4]
+    els = [
+        el for el in doc.find_all(
+            lambda n: n.tag in ("h1", "h2") or n.has_class("alert-danger") or n.has_class("errorbox")
+        )
+        if not el.is_hidden()
+    ][:4]
     for el in els:
-        if not el.is_hidden():
-            chunks.append(el.text())
+        chunks.append(el.text())
     combined = "\n".join(chunks)
     if MAINTENANCE_RE.search(combined):
         return {
@@ -1909,6 +2381,68 @@ def detect_soft_not_found_or_maintenance(doc: DomNode) -> Optional[Dict[str, Any
     return None
 
 
+WHMCS_NON_PRODUCT_STORE_SEGMENTS = {
+    "cart", "view", "checkout", "domain", "domains",
+    "login", "register", "announcements", "knowledgebase",
+}
+
+
+def _is_friendly_store_path(path_lower: str) -> bool:
+    marker = "/store/"
+    idx = path_lower.find(marker)
+    if idx < 0:
+        return False
+    after_store = path_lower[idx + len(marker):].strip("/")
+    if not after_store:
+        return False
+    segments = [seg for seg in after_store.split("/") if seg]
+    if len(segments) < 2:
+        return False
+    if segments[0] in WHMCS_NON_PRODUCT_STORE_SEGMENTS:
+        return False
+    if segments[-1] in WHMCS_NON_PRODUCT_STORE_SEGMENTS or segments[-1] == "index.php":
+        return False
+    return True
+
+
+def is_whmcs_friendly_product_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url or "")
+        path = (parsed.path or "").lower()
+        if _is_friendly_store_path(path):
+            return True
+        for k, v in urllib.parse.parse_qsl(parsed.query or "", keep_blank_values=False):
+            if k.lower() == "rp" and _is_friendly_store_path(v.lower()):
+                return True
+        return False
+    except Exception:
+        path = (url or "").split("?", 1)[0].split("#", 1)[0].lower()
+        return _is_friendly_store_path(path)
+
+
+def is_single_product_oos_page(doc: DomNode) -> bool:
+    body = get_doc_body(doc)
+    if find_top_level_oos_banner_signal(body) is None:
+        return False
+    product_cards = body.find_all(
+        lambda n: not n.is_hidden()
+        and n.has_class("product")
+        and has_ancestor(n, lambda a: a.elem_id().lower() == "products" or a.has_class("products"))
+    )
+    if len(product_cards) >= 2:
+        return False
+    standalone_order_btns = body.find_all(
+        lambda n: not n.is_hidden()
+        and n.has_class("btn-order-now")
+        and not has_ancestor(
+            n,
+            lambda a: a.has_class("product")
+            and has_ancestor(a, lambda p: p.elem_id().lower() == "products" or p.has_class("products")),
+        )
+    )
+    return (len(product_cards) + len(standalone_order_btns)) < 2
+
+
 def detect_whmcs_redirect_away(
     panel_type: str,
     resolved_url: str,
@@ -1926,10 +2460,21 @@ def detect_whmcs_redirect_away(
         return None
     if WHMCS_PID_QUERY_RE.search(fin_low) or "confproduct" in fin_low:
         return None
+    if is_whmcs_friendly_product_url(final_url):
+        return None
     has_cfg = doc.find_first(
-        lambda n: n.elem_id() in ("frmConfigureProduct", "inputBillingcycle")
-        or (n.tag == "select" and n.attr("name").lower() == "billingcycle")
-        or (n.tag == "input" and n.attr("name").lower() == "pid")
+        lambda n: (
+            not n.is_hidden()
+            and (
+                n.elem_id() in ("frmConfigureProduct", "inputBillingcycle")
+                or (n.tag == "select" and n.attr("name").lower() == "billingcycle")
+            )
+        )
+        or (
+            n.tag == "input"
+            and n.attr("name").lower() == "pid"
+            and (n.parent is None or not n.parent.is_hidden())
+        )
     ) is not None
     if has_cfg:
         return None
@@ -1940,7 +2485,25 @@ def detect_whmcs_redirect_away(
             "errorMessage": None,
             "isTransient": False,
         }
-    if "/cart.php" in fin_low or "/store" in fin_low:
+    try:
+        fin_parsed = urllib.parse.urlparse(final_url)
+        fin_path = (fin_parsed.path or "").lower()
+        fin_query = (fin_parsed.query or "").lower()
+    except Exception:
+        fin_path = ""
+        fin_query = ""
+    redirected_to_store_or_catalog = (
+        "/cart.php" in fin_low
+        or "/store" in fin_low
+        or (
+            (not fin_path or fin_path == "/" or fin_path.endswith("/index.php"))
+            and ("a=" not in fin_query)
+            and ("pid=" not in fin_query)
+        )
+    )
+    if redirected_to_store_or_catalog:
+        if is_single_product_oos_page(doc):
+            return None
         return {
             "status": "CHECK_ERROR",
             "signal": "商品链接已跳转至目录页",
@@ -1970,7 +2533,10 @@ def find_oos_element_signal(
         if el.attr("data-stock") == "0" or el.attr("data-in-stock").lower() == "false":
             return "检测到库存属性为 0"
 
-    alert_classes = {"alert-danger", "alert-warning", "errorbox", "qty", "stock-status", "availability", "product-status"}
+    alert_classes = {
+        "alert-danger", "alert-warning", "errorbox", "qty", "stock-status",
+        "availability", "product-status", "message-box", "panel-danger",
+    }
     alerts = root.find_all(
         lambda n: bool(n.classes() & alert_classes),
         exclude_pred=exclude_pred,
@@ -1989,19 +2555,32 @@ def find_oos_element_signal(
 
 
 def find_top_level_oos_banner_signal(body: DomNode) -> Optional[str]:
-    banners = body.find_all(lambda n: n.has_class("alert-danger") or n.has_class("errorbox"))
+    explicit_oos_cls = {"out-of-stock", "outofstock", "sold-out", "soldout", "stock-empty"}
+    banner_cls = {"alert-danger", "errorbox", "message-box", "panel-danger"}
+
+    def _is_banner(n: DomNode) -> bool:
+        clz = n.classes()
+        if clz & banner_cls or clz & explicit_oos_cls:
+            return True
+        cls_raw = n.attr("class").lower()
+        return ("out-of-stock" in cls_raw) or ("sold-out" in cls_raw)
+
+    banners = body.find_all(_is_banner, exclude_pred=is_related_or_upsell_section)
     for el in banners:
         if el.is_hidden():
             continue
-        txt = strip_negated_oos_phrases(el.text())
-        if not txt or len(txt) > 300:
+        raw_txt = el.text()
+        if not raw_txt or len(raw_txt) > 300:
             continue
+        txt = strip_negated_oos_phrases(raw_txt)
         kw = find_first_oos_keyword(txt)
         if kw:
             return "页面提示栏命中缺货：" + kw
         cnt = extract_explicit_stock_count(txt)
         if cnt is not None and cnt[0] == 0:
             return "库存提示为 0（%s）" % cnt[1]
+        if (el.classes() & explicit_oos_cls) and txt.strip():
+            return "页面提示栏命中缺货：" + raw_txt[:40]
     return None
 
 
@@ -2068,7 +2647,7 @@ def inspect_purchase_buttons(
             or el.elem_id().lower() in ("btncompleteproductconfig", "btncheckout")
             or el.has_class("btn-order-now")
             or el.has_class("order-button")
-            or (lower == "continue" and is_submit_inside_order_form(el))
+            or (lower in ("continue", "继续", "下一步") and is_submit_inside_order_form(el))
         )
         if is_oos_btn:
             disabled.append(label)
@@ -2080,28 +2659,50 @@ def inspect_purchase_buttons(
     return enabled, disabled
 
 
+NON_ORDER_FORM_TOKENS = (
+    "promo", "coupon", "discount", "currency", "search", "newsletter",
+    "subscribe", "waitlist", "notify", "login", "dologin", "signin",
+    "register", "signup", "logout", "pwreset", "forgot",
+)
+
+
 def has_active_order_form(
     root: DomNode,
     exclude_pred: Optional[Callable[[DomNode], bool]],
 ) -> bool:
     for form in root.find_all(lambda n: n.tag == "form", exclude_pred=exclude_pred):
+        if form.is_hidden():
+            continue
         action = form.attr("action").lower()
         fid = form.elem_id().lower()
+        fcls = form.attr("class").lower()
+        fname = form.attr("name").lower()
+        form_meta = " ".join((action, fid, fcls, fname))
+        has_core_field = form.find_first(
+            lambda n: (n.tag == "select" and n.attr("name").lower() == "billingcycle" and not n.is_hidden())
+            or (n.tag == "input" and n.attr("name").lower() in ("pid", "hostname"))
+        ) is not None
+        if not has_core_field and any(tok in form_meta for tok in NON_ORDER_FORM_TOKENS):
+            continue
         is_order = (
-            any(k in fid for k in ("configure", "order", "checkout"))
+            has_core_field
+            or any(k in fid for k in ("configure", "order", "checkout"))
             or any(k in action for k in ("cart", "order", "checkout"))
-            or form.find_first(
-                lambda n: (n.tag == "select" and n.attr("name").lower() == "billingcycle")
-                or (n.tag == "input" and n.attr("name").lower() in ("pid", "hostname"))
-            ) is not None
         )
         if not is_order:
             continue
-        sub = form.find_first(
+        for sub in form.find_all(
             lambda n: (n.tag == "button" and n.attr("type").lower() in ("", "submit"))
             or (n.tag == "input" and n.attr("type").lower() == "submit")
-        )
-        if sub is not None and not sub.is_disabled():
+        ):
+            if sub.is_hidden() or sub.is_disabled():
+                continue
+            sub_label = (sub.attr("value").strip() if sub.tag == "input" else sub.text()).lower()
+            if sub_label and (
+                any(p in sub_label for p in OOS_BUTTON_PHRASES)
+                or any(p in sub_label for p in IGNORED_BUTTON_PHRASES)
+            ):
+                continue
             return True
     return False
 
@@ -2214,16 +2815,32 @@ def evaluate_stock_status(
         return whmcs_redir
 
     focus_root, exclude_pred = select_focus_container(doc, panel_type)
-    focus_text = focus_root.collect_visible_text_with_input_values(exclude_pred=exclude_pred)
+    enabled_btns, disabled_btns = inspect_purchase_buttons(focus_root, exclude_pred)
+    has_form_ctx = (
+        has_product_config_element(doc)
+        or has_active_order_form(focus_root, exclude_pred)
+        or bool(enabled_btns)
+    )
+
+    def _text_exclude_pred(n: DomNode) -> bool:
+        if exclude_pred is not None and exclude_pred(n):
+            return True
+        if has_form_ctx and n.tag == "option" and has_ancestor(n, lambda a: a.tag == "select"):
+            return True
+        return False
+
+    focus_text = focus_root.collect_visible_text_with_input_values(exclude_pred=_text_exclude_pred)
     sanitized_focus = strip_negated_oos_phrases(focus_text)
 
     oos_el_sig = find_oos_element_signal(focus_root, exclude_pred)
-    if oos_el_sig is None and focus_root is not body:
+    if oos_el_sig is None and (focus_root is not body or exclude_pred is not None):
         oos_el_sig = find_top_level_oos_banner_signal(body)
     if oos_el_sig is not None:
         return {"status": "OUT_OF_STOCK", "signal": oos_el_sig, "errorMessage": None, "isTransient": False}
 
-    stock_count = extract_explicit_stock_count(sanitized_focus)
+    stock_count = extract_element_stock_count(focus_root, _text_exclude_pred)
+    if stock_count is None:
+        stock_count = extract_explicit_stock_count(sanitized_focus)
     if stock_count is not None and stock_count[0] == 0:
         return {
             "status": "OUT_OF_STOCK",
@@ -2236,22 +2853,29 @@ def evaluate_stock_status(
     if oos_phrase is not None:
         return {"status": "OUT_OF_STOCK", "signal": "命中缺货标识：" + oos_phrase, "errorMessage": None, "isTransient": False}
 
-    enabled_btns, disabled_btns = inspect_purchase_buttons(focus_root, exclude_pred)
     if (enabled_btns or disabled_btns) and (not enabled_btns) and disabled_btns:
         return {"status": "OUT_OF_STOCK", "signal": "购买按钮已禁用：" + disabled_btns[0], "errorMessage": None, "isTransient": False}
 
     if panel_type == "WHMCS":
         whmcs_form = focus_root.find_first(
-            lambda n: n.elem_id() in ("frmConfigureProduct", "btnCompleteProductConfig")
-            or (n.tag == "form" and "cart.php" in n.attr("action").lower()),
+            lambda n: not n.is_hidden()
+            and (
+                n.elem_id() in ("frmConfigureProduct", "btnCompleteProductConfig")
+                or (n.tag == "form" and "cart.php" in n.attr("action").lower())
+            ),
             exclude_pred=exclude_pred,
         )
         has_cycle = focus_root.find_first(
-            lambda n: (n.tag == "select" and n.attr("name").lower() == "billingcycle") or n.elem_id() == "inputBillingcycle",
+            lambda n: not n.is_hidden()
+            and (
+                (n.tag == "select" and n.attr("name").lower() == "billingcycle")
+                or n.elem_id() == "inputBillingcycle"
+            ),
             exclude_pred=exclude_pred,
         ) is not None
         complete_btn = focus_root.find_first(
-            lambda n: n.elem_id() in ("btnCompleteProductConfig", "btnCheckout"),
+            lambda n: not n.is_hidden()
+            and n.elem_id() in ("btnCompleteProductConfig", "btnCheckout"),
             exclude_pred=exclude_pred,
         )
         if complete_btn is not None and complete_btn.is_disabled():
@@ -2278,7 +2902,15 @@ def evaluate_stock_status(
     if in_phrase is not None:
         return {"status": "IN_STOCK", "signal": "命中现货标识：" + in_phrase, "errorMessage": None, "isTransient": False}
 
-    broader_oos = find_first_oos_keyword(strip_negated_oos_phrases(full_visible))
+    def _broader_exclude_pred(n: DomNode) -> bool:
+        if is_related_or_upsell_section(n):
+            return True
+        if has_form_ctx and n.tag == "option" and has_ancestor(n, lambda a: a.tag == "select"):
+            return True
+        return False
+
+    broader_text = body.collect_visible_text_with_input_values(exclude_pred=_broader_exclude_pred)
+    broader_oos = find_first_oos_keyword(strip_negated_oos_phrases(broader_text))
     if broader_oos is not None:
         return {"status": "OUT_OF_STOCK", "signal": "页面提示缺货：" + broader_oos, "errorMessage": None, "isTransient": False}
 
@@ -2401,6 +3033,65 @@ def validate_http_error_status(
     return None
 
 
+def read_bounded_with_deadline(resp: Any, max_bytes: int, total_timeout_sec: float) -> bytes:
+    deadline = time.monotonic() + max(1.0, float(total_timeout_sec))
+    chunks: List[bytes] = []
+    total = 0
+    chunk_size = 32768
+    while total < max_bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP body read exceeded total deadline (%.1fs)" % total_timeout_sec)
+        to_read = min(chunk_size, max_bytes - total)
+        part = resp.read(to_read)
+        if not part:
+            break
+        chunks.append(part)
+        total += len(part)
+    return b"".join(chunks)
+
+
+class _RedirectHandler308(urllib.request.HTTPRedirectHandler):
+    def http_error_308(self, req: Any, fp: Any, code: int, msg: Any, headers: Any) -> Any:
+        return self.http_error_302(req, fp, 307, msg, headers)
+
+
+def sanitize_url_for_urllib(url: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if not parts.scheme or not parts.netloc:
+            return url
+        host = parts.hostname or ""
+        try:
+            ascii_host = host.encode("idna").decode("ascii")
+        except Exception:
+            ascii_host = host
+        if ":" in ascii_host and not ascii_host.startswith("["):
+            ascii_host = "[%s]" % ascii_host
+        netloc = ascii_host
+        if parts.username is not None:
+            user = urllib.parse.quote(urllib.parse.unquote(parts.username), safe="")
+            if parts.password is not None:
+                pw = urllib.parse.quote(urllib.parse.unquote(parts.password), safe="")
+                netloc = "%s:%s@%s" % (user, pw, netloc)
+            else:
+                netloc = "%s@%s" % (user, netloc)
+        if parts.port is not None:
+            netloc = "%s:%d" % (netloc, parts.port)
+        path = urllib.parse.quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+        query = urllib.parse.quote(parts.query, safe="=&/:@!$'*+,;?-._~%")
+        fragment = urllib.parse.quote(parts.fragment, safe="/?:@!$&'()*+,;=-._~%")
+        return urllib.parse.urlunsplit((parts.scheme, netloc, path, query, fragment))
+    except Exception:
+        return url
+
+
+_META_CHARSET_RE = re.compile(
+    r"<meta\b[^>]*\bcharset\s*=\s*[\"']?\s*([A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
+
+
 def decode_http_bytes(raw_bytes: bytes, headers: Any) -> str:
     data = raw_bytes or b""
     encoding = ""
@@ -2413,29 +3104,227 @@ def decode_http_bytes(raw_bytes: bytes, headers: Any) -> str:
             data = gzip.decompress(data)
         except Exception:
             pass
-    charset = "utf-8"
-    m = re.search(r"charset=([A-Za-z0-9._-]+)", content_type, re.IGNORECASE)
+    elif "deflate" in encoding and data:
+        try:
+            data = zlib.decompress(data)
+        except Exception:
+            try:
+                data = zlib.decompress(data, -zlib.MAX_WBITS)
+            except Exception:
+                pass
+    charset = ""
+    m = re.search(r"charset\s*=\s*[\"']?\s*([A-Za-z0-9._-]+)", content_type, re.IGNORECASE)
     if m:
         charset = m.group(1).strip()
+    if not charset and data:
+        head_ascii = data[:4096].decode("ascii", errors="ignore")
+        mm = _META_CHARSET_RE.search(head_ascii)
+        if mm:
+            charset = mm.group(1).strip()
+    if not charset:
+        charset = "utf-8"
     try:
-        return data.decode(charset, errors="replace")
+        decoded = data.decode(charset, errors="replace")
     except LookupError:
-        return data.decode("utf-8", errors="replace")
+        decoded = data.decode("utf-8", errors="replace")
+    if decoded.startswith("\ufeff"):
+        decoded = decoded.lstrip("\ufeff")
+    return decoded
 
 
 def normalize_flaresolverr_base(raw_base: str) -> str:
     s = (raw_base or "").strip()
     if not s:
         return ""
-    if not s.lower().startswith("http://") and not s.lower().startswith("https://"):
+    low = s.lower()
+    if not low.startswith("http://") and not low.startswith("https://"):
+        if NON_HTTP_SCHEME_RE.match(s):
+            return ""
         s = "http://" + s
-    return s.rstrip("/")
+    s = s.rstrip("/")
+    while s.lower().endswith("/v1"):
+        s = s[:-3].rstrip("/")
+    try:
+        parsed = urllib.parse.urlparse(s)
+        if parsed.scheme.lower() not in ("http", "https") or not (parsed.hostname or "").strip():
+            return ""
+    except Exception:
+        return ""
+    return s
 
 
-def call_flaresolverr(fs_cfg: Dict[str, Any], target_url: str) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
+def is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+_FLARESOLVERR_THREAD_LOCK = threading.Lock()
+
+
+def _flaresolverr_lock_wait_seconds() -> float:
+    raw = os.environ.get("ANODE_FLARESOLVERR_LOCK_WAIT_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.1, min(60.0, float(raw)))
+        except ValueError:
+            pass
+    return 25.0
+
+
+def acquire_flaresolverr_lock(lock_dir: Optional[str], max_wait_sec: Optional[float] = None) -> Tuple[Optional[Any], bool]:
+    if not lock_dir:
+        return None, False
+    expanded = os.path.abspath(os.path.expanduser(lock_dir))
+    if not os.path.isdir(expanded):
+        return None, False
+    wait_sec = _flaresolverr_lock_wait_seconds() if max_wait_sec is None else max(0.05, float(max_wait_sec))
+    lock_path = os.path.join(expanded, ".flaresolverr.lock")
+    fh = None
+    try:
+        fh = open(lock_path, "a+", encoding="utf-8")
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        deadline = time.monotonic() + wait_sec
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fh, False
+            except (BlockingIOError, OSError):
+                if time.monotonic() >= deadline:
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+                    return None, True
+                time.sleep(min(0.25, max(0.02, deadline - time.monotonic())))
+    except OSError:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        return None, False
+
+
+def release_flaresolverr_lock(fh: Optional[Any]) -> None:
+    if fh is None:
+        return
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        fh.close()
+    except OSError:
+        pass
+
+
+def extract_flaresolverr_error_detail(raw_body: str) -> Optional[str]:
+    if not raw_body or not raw_body.strip():
+        return None
+    try:
+        parsed = json.loads(raw_body)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    for key in ("message", "detail", "error"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if str(parsed.get("status", "")).lower() in ("error", "warning"):
+        return "FlareSolverr 未能解开验证"
+    return None
+
+
+_OOM_WORD_RE = re.compile(r"\boom\b", re.IGNORECASE)
+
+
+def format_flaresolverr_error(raw_message: str, status_code: int) -> Tuple[str, bool]:
+    cleaned = re.sub(r"\s+", " ", (raw_message or "")).strip()
+    for _ in range(6):
+        updated = re.sub(
+            r"^(?:error:\s*|error solving the challenge\.?\s*|message:\s*|unknown error:\s*)",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    if not cleaned:
+        cleaned = "FlareSolverr 未能解开验证"
+    full_low = cleaned.lower()
+    summary = cleaned[:160]
+    if any(k in full_low for k in ("timeout after", "maximum timeout", "timed out", "func_timeout")):
+        return (
+            "FlareSolverr 解盾超时（%s）：可能遇到强人机验证或托管机房 IP 受限，可调大超时预算、重建最新 FlareSolverr 容器或更换出口" % summary,
+            True,
+        )
+    if any(k in full_low for k in ("cloudflare has blocked", "ip is banned", "access denied")):
+        return (
+            "FlareSolverr 出口 IP 被 Cloudflare 拦截（%s），建议更换托管节点或外部解盾服务" % summary,
+            False,
+        )
+    if (
+        any(k in full_low for k in (
+            "page crash",
+            "session deleted",
+            "cannot connect to chrome",
+            "chrome failed to start",
+            "devtoolsactiveport",
+            "chrome not reachable",
+            "target window already closed",
+            "out of memory",
+            "unable to connect to webdriver",
+        ))
+        or bool(_OOM_WORD_RE.search(full_low))
+        or ("webdriver" in full_low and "crash" in full_low)
+    ):
+        return (
+            "FlareSolverr 内置浏览器崩溃或内存不足（%s），建议检查 VPS 可用内存并在托管向导重建容器" % summary,
+            True,
+        )
+    if any(k in full_low for k in (
+        "net::err_",
+        "err_name_not_resolved",
+        "err_connection_",
+        "err_ssl_",
+        "err_tunnel_",
+    )):
+        return (
+            "FlareSolverr 访问目标站网络异常（%s），请检查容器 DNS 与网络连通性" % summary,
+            True,
+        )
+    if any(k in full_low for k in ("captcha", "turnstile", "could not bypass", "challenge not solved")):
+        return (
+            "FlareSolverr 无法自动通过人机验证（%s）" % summary,
+            False,
+        )
+    if status_code == 429 or ("pool" in full_low and any(k in full_low for k in ("saturated", "busy", "exhausted"))):
+        return (
+            "FlareSolverr 解盾队列繁忙（%s），稍后将自动重试" % summary,
+            True,
+        )
+    is_transient = (500 <= status_code <= 599) or (status_code == 429)
+    if status_code != 200:
+        return "FlareSolverr (HTTP %d)：%s" % (status_code, summary), is_transient
+    return "FlareSolverr：%s" % summary, False
+
+
+def call_flaresolverr(
+    fs_cfg: Dict[str, Any],
+    target_url: str,
+    lock_dir: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool, bool]:
     base = normalize_flaresolverr_base(str(fs_cfg.get("baseUrl", "")))
     if not base:
-        return None, "FlareSolverr 地址未配置", False
+        return None, "FlareSolverr 地址未配置", False, False
     max_timeout_ms = int(fs_cfg.get("maxTimeoutMillis") or 60000)
     max_timeout_ms = max(15000, min(120000, max_timeout_ms))
     payload = json.dumps({
@@ -2444,7 +3333,7 @@ def call_flaresolverr(fs_cfg: Dict[str, Any], target_url: str) -> Tuple[Optional
         "maxTimeout": max_timeout_ms,
     }).encode("utf-8")
     req = urllib.request.Request(
-        base + "/v1",
+        sanitize_url_for_urllib(base + "/v1"),
         data=payload,
         method="POST",
         headers={
@@ -2452,33 +3341,92 @@ def call_flaresolverr(fs_cfg: Dict[str, Any], target_url: str) -> Tuple[Optional
             "Accept": "application/json",
         },
     )
-    timeout_sec = (max_timeout_ms / 1000.0) + 15.0
+    timeout_sec = (max_timeout_ms / 1000.0) + 25.0
+    loopback = is_loopback_url(base)
+    wait_sec = _flaresolverr_lock_wait_seconds()
+    thread_locked = False
+    lock_fh = None
+    status_code = 0
+    body = ""
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            status_code = getattr(resp, "status", 200)
-            body = decode_http_bytes(resp.read(MAX_FLARESOLVERR_BYTES), resp.headers)
+        if loopback:
+            thread_locked = _FLARESOLVERR_THREAD_LOCK.acquire(timeout=wait_sec)
+            if not thread_locked:
+                return None, "FlareSolverr 解盾队列繁忙（并发锁等待超时），稍后将自动重试", True, False
+            lock_fh, timed_out = acquire_flaresolverr_lock(lock_dir, max_wait_sec=wait_sec)
+            if timed_out:
+                return None, "FlareSolverr 解盾队列繁忙（本机锁等待超时），稍后将自动重试", True, False
+        if loopback:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=timeout_sec) as resp:
+                status_code = getattr(resp, "status", 200)
+                body = decode_http_bytes(
+                    read_bounded_with_deadline(resp, MAX_FLARESOLVERR_BYTES, timeout_sec + 5.0),
+                    resp.headers,
+                )
+        else:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                status_code = getattr(resp, "status", 200)
+                body = decode_http_bytes(
+                    read_bounded_with_deadline(resp, MAX_FLARESOLVERR_BYTES, timeout_sec + 5.0),
+                    resp.headers,
+                )
     except urllib.error.HTTPError as err:
-        return None, "FlareSolverr 服务响应 HTTP %d" % err.code, (500 <= err.code <= 599)
+        status_code = int(err.code)
+        try:
+            body = decode_http_bytes(
+                read_bounded_with_deadline(err, MAX_FLARESOLVERR_BYTES, 15.0),
+                err.headers,
+            )
+        except Exception:
+            body = ""
+        finally:
+            try:
+                err.close()
+            except Exception:
+                pass
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as err:
-        return None, "FlareSolverr 服务不可达：%s" % str(err)[:80], True
+        return None, "FlareSolverr 服务不可达：%s" % str(err)[:80], True, True
     except Exception as err:
-        return None, "FlareSolverr 调用异常：%s" % str(err)[:80], False
+        return None, "FlareSolverr 调用异常：%s" % str(err)[:80], False, False
+    finally:
+        release_flaresolverr_lock(lock_fh)
+        if thread_locked:
+            _FLARESOLVERR_THREAD_LOCK.release()
 
     if status_code != 200:
-        return None, "FlareSolverr 服务响应 HTTP %d" % status_code, (500 <= status_code <= 599)
+        err_detail = extract_flaresolverr_error_detail(body)
+        is_unreach = status_code in (502, 503, 504)
+        if err_detail:
+            msg, is_transient = format_flaresolverr_error(err_detail, status_code)
+            return None, msg, is_transient, is_unreach
+        return (
+            None,
+            "FlareSolverr 服务响应 HTTP %d" % status_code,
+            (500 <= status_code <= 599 or status_code == 429),
+            is_unreach,
+        )
     try:
         decoded = json.loads(body)
     except Exception:
-        return None, "FlareSolverr 响应解析失败", True
+        return None, "FlareSolverr 响应解析失败", True, False
+    if not isinstance(decoded, dict):
+        return None, "FlareSolverr 响应解析失败", True, False
     if str(decoded.get("status", "")).lower() != "ok":
-        msg = str(decoded.get("message") or "FlareSolverr 未能解开验证")
-        return None, "FlareSolverr：" + msg, False
+        raw_msg = str(
+            decoded.get("message")
+            or decoded.get("detail")
+            or decoded.get("error")
+            or "FlareSolverr 未能解开验证"
+        )
+        msg, is_transient = format_flaresolverr_error(raw_msg, status_code)
+        return None, msg, is_transient, False
     solution = decoded.get("solution")
     if not isinstance(solution, dict):
-        return None, "FlareSolverr 响应缺少 solution", False
+        return None, "FlareSolverr 响应缺少 solution", False, False
     html_resp = str(solution.get("response") or "")
     if not html_resp.strip():
-        return None, "FlareSolverr 返回了空页面", False
+        return None, "FlareSolverr 返回了空页面", False, False
     sol_status = int(solution.get("status") or 200)
     if sol_status <= 0:
         sol_status = 200
@@ -2486,7 +3434,7 @@ def call_flaresolverr(fs_cfg: Dict[str, Any], target_url: str) -> Tuple[Optional
         "html": html_resp,
         "finalUrl": str(solution.get("url") or target_url),
         "httpStatusCode": sol_status,
-    }, None, False
+    }, None, False, False
 
 
 def analyze_via_flaresolverr(
@@ -2499,8 +3447,9 @@ def analyze_via_flaresolverr(
     custom_in_kw: str,
     custom_out_kw: str,
     fs_cfg: Dict[str, Any],
+    lock_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
-    solved, fail_reason, is_transient = call_flaresolverr(fs_cfg, target_url)
+    solved, fail_reason, is_transient, is_unreachable = call_flaresolverr(fs_cfg, target_url, lock_dir=lock_dir)
     if solved is None:
         return {
             "rawUrl": raw_url,
@@ -2517,6 +3466,7 @@ def analyze_via_flaresolverr(
             "usedFlareSolverr": False,
             "checkedAtEpochMillis": checked_at,
             "_isBlock": True,
+            "_fsUnreachable": is_unreachable,
         }
     solved_url = solved["finalUrl"] or target_url
     solved_status = int(solved["httpStatusCode"])
@@ -2563,6 +3513,8 @@ def analyze_url(
     custom_out_kw: str = "",
     fs_cfg: Optional[Dict[str, Any]] = None,
     cf_cache: Optional[Dict[str, int]] = None,
+    lock_dir: Optional[str] = None,
+    cf_cache_lock: Optional[Any] = None,
 ) -> Dict[str, Any]:
     checked_at = now_millis()
     resolved_url = resolve_order_url(raw_url)
@@ -2592,46 +3544,100 @@ def analyze_url(
     except Exception:
         target_host = ""
 
+    def _cf_get(host: str) -> Optional[int]:
+        if cf_cache is None or not host:
+            return None
+        if cf_cache_lock is not None:
+            with cf_cache_lock:
+                val = cf_cache.get(host)
+        else:
+            val = cf_cache.get(host)
+        return val if isinstance(val, int) else None
+
+    def _cf_set(host: str, ts: int) -> None:
+        if cf_cache is None or not host:
+            return
+        if cf_cache_lock is not None:
+            with cf_cache_lock:
+                cf_cache[host] = ts
+        else:
+            cf_cache[host] = ts
+
+    def _cf_pop(host: str) -> None:
+        if cf_cache is None or not host:
+            return
+        if cf_cache_lock is not None:
+            with cf_cache_lock:
+                cf_cache.pop(host, None)
+        else:
+            cf_cache.pop(host, None)
+
+    fs_unreachable_result: Optional[Dict[str, Any]] = None
     if fs_enabled and cf_cache is not None and target_host:
-        recorded_at = cf_cache.get(target_host)
-        if isinstance(recorded_at, int) and 0 <= (checked_at - recorded_at) < CF_HOST_CACHE_TTL_MILLIS:
-            return analyze_via_flaresolverr(
+        recorded_at = _cf_get(target_host)
+        if recorded_at is not None and 0 <= (checked_at - recorded_at) < CF_HOST_CACHE_TTL_MILLIS:
+            fs_res = analyze_via_flaresolverr(
                 raw_url, resolved_url, resolved_url, 0, initial_panel,
                 checked_at, custom_in_kw, custom_out_kw, fs_cfg or {},
+                lock_dir=lock_dir,
             )
-        elif target_host in cf_cache:
-            cf_cache.pop(target_host, None)
+            if not fs_res.get("_fsUnreachable"):
+                return fs_res
+            # FlareSolverr is unreachable: attempt a single direct-fetch fallback
+            # in case the merchant lifted CF protection.
+            fs_unreachable_result = fs_res
+        elif recorded_at is not None:
+            _cf_pop(target_host)
 
+    request_url = sanitize_url_for_urllib(resolved_url)
     req = urllib.request.Request(
-        resolved_url,
+        request_url,
         method="GET",
         headers={
             "User-Agent": DEFAULT_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Accept-Encoding": "gzip",
+            "Accept-Encoding": "gzip, deflate",
             "Cache-Control": "no-cache",
         },
+    )
+    cookie_jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        _RedirectHandler308(),
+        urllib.request.HTTPCookieProcessor(cookie_jar),
     )
     status_code = 0
     final_url = resolved_url
     cf_mitigated = ""
     raw_body = ""
     try:
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
+        with opener.open(req, timeout=15.0) as resp:
             status_code = getattr(resp, "status", 200)
             final_url = resp.geturl() or resolved_url
             cf_mitigated = resp.headers.get("cf-mitigated") or ""
-            raw_body = decode_http_bytes(resp.read(MAX_BODY_BYTES), resp.headers)
+            raw_body = decode_http_bytes(
+                read_bounded_with_deadline(resp, MAX_BODY_BYTES, 20.0),
+                resp.headers,
+            )
     except urllib.error.HTTPError as err:
         status_code = int(err.code)
         final_url = err.geturl() or resolved_url
         cf_mitigated = (err.headers.get("cf-mitigated") if err.headers else "") or ""
         try:
-            raw_body = decode_http_bytes(err.read(MAX_BODY_BYTES), err.headers)
+            raw_body = decode_http_bytes(
+                read_bounded_with_deadline(err, MAX_BODY_BYTES, 10.0),
+                err.headers,
+            )
         except Exception:
             raw_body = ""
+        finally:
+            try:
+                err.close()
+            except Exception:
+                pass
     except (socket.timeout, TimeoutError):
+        if fs_unreachable_result is not None:
+            return fs_unreachable_result
         return {
             "rawUrl": raw_url,
             "resolvedOrderUrl": resolved_url,
@@ -2649,6 +3655,8 @@ def analyze_url(
             "_isBlock": False,
         }
     except (urllib.error.URLError, OSError) as err:
+        if fs_unreachable_result is not None:
+            return fs_unreachable_result
         return {
             "rawUrl": raw_url,
             "resolvedOrderUrl": resolved_url,
@@ -2666,6 +3674,8 @@ def analyze_url(
             "_isBlock": False,
         }
     except Exception as err:
+        if fs_unreachable_result is not None:
+            return fs_unreachable_result
         return {
             "rawUrl": raw_url,
             "resolvedOrderUrl": resolved_url,
@@ -2684,13 +3694,18 @@ def analyze_url(
         }
 
     if is_cloudflare_challenge(status_code, cf_mitigated, raw_body):
-        if cf_cache is not None and target_host:
-            cf_cache[target_host] = checked_at
+        _cf_set(target_host, checked_at)
+        if fs_unreachable_result is not None:
+            fs_unreachable_result["httpStatusCode"] = status_code
+            fs_unreachable_result["finalUrl"] = final_url
+            fs_unreachable_result["panelType"] = detect_panel_from_urls(resolved_url, final_url)
+            return fs_unreachable_result
         if fs_enabled:
             return analyze_via_flaresolverr(
                 raw_url, resolved_url, final_url, status_code,
                 detect_panel_from_urls(resolved_url, final_url),
                 checked_at, custom_in_kw, custom_out_kw, fs_cfg or {},
+                lock_dir=lock_dir,
             )
         return {
             "rawUrl": raw_url,
@@ -2709,6 +3724,9 @@ def analyze_url(
             "_isBlock": True,
         }
 
+    if fs_unreachable_result is not None and target_host:
+        _cf_pop(target_host)
+
     err_res = validate_http_error_status(raw_url, resolved_url, final_url, status_code, checked_at)
     if err_res is not None:
         return err_res
@@ -2725,20 +3743,48 @@ def analyze_url(
     )
 
 
-def http_post_json(url: str, body_dict: Dict[str, Any], headers: Optional[Dict[str, str]] = None, timeout: float = 15.0) -> Tuple[int, str]:
+def _push_retry_delays() -> Tuple[float, float]:
+    raw = os.environ.get("ANODE_PUSH_RETRY_BASE_SEC", "").strip()
+    if raw:
+        try:
+            base = max(0.01, min(5.0, float(raw)))
+            return (base, base * 3.0)
+        except ValueError:
+            pass
+    return (1.0, 3.0)
+
+
+def _is_transient_push_http(code: int) -> bool:
+    return code == 429 or (500 <= code <= 599)
+
+
+def http_post_json(
+    url: str,
+    body_dict: Dict[str, Any],
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 15.0,
+) -> Tuple[int, str]:
     raw_body = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
     req_headers = {"Content-Type": "application/json; charset=utf-8", "Accept": "application/json"}
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, data=raw_body, method="POST", headers=req_headers)
+    req = urllib.request.Request(sanitize_url_for_urllib(url), data=raw_body, method="POST", headers=req_headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return getattr(resp, "status", 200), decode_http_bytes(resp.read(65536), resp.headers)
+            return getattr(resp, "status", 200), decode_http_bytes(
+                read_bounded_with_deadline(resp, 65536, timeout + 5.0),
+                resp.headers,
+            )
     except urllib.error.HTTPError as err:
         try:
-            err_body = decode_http_bytes(err.read(65536), err.headers)
+            err_body = decode_http_bytes(read_bounded_with_deadline(err, 65536, 10.0), err.headers)
         except Exception:
             err_body = str(err)
+        finally:
+            try:
+                err.close()
+            except Exception:
+                pass
         return int(err.code), err_body
 
 
@@ -2747,6 +3793,7 @@ def send_telegram_message(tg_cfg: Dict[str, Any], title: str, message: str, chec
     chat_id = str(tg_cfg.get("chatId") or "").strip()
     if not token or not chat_id:
         return False, "Telegram Bot Token 或 Chat ID 为空"
+    redact_cfg = {"pushChannels": {"telegram": tg_cfg}}
     api_base = str(tg_cfg.get("apiBaseUrl") or "https://api.telegram.org").strip().rstrip("/")
     if not api_base.lower().startswith("http://") and not api_base.lower().startswith("https://"):
         api_base = "https://" + api_base
@@ -2765,19 +3812,61 @@ def send_telegram_message(tg_cfg: Dict[str, Any], title: str, message: str, chec
         payload["reply_markup"] = {
             "inline_keyboard": [[{"text": "🚀 立即直达下单", "url": checkout_url}]]
         }
-    try:
-        code, body = http_post_json(url, payload)
-    except Exception as err:
-        return False, "Telegram 请求异常: %s" % str(err)[:120]
-    if code != 200:
-        return False, "Telegram HTTP %d: %s" % (code, body[:120])
-    try:
-        parsed = json.loads(body)
-        if parsed.get("ok") is False:
-            return False, "Telegram API 错误: %s" % str(parsed.get("description") or body[:120])
-    except Exception:
-        pass
-    return True, "ok"
+
+    delays = _push_retry_delays()
+    dropped_markup = False
+    last_err = "Telegram 发送失败"
+    for attempt in range(3):
+        try:
+            code, body = http_post_json(url, payload)
+        except Exception as err:
+            last_err = redact_secrets("Telegram 请求异常: %s" % str(err)[:160], redact_cfg)
+            if attempt < 2:
+                time.sleep(delays[attempt])
+                continue
+            return False, last_err
+
+        if code == 400 and "reply_markup" in payload and not dropped_markup:
+            low_body = (body or "").lower()
+            if any(k in low_body for k in ("button_url_invalid", "reply_markup", "inline keyboard", "wrong http url")):
+                dropped_markup = True
+                payload.pop("reply_markup", None)
+                try:
+                    code, body = http_post_json(url, payload)
+                except Exception as err:
+                    last_err = redact_secrets("Telegram 请求异常: %s" % str(err)[:160], redact_cfg)
+                    if attempt < 2:
+                        time.sleep(delays[attempt])
+                        continue
+                    return False, last_err
+
+        if code == 200:
+            try:
+                parsed = json.loads(body)
+                if parsed.get("ok") is False:
+                    return False, redact_secrets(
+                        "Telegram API 错误: %s" % str(parsed.get("description") or body[:120]),
+                        redact_cfg,
+                    )
+            except Exception:
+                pass
+            return True, "ok"
+
+        last_err = redact_secrets("Telegram HTTP %d: %s" % (code, (body or "")[:120]), redact_cfg)
+        if _is_transient_push_http(code) and attempt < 2:
+            sleep_sec = delays[attempt]
+            if code == 429:
+                try:
+                    parsed_429 = json.loads(body)
+                    ra = (parsed_429.get("parameters") or {}).get("retry_after")
+                    if ra is not None:
+                        sleep_sec = min(10.0, max(0.05, float(ra)))
+                except Exception:
+                    pass
+            time.sleep(sleep_sec)
+            continue
+        return False, last_err
+    return False, last_err
 
 
 def send_bark_message(bark_cfg: Dict[str, Any], title: str, message: str, checkout_url: Optional[str]) -> Tuple[bool, str]:
@@ -2787,6 +3876,7 @@ def send_bark_message(bark_cfg: Dict[str, Any], title: str, message: str, checko
     device_key = str(bark_cfg.get("deviceKey") or "").strip()
     if not server_url or not device_key:
         return False, "Bark 服务地址或 Device Key 为空"
+    redact_cfg = {"pushChannels": {"bark": bark_cfg}}
     payload: Dict[str, Any] = {
         "device_key": device_key,
         "title": title[:256],
@@ -2799,20 +3889,36 @@ def send_bark_message(bark_cfg: Dict[str, Any], title: str, message: str, checko
         payload["sound"] = sound
     if checkout_url and (checkout_url.lower().startswith("http://") or checkout_url.lower().startswith("https://")):
         payload["url"] = checkout_url
-    try:
-        code, body = http_post_json(server_url + "/push", payload)
-    except Exception as err:
-        return False, "Bark 请求异常: %s" % str(err)[:120]
-    if code != 200:
-        return False, "Bark HTTP %d: %s" % (code, body[:120])
-    try:
-        parsed = json.loads(body)
-        bark_code = parsed.get("code")
-        if isinstance(bark_code, int) and bark_code != 200:
-            return False, "Bark API 错误 (%d): %s" % (bark_code, str(parsed.get("message") or body[:120]))
-    except Exception:
-        pass
-    return True, "ok"
+
+    delays = _push_retry_delays()
+    last_err = "Bark 发送失败"
+    for attempt in range(3):
+        try:
+            code, body = http_post_json(server_url + "/push", payload)
+        except Exception as err:
+            last_err = redact_secrets("Bark 请求异常: %s" % str(err)[:160], redact_cfg)
+            if attempt < 2:
+                time.sleep(delays[attempt])
+                continue
+            return False, last_err
+        if code == 200:
+            try:
+                parsed = json.loads(body)
+                bark_code = parsed.get("code")
+                if isinstance(bark_code, int) and bark_code != 200:
+                    return False, redact_secrets(
+                        "Bark API 错误 (%d): %s" % (bark_code, str(parsed.get("message") or body[:120])),
+                        redact_cfg,
+                    )
+            except Exception:
+                pass
+            return True, "ok"
+        last_err = redact_secrets("Bark HTTP %d: %s" % (code, (body or "")[:120]), redact_cfg)
+        if _is_transient_push_http(code) and attempt < 2:
+            time.sleep(delays[attempt])
+            continue
+        return False, last_err
+    return False, last_err
 
 
 def send_webhook_message(
@@ -2827,6 +3933,7 @@ def send_webhook_message(
     url = str(wh_cfg.get("url") or "").strip()
     if not url:
         return False, "Webhook URL 为空"
+    redact_cfg = {"pushChannels": {"webhook": wh_cfg}}
     payload: Dict[str, Any] = {
         "event": event_key,
         "category": "RESTOCK_AVAILABLE",
@@ -2855,18 +3962,48 @@ def send_webhook_message(
         headers[sec_hdr] = secret_val
         sig = hmac.new(secret_val.encode("utf-8"), raw_json.encode("utf-8"), hashlib.sha256).hexdigest()
         headers["X-Anode-Signature"] = "sha256=" + sig
-    req = urllib.request.Request(url, data=raw_json.encode("utf-8"), method="POST", headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
-            code = getattr(resp, "status", 200)
-            body = decode_http_bytes(resp.read(65536), resp.headers)
-    except urllib.error.HTTPError as err:
-        return False, "Webhook HTTP %d" % err.code
-    except Exception as err:
-        return False, "Webhook 请求异常: %s" % str(err)[:120]
-    if 200 <= code < 300:
-        return True, "ok"
-    return False, "Webhook HTTP %d: %s" % (code, body[:120])
+
+    req_url = sanitize_url_for_urllib(url)
+    raw_bytes = raw_json.encode("utf-8")
+    delays = _push_retry_delays()
+    last_err = "Webhook 发送失败"
+    for attempt in range(3):
+        req = urllib.request.Request(req_url, data=raw_bytes, method="POST", headers=headers)
+        code = 0
+        body = ""
+        try:
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                code = getattr(resp, "status", 200)
+                body = decode_http_bytes(
+                    read_bounded_with_deadline(resp, 65536, 20.0),
+                    resp.headers,
+                )
+        except urllib.error.HTTPError as err:
+            code = int(err.code)
+            try:
+                body = decode_http_bytes(read_bounded_with_deadline(err, 65536, 10.0), err.headers)
+            except Exception:
+                body = ""
+            finally:
+                try:
+                    err.close()
+                except Exception:
+                    pass
+        except Exception as err:
+            last_err = redact_secrets("Webhook 请求异常: %s" % str(err)[:160], redact_cfg)
+            if attempt < 2:
+                time.sleep(delays[attempt])
+                continue
+            return False, last_err
+        if 200 <= code < 300:
+            return True, "ok"
+        detail = (": %s" % body[:120]) if body else ""
+        last_err = redact_secrets("Webhook HTTP %d%s" % (code, detail), redact_cfg)
+        if _is_transient_push_http(code) and attempt < 2:
+            time.sleep(delays[attempt])
+            continue
+        return False, last_err
+    return False, last_err
 
 
 def dispatch_push_all(
@@ -2887,23 +4024,96 @@ def dispatch_push_all(
         attempted += 1
         ok, info = send_telegram_message(tg, title, message, checkout_url)
         if not ok:
-            errors.append(info)
+            errors.append(redact_secrets(info, config))
 
     bark = channels.get("bark") or {}
     if bark.get("enabled"):
         attempted += 1
         ok, info = send_bark_message(bark, title, message, checkout_url)
         if not ok:
-            errors.append(info)
+            errors.append(redact_secrets(info, config))
 
     wh = channels.get("webhook") or {}
     if wh.get("enabled"):
         attempted += 1
         ok, info = send_webhook_message(wh, event_key, title, message, checkout_url, details, alias)
         if not ok:
-            errors.append(info)
+            errors.append(redact_secrets(info, config))
 
     return attempted, errors
+
+
+def watch_target_signature(watch: Dict[str, Any]) -> str:
+    raw = "%s|%s|%s" % (
+        str(watch.get("rawUrl") or "").strip(),
+        str(watch.get("customInStockKeyword") or "").strip(),
+        str(watch.get("customOutOfStockKeyword") or "").strip(),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def prune_cf_cache(cf_cache: Dict[str, Any], now_ms: Optional[int] = None) -> None:
+    if not isinstance(cf_cache, dict):
+        return
+    now = now_millis() if now_ms is None else now_ms
+    for host in list(cf_cache.keys()):
+        ts = cf_cache.get(host)
+        if not isinstance(ts, int) or (now - ts) < 0 or (now - ts) >= CF_HOST_CACHE_TTL_MILLIS:
+            cf_cache.pop(host, None)
+    if len(cf_cache) > MAX_CF_HOST_CACHE_ENTRIES:
+        ordered = sorted(cf_cache.items(), key=lambda kv: kv[1], reverse=True)
+        keep = {k for k, _ in ordered[:MAX_CF_HOST_CACHE_ENTRIES]}
+        for host in list(cf_cache.keys()):
+            if host not in keep:
+                cf_cache.pop(host, None)
+
+
+def reset_watch_state_if_target_changed(prev: Dict[str, Any], watch: Dict[str, Any]) -> Dict[str, Any]:
+    cur_sig = watch_target_signature(watch)
+    prev_sig = prev.get("_targetSig")
+    if isinstance(prev_sig, str) and prev_sig and prev_sig != cur_sig:
+        return {
+            "watchId": str(watch.get("id") or prev.get("watchId") or ""),
+            "stockStatus": "UNKNOWN",
+            "alertWaveArmed": False,
+            "lastCheckedEpochMillis": 0,
+            "lastRestockedEpochMillis": int(prev.get("lastRestockedEpochMillis") or 0),
+            "consecutiveErrors": 0,
+            "consecutiveBlocks": 0,
+            "currentBackoffMultiplier": 1,
+            "lastErrorMessage": None,
+            "lastEvidenceSummary": "",
+            "detectedTitle": None,
+            "detectedPriceHint": None,
+            "panelType": None,
+            "_blockAlertSent": False,
+            "_pushRetryCount": 0,
+            "_waveEventRecorded": False,
+            "_targetSig": cur_sig,
+        }
+    return prev
+
+
+def apply_config_maintenance_to_state(config: Dict[str, Any], state: Dict[str, Any]) -> None:
+    watches_map = state.setdefault("watches", {})
+    if not isinstance(watches_map, dict):
+        watches_map = {}
+        state["watches"] = watches_map
+    configured_ids: Set[str] = set()
+    for w in (config.get("watches") or []):
+        if not isinstance(w, dict) or not w.get("id"):
+            continue
+        wid = str(w.get("id"))
+        configured_ids.add(wid)
+        prev = watches_map.get(wid)
+        if isinstance(prev, dict):
+            updated = reset_watch_state_if_target_changed(prev, w)
+            if updated is not prev:
+                watches_map[wid] = updated
+    for stale_id in list(watches_map.keys()):
+        if stale_id not in configured_ids:
+            watches_map.pop(stale_id, None)
+    prune_cf_cache(state.setdefault("_cfProtectedHosts", {}))
 
 
 def build_default_state(existing: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -2915,6 +4125,7 @@ def build_default_state(existing: Optional[Dict[str, Any]] = None) -> Dict[str, 
     cf_cache = base.get("_cfProtectedHosts")
     if not isinstance(cf_cache, dict):
         cf_cache = {}
+    prune_cf_cache(cf_cache, now_ms=now)
     return {
         "scriptVersion": SCRIPT_VERSION,
         "daemonPid": base.get("daemonPid"),
@@ -2938,6 +4149,8 @@ def check_single_watch(
     config: Dict[str, Any],
     state: Dict[str, Any],
     watch: Dict[str, Any],
+    state_lock: Optional[Any] = None,
+    state_path: Optional[str] = None,
 ) -> Tuple[float, bool]:
     watch_id = str(watch.get("id") or "")
     title = str(watch.get("title") or "").strip()
@@ -2950,186 +4163,302 @@ def check_single_watch(
     max_backoff = max(1, int(config.get("maxBackoffMultiplier") or 16))
     block_threshold = max(0, int(config.get("consecutiveBlockAlertThreshold", 5)))
     alias = str(config.get("serverAlias") or "").strip()
+    target_sig = watch_target_signature(watch)
 
-    cf_cache = state.setdefault("_cfProtectedHosts", {})
+    if state_lock is not None:
+        with state_lock:
+            cf_cache = state.setdefault("_cfProtectedHosts", {})
+    else:
+        cf_cache = state.setdefault("_cfProtectedHosts", {})
+
     analysis = analyze_url(
         raw_url=raw_url,
         custom_in_kw=custom_in,
         custom_out_kw=custom_out,
         fs_cfg=config.get("flareSolverr") or {},
         cf_cache=cf_cache,
+        lock_dir=base_dir,
+        cf_cache_lock=state_lock,
     )
 
-    watches_map = state.setdefault("watches", {})
-    prev = watches_map.get(watch_id)
-    if not isinstance(prev, dict):
-        prev = {}
+    def _enter_state_transition() -> Tuple[bool, Optional[Dict[str, Any]], bool, Optional[Dict[str, Any]], float, int]:
+        watches_map = state.setdefault("watches", {})
+        raw_prev = watches_map.get(watch_id)
+        prev = reset_watch_state_if_target_changed(raw_prev, watch) if isinstance(raw_prev, dict) else {}
 
-    prev_status = str(prev.get("stockStatus") or "UNKNOWN")
-    new_status = str(analysis["stockStatus"])
-    checked_at = int(analysis["checkedAtEpochMillis"])
-    was_armed = bool(prev.get("alertWaveArmed", False)) or (prev_status == "OUT_OF_STOCK")
-    is_new_wave = (new_status == "IN_STOCK") and was_armed
+        prev_status = str(prev.get("stockStatus") or "UNKNOWN")
+        new_status = str(analysis["stockStatus"])
+        checked_at = int(analysis["checkedAtEpochMillis"])
+        prev_retry_count = int(prev.get("_pushRetryCount") or 0)
+        prev_event_recorded = bool(prev.get("_waveEventRecorded", False))
+        was_armed = bool(prev.get("alertWaveArmed", False)) or (prev_status == "OUT_OF_STOCK")
+        is_new_wave = (new_status == "IN_STOCK") and was_armed
 
-    if new_status == "OUT_OF_STOCK":
-        next_armed = True
-    elif new_status == "IN_STOCK":
-        next_armed = False
-    else:
-        next_armed = was_armed
+        if new_status == "OUT_OF_STOCK":
+            next_armed = True
+            next_retry_count = 0
+            next_event_recorded = False
+        elif new_status == "IN_STOCK":
+            next_armed = False
+            next_retry_count = 0
+            next_event_recorded = False
+        else:
+            next_armed = was_armed
+            next_retry_count = prev_retry_count
+            next_event_recorded = prev_event_recorded
 
-    is_block = bool(analysis.get("_isBlock", False))
-    prev_errors = int(prev.get("consecutiveErrors") or 0)
-    prev_blocks = int(prev.get("consecutiveBlocks") or 0)
-    prev_block_alerted = bool(prev.get("_blockAlertSent", False))
+        is_block = bool(analysis.get("_isBlock", False))
+        prev_errors = int(prev.get("consecutiveErrors") or 0)
+        prev_blocks = int(prev.get("consecutiveBlocks") or 0)
+        prev_block_alerted = bool(prev.get("_blockAlertSent", False))
 
-    if new_status == "CHECK_ERROR":
-        next_errors = prev_errors + 1
-    else:
-        next_errors = 0
+        if new_status == "CHECK_ERROR":
+            next_errors = prev_errors + 1
+        else:
+            next_errors = 0
 
-    if is_block:
-        next_blocks = prev_blocks + 1
-        next_backoff = min(max_backoff, 2 ** min(next_blocks, 10))
-        next_block_alerted = prev_block_alerted
-    elif new_status != "CHECK_ERROR":
-        next_blocks = 0
-        next_backoff = 1
-        next_block_alerted = False
-    else:
-        next_blocks = prev_blocks
-        next_backoff = max(1, int(prev.get("currentBackoffMultiplier") or 1))
-        next_block_alerted = prev_block_alerted
+        if is_block:
+            next_blocks = prev_blocks + 1
+            next_backoff = min(max_backoff, 2 ** min(next_blocks, 10))
+            next_block_alerted = prev_block_alerted
+        elif new_status != "CHECK_ERROR":
+            next_blocks = 0
+            next_backoff = 1
+            next_block_alerted = False
+        else:
+            next_blocks = prev_blocks
+            prev_backoff = max(1, int(prev.get("currentBackoffMultiplier") or 1))
+            if next_errors >= 3:
+                err_backoff = min(max_backoff, 2 ** min(next_errors - 2, 4))
+                next_backoff = max(prev_backoff, err_backoff)
+            else:
+                next_backoff = prev_backoff
+            next_block_alerted = prev_block_alerted
 
-    effective_title = title or str(analysis.get("detectedTitle") or "VPS 商品监控")
-    effective_panel = str(analysis.get("panelType") or watch.get("panelType") or "GENERIC")
-    if effective_panel == "GENERIC" and watch.get("panelType") and watch.get("panelType") != "GENERIC":
-        effective_panel = str(watch.get("panelType"))
-    effective_price = str(watch.get("priceHint") or "").strip() or str(analysis.get("detectedPriceHint") or "")
-    last_restocked = checked_at if is_new_wave else int(prev.get("lastRestockedEpochMillis") or 0)
-    err_msg = (analysis.get("errorMessage") or analysis.get("matchedSignal")) if new_status == "CHECK_ERROR" else None
+        detected_title = str(analysis.get("detectedTitle") or "").strip() or (
+            str(prev.get("detectedTitle") or "").strip() or None
+        )
+        detected_price = str(analysis.get("detectedPriceHint") or "").strip() or (
+            str(prev.get("detectedPriceHint") or "").strip() or None
+        )
+        effective_title = title or detected_title or "VPS 商品监控"
+        effective_panel = str(analysis.get("panelType") or watch.get("panelType") or "GENERIC")
+        if effective_panel == "GENERIC" and watch.get("panelType") and watch.get("panelType") != "GENERIC":
+            effective_panel = str(watch.get("panelType"))
+        effective_price = str(watch.get("priceHint") or "").strip() or (detected_price or "")
+        last_restocked = checked_at if (is_new_wave and not prev_event_recorded) else int(prev.get("lastRestockedEpochMillis") or 0)
+        err_msg = (analysis.get("errorMessage") or analysis.get("matchedSignal")) if new_status == "CHECK_ERROR" else None
 
-    if is_new_wave:
-        event_obj = {
-            "id": str(uuid.uuid4()),
-            "watchItemId": watch_id,
-            "watchTitle": effective_title,
-            "resolvedOrderUrl": resolved_order_url,
+        restock_push_ctx: Optional[Dict[str, Any]] = None
+        if is_new_wave:
+            event_obj = {
+                "id": str(uuid.uuid4()),
+                "watchItemId": watch_id,
+                "watchTitle": effective_title,
+                "resolvedOrderUrl": resolved_order_url,
+                "panelType": effective_panel,
+                "priceHint": effective_price,
+                "evidenceSummary": str(analysis.get("matchedSignal") or ""),
+                "detectedAtEpochMillis": checked_at,
+                "sourceTopicId": watch.get("sourceTopicId"),
+            }
+            if not prev_event_recorded:
+                append_event_atomic(os.path.join(base_dir, "events.jsonl"), event_obj)
+            panel_label = PANEL_DISPLAY_NAMES.get(effective_panel, effective_panel)
+            msg_lines = []
+            if alias:
+                msg_lines.append("托管主机：%s" % alias)
+            if panel_label:
+                msg_lines.append("面板类型：%s" % panel_label)
+            if effective_price:
+                msg_lines.append("参考价格：%s" % effective_price)
+            if analysis.get("matchedSignal"):
+                msg_lines.append("信号：%s" % analysis["matchedSignal"])
+            if resolved_order_url:
+                msg_lines.append("下单链接：%s" % resolved_order_url)
+            restock_push_ctx = {
+                "title": "🛒 补货有货：%s" % effective_title,
+                "message": "\n".join(msg_lines),
+                "details": event_obj,
+            }
+
+        block_push_ctx: Optional[Dict[str, Any]] = None
+        if is_block and block_threshold > 0 and next_blocks == block_threshold and not next_block_alerted:
+            next_block_alerted = True
+            eff_wait = min(MAX_BACKOFF_INTERVAL_SECONDS, base_interval * next_backoff)
+            block_msg_lines = []
+            if alias:
+                block_msg_lines.append("托管主机：%s" % alias)
+            block_msg_lines.append("监控商品：%s" % effective_title)
+            block_msg_lines.append("连续拦截次数：%d 次（已自动退避至约 %d 秒）" % (next_blocks, eff_wait))
+            if err_msg:
+                block_msg_lines.append("最近错误：%s" % err_msg)
+            block_msg_lines.append("建议：适当调大轮询间隔或在托管配置中启用本机回环 FlareSolverr。")
+            block_push_ctx = {
+                "title": "⚠️ 补货监控触发防封退避：%s" % effective_title,
+                "message": "\n".join(block_msg_lines),
+                "details": {
+                    "watchId": watch_id,
+                    "watchTitle": effective_title,
+                    "consecutiveBlocks": next_blocks,
+                    "backoffMultiplier": next_backoff,
+                    "lastError": err_msg,
+                },
+            }
+
+        watches_map[watch_id] = {
+            "watchId": watch_id,
+            "stockStatus": new_status,
+            "alertWaveArmed": next_armed,
+            "lastCheckedEpochMillis": checked_at,
+            "lastRestockedEpochMillis": last_restocked,
+            "consecutiveErrors": next_errors,
+            "consecutiveBlocks": next_blocks,
+            "currentBackoffMultiplier": next_backoff,
+            "lastErrorMessage": err_msg,
+            "lastEvidenceSummary": str(analysis.get("matchedSignal") or ""),
+            "detectedTitle": detected_title,
+            "detectedPriceHint": detected_price,
             "panelType": effective_panel,
-            "priceHint": effective_price,
-            "evidenceSummary": str(analysis.get("matchedSignal") or ""),
-            "detectedAtEpochMillis": checked_at,
-            "sourceTopicId": watch.get("sourceTopicId"),
+            "_blockAlertSent": next_block_alerted,
+            "_pushRetryCount": next_retry_count,
+            "_waveEventRecorded": next_event_recorded,
+            "_targetSig": target_sig,
         }
-        append_event_atomic(os.path.join(base_dir, "events.jsonl"), event_obj)
-        panel_label = PANEL_DISPLAY_NAMES.get(effective_panel, effective_panel)
-        msg_lines = []
-        if alias:
-            msg_lines.append("托管主机：%s" % alias)
-        if panel_label:
-            msg_lines.append("面板类型：%s" % panel_label)
-        if effective_price:
-            msg_lines.append("参考价格：%s" % effective_price)
-        if analysis.get("matchedSignal"):
-            msg_lines.append("信号：%s" % analysis["matchedSignal"])
-        if resolved_order_url:
-            msg_lines.append("下单链接：%s" % resolved_order_url)
-        _, push_errs = dispatch_push_all(
+        state["totalChecksCount"] = int(state.get("totalChecksCount") or 0) + 1
+        prune_cf_cache(state.setdefault("_cfProtectedHosts", {}), now_ms=checked_at)
+        if state_path:
+            save_state(state_path, state)
+
+        eff_interval = min(MAX_BACKOFF_INTERVAL_SECONDS, base_interval * next_backoff)
+        jitter_factor = random.uniform(1.0 - jitter_ratio, 1.0 + jitter_ratio)
+        next_delay = max(1.0, eff_interval * jitter_factor)
+        return is_new_wave, restock_push_ctx, (block_push_ctx is not None), block_push_ctx, next_delay, prev_retry_count
+
+    if state_lock is not None:
+        with state_lock:
+            is_new_wave, restock_push_ctx, has_block_push, block_push_ctx, next_delay, prev_retry_count = _enter_state_transition()
+    else:
+        is_new_wave, restock_push_ctx, has_block_push, block_push_ctx, next_delay, prev_retry_count = _enter_state_transition()
+
+    if restock_push_ctx is not None:
+        attempted, push_errs = dispatch_push_all(
             config=config,
             event_key="restock_available",
-            title="🛒 补货有货：%s" % effective_title,
-            message="\n".join(msg_lines),
+            title=restock_push_ctx["title"],
+            message=restock_push_ctx["message"],
             checkout_url=resolved_order_url,
-            details=event_obj,
+            details=restock_push_ctx["details"],
         )
         if push_errs:
             log_line(base_dir, "push errors for %s: %s" % (watch_id, "; ".join(push_errs)))
+        if attempted > 0 and len(push_errs) == attempted and prev_retry_count < 2:
+            def _rearm_for_push_retry() -> None:
+                entry = (state.get("watches") or {}).get(watch_id)
+                if isinstance(entry, dict) and entry.get("_targetSig") == target_sig and entry.get("stockStatus") == "IN_STOCK":
+                    entry["alertWaveArmed"] = True
+                    entry["_pushRetryCount"] = prev_retry_count + 1
+                    entry["_waveEventRecorded"] = True
+                    if state_path:
+                        save_state(state_path, state)
 
-    if is_block and block_threshold > 0 and next_blocks == block_threshold and not next_block_alerted:
-        next_block_alerted = True
-        eff_wait = min(MAX_BACKOFF_INTERVAL_SECONDS, base_interval * next_backoff)
-        block_msg_lines = []
-        if alias:
-            block_msg_lines.append("托管主机：%s" % alias)
-        block_msg_lines.append("监控商品：%s" % effective_title)
-        block_msg_lines.append("连续拦截次数：%d 次（已自动退避至约 %d 秒）" % (next_blocks, eff_wait))
-        if err_msg:
-            block_msg_lines.append("最近错误：%s" % err_msg)
-        block_msg_lines.append("建议：适当调大轮询间隔或在托管配置中启用本机回环 FlareSolverr。")
-        dispatch_push_all(
+            if state_lock is not None:
+                with state_lock:
+                    _rearm_for_push_retry()
+            else:
+                _rearm_for_push_retry()
+
+    if has_block_push and block_push_ctx is not None:
+        _, blk_errs = dispatch_push_all(
             config=config,
             event_key="restock_block_alert",
-            title="⚠️ 补货监控触发防封退避：%s" % effective_title,
-            message="\n".join(block_msg_lines),
+            title=block_push_ctx["title"],
+            message=block_push_ctx["message"],
             checkout_url=resolved_order_url,
-            details={
-                "watchId": watch_id,
-                "watchTitle": effective_title,
-                "consecutiveBlocks": next_blocks,
-                "backoffMultiplier": next_backoff,
-                "lastError": err_msg,
-            },
+            details=block_push_ctx["details"],
         )
+        if blk_errs:
+            log_line(base_dir, "block alert push errors for %s: %s" % (watch_id, "; ".join(blk_errs)))
 
-    watches_map[watch_id] = {
-        "watchId": watch_id,
-        "stockStatus": new_status,
-        "alertWaveArmed": next_armed,
-        "lastCheckedEpochMillis": checked_at,
-        "lastRestockedEpochMillis": last_restocked,
-        "consecutiveErrors": next_errors,
-        "consecutiveBlocks": next_blocks,
-        "currentBackoffMultiplier": next_backoff,
-        "lastErrorMessage": err_msg,
-        "lastEvidenceSummary": str(analysis.get("matchedSignal") or ""),
-        "_blockAlertSent": next_block_alerted,
-    }
-    state["totalChecksCount"] = int(state.get("totalChecksCount") or 0) + 1
-
-    eff_interval = min(MAX_BACKOFF_INTERVAL_SECONDS, base_interval * next_backoff)
-    jitter_factor = random.uniform(1.0 - jitter_ratio, 1.0 + jitter_ratio)
-    next_delay = max(1.0, eff_interval * jitter_factor)
     return next_delay, is_new_wave
 
 
-def maybe_send_heartbeat_digest(base_dir: str, config: Dict[str, Any], state: Dict[str, Any]) -> None:
+_LAST_DIGEST_FAIL_MONO: List[float] = [0.0]
+
+
+def maybe_send_heartbeat_digest(
+    base_dir: str,
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    state_lock: Optional[Any] = None,
+    state_path: Optional[str] = None,
+) -> None:
     mode = str(config.get("heartbeatMode") or "OFF").upper()
     if mode not in ("DAILY", "WEEKLY"):
         return
     interval_ms = (24 * 3600 * 1000) if mode == "DAILY" else (7 * 24 * 3600 * 1000)
     now = now_millis()
-    last_sent = int(state.get("_lastDigestSentEpochMillis") or state.get("startedAtEpochMillis") or now)
-    if (now - last_sent) < interval_ms:
+    now_m = time.monotonic()
+    if _LAST_DIGEST_FAIL_MONO[0] > 0.0 and (now_m - _LAST_DIGEST_FAIL_MONO[0]) < 600.0:
         return
-    watches_cfg = [w for w in (config.get("watches") or []) if isinstance(w, dict) and w.get("isEnabled", True)]
-    w_states = state.get("watches") or {}
-    in_stock = sum(1 for w in watches_cfg if (w_states.get(w.get("id")) or {}).get("stockStatus") == "IN_STOCK")
-    oos = sum(1 for w in watches_cfg if (w_states.get(w.get("id")) or {}).get("stockStatus") == "OUT_OF_STOCK")
-    errs = sum(1 for w in watches_cfg if (w_states.get(w.get("id")) or {}).get("stockStatus") == "CHECK_ERROR")
-    alias = str(config.get("serverAlias") or "VPS").strip()
-    label = "每日存活日报" if mode == "DAILY" else "每周存活周报"
-    msg = (
-        "托管主机：%s\n"
-        "启用监控：%d 项（有货 %d · 缺货蹲守 %d · 异常 %d）\n"
-        "累计巡检：%d 次"
-    ) % (alias, len(watches_cfg), in_stock, oos, errs, int(state.get("totalChecksCount") or 0))
-    dispatch_push_all(
-        config=config,
-        event_key="restock_heartbeat",
-        title="💓 Anode 云端补货%s" % label,
-        message=msg,
-        checkout_url=None,
-        details={
+
+    def _prepare_digest() -> Optional[Tuple[str, str, Dict[str, Any]]]:
+        last_sent = int(state.get("_lastDigestSentEpochMillis") or state.get("startedAtEpochMillis") or now)
+        if (now - last_sent) < interval_ms:
+            return None
+        watches_cfg = [w for w in (config.get("watches") or []) if isinstance(w, dict) and w.get("isEnabled", True)]
+        w_states = state.get("watches") or {}
+        in_stock = sum(1 for w in watches_cfg if (w_states.get(w.get("id")) or {}).get("stockStatus") == "IN_STOCK")
+        oos = sum(1 for w in watches_cfg if (w_states.get(w.get("id")) or {}).get("stockStatus") == "OUT_OF_STOCK")
+        errs = sum(1 for w in watches_cfg if (w_states.get(w.get("id")) or {}).get("stockStatus") == "CHECK_ERROR")
+        alias = str(config.get("serverAlias") or "VPS").strip()
+        label = "每日存活日报" if mode == "DAILY" else "每周存活周报"
+        msg = (
+            "托管主机：%s\n"
+            "启用监控：%d 项（有货 %d · 缺货蹲守 %d · 异常 %d）\n"
+            "累计巡检：%d 次"
+        ) % (alias, len(watches_cfg), in_stock, oos, errs, int(state.get("totalChecksCount") or 0))
+        details = {
             "mode": mode,
             "enabledWatches": len(watches_cfg),
             "inStock": in_stock,
             "outOfStock": oos,
             "errors": errs,
             "totalChecksCount": int(state.get("totalChecksCount") or 0),
-        },
+        }
+        return "💓 Anode 云端补货%s" % label, msg, details
+
+    if state_lock is not None:
+        with state_lock:
+            prep = _prepare_digest()
+    else:
+        prep = _prepare_digest()
+    if prep is None:
+        return
+
+    digest_title, digest_msg, digest_details = prep
+    attempted, push_errs = dispatch_push_all(
+        config=config,
+        event_key="restock_heartbeat",
+        title=digest_title,
+        message=digest_msg,
+        checkout_url=None,
+        details=digest_details,
     )
-    state["_lastDigestSentEpochMillis"] = now
-    log_line(base_dir, "sent heartbeat digest (%s)" % mode)
+    if attempted > 0 and len(push_errs) < attempted:
+        _LAST_DIGEST_FAIL_MONO[0] = 0.0
+        if state_lock is not None:
+            with state_lock:
+                state["_lastDigestSentEpochMillis"] = now
+                if state_path:
+                    save_state(state_path, state)
+        else:
+            state["_lastDigestSentEpochMillis"] = now
+        log_line(base_dir, "sent heartbeat digest (%s)" % mode)
+    else:
+        _LAST_DIGEST_FAIL_MONO[0] = time.monotonic()
+        if push_errs:
+            log_line(base_dir, "heartbeat digest failed (%s): %s" % (mode, "; ".join(push_errs)))
 
 
 def is_our_daemon_pid(pid: int) -> bool:
@@ -3226,8 +4555,10 @@ def run_once(base_dir: str, config_path: str) -> int:
     if config is None:
         sys.stderr.write("config.json not found or invalid: %s\n" % config_path)
         return 1
+    set_active_redaction_context(config)
     state_path = os.path.join(base_dir, "state.json")
     state = build_default_state(load_json_file(state_path))
+    apply_config_maintenance_to_state(config, state)
     watches = [w for w in (config.get("watches") or []) if isinstance(w, dict) and w.get("isEnabled", True)]
     for watch in watches:
         try:
@@ -3270,6 +4601,7 @@ def run_daemon(base_dir: str, config_path: str) -> int:
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, on_reload)
 
+    state_lock = threading.Lock()
     state = build_default_state(load_json_file(state_path))
     state["daemonPid"] = os.getpid()
     state["startedAtEpochMillis"] = now_millis()
@@ -3280,11 +4612,25 @@ def run_daemon(base_dir: str, config_path: str) -> int:
     next_due_mono: Dict[str, float] = {}
     watch_cfg_sigs: Dict[str, Tuple[Any, ...]] = {}
     last_heartbeat_mono = time.monotonic()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="watch")
+    in_flight: Dict[str, Any] = {}
 
     log_line(base_dir, "daemon started (pid=%d, version=%d)" % (os.getpid(), SCRIPT_VERSION))
 
     try:
         while not stop_flag[0]:
+            for done_wid in [wid for wid, fut in list(in_flight.items()) if fut.done()]:
+                fut = in_flight.pop(done_wid, None)
+                if fut is None:
+                    continue
+                try:
+                    delay_sec, _ = fut.result()
+                    next_due_mono[done_wid] = time.monotonic() + delay_sec
+                    last_heartbeat_mono = time.monotonic()
+                except Exception as err:
+                    log_line(base_dir, "check failed for %s: %s" % (done_wid, err))
+                    next_due_mono[done_wid] = time.monotonic() + 30.0
+
             try:
                 st_cfg = os.stat(config_path)
                 cfg_sig = (getattr(st_cfg, "st_mtime_ns", int(st_cfg.st_mtime * 1e9)), st_cfg.st_size)
@@ -3297,10 +4643,15 @@ def run_daemon(base_dir: str, config_path: str) -> int:
                 if loaded is not None:
                     config = loaded
                     last_cfg_sig = cfg_sig
+                    set_active_redaction_context(config)
                     try:
                         os.chmod(config_path, 0o600)
                     except OSError:
                         pass
+                    with state_lock:
+                        apply_config_maintenance_to_state(config, state)
+                        save_state(state_path, state)
+                        last_heartbeat_mono = time.monotonic()
                     active_ids: Set[str] = set()
                     for w in (config.get("watches") or []):
                         if not isinstance(w, dict) or not w.get("id"):
@@ -3325,39 +4676,55 @@ def run_daemon(base_dir: str, config_path: str) -> int:
 
             now_m = time.monotonic()
             watches = [w for w in (config.get("watches") or []) if isinstance(w, dict) and w.get("isEnabled", True)]
-            state_dirty = False
             for watch in watches:
                 if stop_flag[0]:
                     break
                 wid = str(watch.get("id") or "")
-                if not wid:
+                if not wid or wid in in_flight:
                     continue
                 due = next_due_mono.get(wid, 0.0)
                 if now_m >= due:
-                    try:
-                        delay_sec, _ = check_single_watch(base_dir, config, state, watch)
-                        next_due_mono[wid] = time.monotonic() + delay_sec
-                        state_dirty = True
-                    except Exception as err:
-                        log_line(base_dir, "check failed for %s: %s" % (wid, err))
-                        next_due_mono[wid] = time.monotonic() + 30.0
+                    cfg_snap = dict(config)
+                    watch_snap = dict(watch)
+                    in_flight[wid] = executor.submit(
+                        check_single_watch,
+                        base_dir,
+                        cfg_snap,
+                        state,
+                        watch_snap,
+                        state_lock,
+                        state_path,
+                    )
 
-            maybe_send_heartbeat_digest(base_dir, config, state)
-            if state_dirty or (time.monotonic() - last_heartbeat_mono) >= 15.0:
-                state["daemonPid"] = os.getpid()
-                save_state(state_path, state)
+            maybe_send_heartbeat_digest(base_dir, config, state, state_lock=state_lock, state_path=state_path)
+            if (time.monotonic() - last_heartbeat_mono) >= 15.0:
+                with state_lock:
+                    state["daemonPid"] = os.getpid()
+                    save_state(state_path, state)
                 last_heartbeat_mono = time.monotonic()
 
             for _ in range(5):
                 if stop_flag[0] or reload_flag[0]:
                     break
+                if any(fut.done() for fut in in_flight.values()):
+                    break
                 time.sleep(0.2)
     finally:
-        state["daemonPid"] = None
+        for fut in in_flight.values():
+            try:
+                fut.cancel()
+            except Exception:
+                pass
         try:
-            save_state(state_path, state)
+            executor.shutdown(wait=False)
         except Exception:
             pass
+        with state_lock:
+            state["daemonPid"] = None
+            try:
+                save_state(state_path, state)
+            except Exception:
+                pass
         try:
             if os.path.isfile(pid_path):
                 with open(pid_path, "r", encoding="utf-8") as fh:
@@ -3374,7 +4741,7 @@ def run_daemon(base_dir: str, config_path: str) -> int:
     return 0
 
 
-def run_probe_url(b64_payload: str) -> int:
+def run_probe_url(b64_payload: str, lock_dir: Optional[str] = None) -> int:
     try:
         raw_json = base64.b64decode(b64_payload.encode("ascii")).decode("utf-8")
         req = json.loads(raw_json)
@@ -3390,6 +4757,7 @@ def run_probe_url(b64_payload: str) -> int:
         custom_out_kw=str(req.get("customOutOfStockKeyword") or ""),
         fs_cfg=req.get("flareSolverr") if isinstance(req.get("flareSolverr"), dict) else None,
         cf_cache=None,
+        lock_dir=lock_dir,
     )
     public_res = {k: v for k, v in res.items() if not k.startswith("_")}
     sys.stdout.write(json.dumps(public_res, ensure_ascii=False))
@@ -3402,6 +4770,7 @@ def run_test_push(config_path: str) -> int:
     if config is None:
         sys.stdout.write("配置文件不存在或格式无效")
         return 1
+    set_active_redaction_context(config)
     alias = str(config.get("serverAlias") or "云端 VPS").strip()
     watches_count = len([w for w in (config.get("watches") or []) if isinstance(w, dict) and w.get("isEnabled", True)])
     ts_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -3417,7 +4786,7 @@ def run_test_push(config_path: str) -> int:
         sys.stdout.write("未启用任何推送通道（Telegram / Bark / Webhook）")
         return 1
     if errors:
-        sys.stdout.write("部分推送通道失败：" + "；".join(errors))
+        sys.stdout.write(redact_secrets("部分推送通道失败：" + "；".join(errors), config))
         return 1
     sys.stdout.write("已成功向 %d 个推送通道发送测试消息" % attempted)
     return 0
@@ -3440,7 +4809,7 @@ def main() -> int:
         return 0
 
     if args.probe_url is not None:
-        return run_probe_url(args.probe_url)
+        return run_probe_url(args.probe_url, lock_dir=args.base_dir)
 
     base_dir = ensure_base_dir(args.base_dir)
     config_path = args.config_path or os.path.join(base_dir, "config.json")

@@ -11,6 +11,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +63,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -95,6 +97,7 @@ import com.nodeseek.app.ui.components.PulseAlertDialog
 import com.nodeseek.app.ui.components.PulseConfirmDialog
 import com.nodeseek.app.ui.components.PulseDialogTone
 import com.nodeseek.app.ui.components.PulseTextField
+import com.nodeseek.app.ui.components.formatRelativeTimeChinese
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseAccentPill
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
@@ -144,9 +147,15 @@ data class RemoteEnvProbeUiModel(
     val loopbackFlareSolverrRunning: Boolean = false,
     val probedAtEpochMillis: Long = 0L,
     val probeError: String? = null,
+    val dockerInstalled: Boolean = dockerAvailable,
+    val daemonRunning: Boolean? = null,
+    val installedScriptVersion: Int? = null,
 ) {
     val isLowMemoryForFlareSolverr: Boolean
         get() = totalMemoryMb in 1..1023
+
+    val isDockerDaemonStopped: Boolean
+        get() = dockerInstalled && !dockerAvailable
 
     val hasSupportedKeepAlive: Boolean
         get() = systemdAvailable || cronAvailable || keepAliveMethod.isNotBlank()
@@ -235,12 +244,33 @@ data class RemoteRestockWizardUiState(
     val isMigrating: Boolean = false,
     val isUnbinding: Boolean = false,
     val operationError: String? = null,
+    val flareSolverrDeploySuccess: Boolean? = null,
+    val isLoopbackFlareSolverrVerified: Boolean = false,
+    val canForceLocalUnbind: Boolean = false,
 ) {
     val selectedServer: SshServerProfile?
         get() = selectedServerId?.let { id -> availableServers.firstOrNull { it.id == id } }
 
     val hasAnyGlobalPushChannel: Boolean
         get() = hasGlobalTelegram || hasGlobalBark || hasGlobalWebhook
+
+    val isSwitchingHost: Boolean
+        get() = isAlreadyHosted &&
+            !hostedServerId.isNullOrBlank() &&
+            !selectedServerId.isNullOrBlank() &&
+            selectedServerId != hostedServerId
+
+    val isAnyBusyOperation: Boolean
+        get() = isProbingServer ||
+            isSendingRemoteTestPush ||
+            isDeployingFlareSolverr ||
+            isSubmittingDeploy ||
+            isMigrating ||
+            isUnbinding
+
+    val isLoopbackFlareSolverrRunningEffective: Boolean
+        get() = (envProbe?.takeIf { it.probeError.isNullOrBlank() }?.loopbackFlareSolverrRunning == true) ||
+            isLoopbackFlareSolverrVerified
 }
 
 /**
@@ -360,7 +390,7 @@ fun validateRemoteDeployReadiness(
                 if (probe.isLowMemoryForFlareSolverr) {
                     warnings += RemoteDeployWarning.LOW_RAM_FLARESOLVERR
                 }
-                if (!probe.loopbackFlareSolverrRunning) {
+                if (!state.isLoopbackFlareSolverrRunningEffective) {
                     if (!probe.dockerAvailable) {
                         warnings += RemoteDeployWarning.DOCKER_NOT_INSTALLED_FOR_LOOPBACK
                     } else {
@@ -517,14 +547,19 @@ fun RemoteRestockWizardBottomSheet(
     }
 
     if (showUnbindConfirmDialog) {
+        val isForceLocal = state.canForceLocalUnbind
         PulseConfirmDialog(
             onDismissRequest = { showUnbindConfirmDialog = false },
-            title = "解绑并彻底擦除远端文件",
-            message = "将立即停止所选 VPS 上的守护进程、卸载 systemd/cron 保活项，并彻底擦除 ~/.anode/restock/ 下的监控脚本与 0600 推送凭据，同时自动恢复本机 WorkManager 巡检。确定继续吗？",
-            confirmText = "确认解绑并擦除",
+            title = if (isForceLocal) "强制解除本机云端托管" else "解绑并彻底擦除远端文件",
+            message = if (isForceLocal) {
+                "上次远端擦除失败。若原 VPS 已销毁或失联，继续操作将直接解除本机托管绑定并恢复本机 WorkManager 巡检（无法自动清理远端残留文件）。确定继续吗？"
+            } else {
+                "将立即停止所选 VPS 上的守护进程、卸载 systemd/cron 保活项，并彻底擦除 ~/.anode/restock/ 下的监控脚本与 0600 推送凭据，同时自动恢复本机 WorkManager 巡检。确定继续吗？"
+            },
+            confirmText = if (isForceLocal) "确认强制解绑" else "确认解绑并擦除",
             tone = PulseDialogTone.DESTRUCTIVE,
             icon = Icons.Rounded.DeleteForever,
-            confirmLoading = state.isUnbinding,
+            confirmEnabled = !state.isAnyBusyOperation,
             onConfirm = {
                 showUnbindConfirmDialog = false
                 onUnbindAndWipeRemote()
@@ -624,7 +659,7 @@ private fun HostSelectionAndProbeSection(
                         server = server,
                         isSelected = server.id == state.selectedServerId,
                         isCurrentHosted = state.isAlreadyHosted && server.id == state.hostedServerId,
-                        isSwitchingDisabled = state.isProbingServer || state.isSubmittingDeploy,
+                        isSwitchingDisabled = state.isAnyBusyOperation,
                         onSelect = { onSelectServer(server.id) },
                         onCompleteCredentials = { onOpenLiteSshVault(server.id) },
                         onSwitchConnectionMode = { mode ->
@@ -640,6 +675,7 @@ private fun HostSelectionAndProbeSection(
             RemoteEnvironmentProbeCard(
                 server = selected,
                 isProbing = state.isProbingServer,
+                isActionDisabled = state.isAnyBusyOperation,
                 probe = state.envProbe,
                 onProbeClick = onProbeSelectedServer,
                 onSwitchConnectionMode = { mode ->
@@ -726,7 +762,7 @@ private fun VpsHostSelectionRow(
         else -> ext.cardSurface
     }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
@@ -737,175 +773,183 @@ private fun VpsHostSelectionRow(
                 shape = shape,
             )
             .then(
-                if (canExec) {
+                if (canExec && !isSwitchingDisabled) {
                     Modifier.clickable(role = Role.RadioButton, onClick = onSelect)
                 } else {
                     Modifier
                 },
             )
             .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (canExec) {
-            RadioButton(
-                selected = isSelected,
-                onClick = onSelect,
-                modifier = Modifier.size(20.dp),
-            )
-        } else {
-            Icon(
-                imageVector = Icons.Rounded.Key,
-                contentDescription = null,
-                tint = ext.onDrumstickContainer,
-                modifier = Modifier.size(20.dp),
-            )
-        }
-
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = server.displayName,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = if (canExec) {
-                        MaterialTheme.colorScheme.onSurface
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+            if (canExec) {
+                RadioButton(
+                    selected = isSelected,
+                    enabled = !isSwitchingDisabled,
+                    onClick = onSelect,
+                    modifier = Modifier.size(20.dp),
                 )
-                if (isCurrentHosted) {
-                    PulseAccentPill(
-                        text = "当前托管",
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
-                }
-                val probeLabel = server.probePanelShortLabel
-                if (probeLabel != null && (execMode == SshConnectionMode.PANEL_TERMINAL || isDualModeCapable || !canExec)) {
-                    PulseAccentPill(
-                        text = probeLabel,
-                        containerColor = if (canExec) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        },
-                        contentColor = if (canExec) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Key,
+                    contentDescription = null,
+                    tint = ext.onDrumstickContainer,
+                    modifier = Modifier.size(20.dp),
+                )
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Text(
-                    text = server.displayAddress,
-                    style = MaterialTheme.typography.bodySmall.withTabularNumbers(),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                val modeSuffix = when {
-                    !canExec -> null
-                    execMode == SshConnectionMode.PANEL_TERMINAL ->
-                        if (server.canDirectSsh) "· 探针终端" else "· 探针终端免密"
-                    server.canDirectSsh ->
-                        if (server.authMethod == SshAuthMethod.PRIVATE_KEY) "· 私钥" else "· 密码"
-                    else -> null
-                }
-                if (modeSuffix != null) {
-                    Text(
-                        text = modeSuffix,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (execMode == SshConnectionMode.PANEL_TERMINAL) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
-            }
-
-            if (isSelected && isDualModeCapable) {
-                FlowRow(
-                    modifier = Modifier.padding(top = 4.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "连接方式：",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = server.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (canExec) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (isCurrentHosted) {
+                        PulseAccentPill(
+                            text = "当前托管",
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                    val probeLabel = server.probePanelShortLabel
+                    if (probeLabel != null && (execMode == SshConnectionMode.PANEL_TERMINAL || isDualModeCapable || !canExec)) {
+                        PulseAccentPill(
+                            text = probeLabel,
+                            containerColor = if (canExec) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            contentColor = if (canExec) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = server.displayAddress,
+                        style = MaterialTheme.typography.bodySmall.withTabularNumbers(),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
-                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    FilterChip(
-                        selected = execMode == SshConnectionMode.DIRECT_SSH,
-                        enabled = !isSwitchingDisabled,
-                        onClick = { onSwitchConnectionMode(SshConnectionMode.DIRECT_SSH) },
-                        label = {
-                            Text(
-                                text = SshConnectionMode.DIRECT_SSH.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
+                    val modeSuffix = when {
+                        !canExec -> null
+                        execMode == SshConnectionMode.PANEL_TERMINAL ->
+                            if (server.canDirectSsh) "· 探针终端" else "· 探针终端免密"
+                        server.canDirectSsh ->
+                            if (server.authMethod == SshAuthMethod.PRIVATE_KEY) "· 私钥" else "· 密码"
+                        else -> null
+                    }
+                    if (modeSuffix != null) {
+                        Text(
+                            text = modeSuffix,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (execMode == SshConnectionMode.PANEL_TERMINAL) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
+
+                if (isSelected && isDualModeCapable) {
+                    FlowRow(
+                        modifier = Modifier.padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "连接方式：",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        FilterChip(
+                            selected = execMode == SshConnectionMode.DIRECT_SSH,
+                            enabled = !isSwitchingDisabled,
+                            onClick = { onSwitchConnectionMode(SshConnectionMode.DIRECT_SSH) },
+                            label = {
+                                Text(
+                                    text = SshConnectionMode.DIRECT_SSH.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            },
+                        )
+                        FilterChip(
+                            selected = execMode == SshConnectionMode.PANEL_TERMINAL,
+                            enabled = !isSwitchingDisabled,
+                            onClick = { onSwitchConnectionMode(SshConnectionMode.PANEL_TERMINAL) },
+                            label = {
+                                Text(
+                                    text = SshConnectionMode.PANEL_TERMINAL.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            },
+                        )
+                    }
+                }
+
+                if (!canExec) {
+                    Text(
+                        text = if (server.isProbeSynced) {
+                            "该探针协议（如哪吒 v0）不支持免密终端，需补全直连 SSH 密码/密钥"
+                        } else {
+                            "缺少直连 SSH 凭据，补全后方可用于托管"
                         },
-                    )
-                    FilterChip(
-                        selected = execMode == SshConnectionMode.PANEL_TERMINAL,
-                        enabled = !isSwitchingDisabled,
-                        onClick = { onSwitchConnectionMode(SshConnectionMode.PANEL_TERMINAL) },
-                        label = {
-                            Text(
-                                text = SshConnectionMode.PANEL_TERMINAL.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.onDrumstickContainer,
                     )
                 }
-            }
-
-            if (!canExec) {
-                Text(
-                    text = if (server.isProbeSynced) {
-                        "该探针协议（如哪吒 v0）不支持免密终端，需补全直连 SSH 密码/密钥"
-                    } else {
-                        "缺少直连 SSH 凭据，补全后方可用于托管"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ext.onDrumstickContainer,
-                )
             }
         }
 
         if (!canExec) {
             FilledTonalButton(
                 onClick = onCompleteCredentials,
+                enabled = !isSwitchingDisabled,
                 shape = PulseArchitecturalShapes.SmallChip,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = "需补全 SSH 密码/密钥",
-                    style = MaterialTheme.typography.labelSmall,
+                    text = "前往补全 SSH 密码 / 私钥",
+                    style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     softWrap = false,
@@ -920,6 +964,7 @@ private fun VpsHostSelectionRow(
 private fun RemoteEnvironmentProbeCard(
     server: SshServerProfile,
     isProbing: Boolean,
+    isActionDisabled: Boolean,
     probe: RemoteEnvProbeUiModel?,
     onProbeClick: () -> Unit,
     onSwitchConnectionMode: (SshConnectionMode) -> Unit,
@@ -952,8 +997,13 @@ private fun RemoteEnvironmentProbeCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val probeSubtitle = if (probe != null && probe.probedAtEpochMillis > 0L) {
+                    "上次预检：${formatRelativeTimeChinese(probe.probedAtEpochMillis.toString())}"
+                } else {
+                    "检测 Python 3、systemd/cron 保活、内存、Docker 与本机 8191 端口"
+                }
                 Text(
-                    text = "检测 Python 3、systemd/cron 保活、内存、Docker 与本机 8191 端口",
+                    text = probeSubtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -961,7 +1011,7 @@ private fun RemoteEnvironmentProbeCard(
 
             FilledTonalButton(
                 onClick = onProbeClick,
-                enabled = !isProbing,
+                enabled = !isActionDisabled,
                 shape = PulseArchitecturalShapes.SmallChip,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             ) {
@@ -969,6 +1019,7 @@ private fun RemoteEnvironmentProbeCard(
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
                         strokeWidth = 2.dp,
+                        color = LocalContentColor.current,
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
@@ -1005,7 +1056,7 @@ private fun RemoteEnvironmentProbeCard(
                     }
                     FilledTonalButton(
                         onClick = { onSwitchConnectionMode(alternateMode) },
-                        enabled = !isProbing,
+                        enabled = !isActionDisabled,
                         shape = PulseArchitecturalShapes.SmallChip,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
@@ -1061,20 +1112,39 @@ private fun RemoteEnvironmentProbeCard(
                             else -> ProbeRowTone.NEUTRAL
                         },
                     )
+                    val dockerValue = when {
+                        probe.dockerAvailable -> probe.dockerVersion.trim().ifBlank { "已安装可用" }
+                        probe.isDockerDaemonStopped -> probe.dockerVersion.trim().ifBlank { "守护进程未启动" }
+                        else -> "未安装"
+                    }
+                    val dockerTone = when {
+                        probe.dockerAvailable -> ProbeRowTone.GOOD
+                        probe.isDockerDaemonStopped -> ProbeRowTone.WARN
+                        else -> ProbeRowTone.NEUTRAL
+                    }
                     ProbeStatusRow(
                         label = "Docker 状态",
-                        value = if (probe.dockerAvailable) {
-                            probe.dockerVersion.trim().ifBlank { "已安装可用" }
-                        } else {
-                            "未安装"
-                        },
-                        status = if (probe.dockerAvailable) ProbeRowTone.GOOD else ProbeRowTone.NEUTRAL,
+                        value = dockerValue,
+                        status = dockerTone,
                     )
                     ProbeStatusRow(
                         label = "本机 127.0.0.1:8191 FlareSolverr",
                         value = if (probe.loopbackFlareSolverrRunning) "运行中" else "未运行",
                         status = if (probe.loopbackFlareSolverrRunning) ProbeRowTone.GOOD else ProbeRowTone.NEUTRAL,
                     )
+                    if (probe.daemonRunning != null || probe.installedScriptVersion != null) {
+                        val verSuffix = probe.installedScriptVersion?.let { " · v$it" }.orEmpty()
+                        val (daemonText, daemonTone) = when {
+                            probe.daemonRunning == true -> ("运行中$verSuffix") to ProbeRowTone.GOOD
+                            probe.installedScriptVersion != null -> ("已安装未运行$verSuffix") to ProbeRowTone.WARN
+                            else -> "未部署" to ProbeRowTone.NEUTRAL
+                        }
+                        ProbeStatusRow(
+                            label = "云端补货守护进程",
+                            value = daemonText,
+                            status = daemonTone,
+                        )
+                    }
                 }
             }
         }
@@ -1147,9 +1217,10 @@ private fun PushChannelAndIsolationSection(
     onSendRemoteTestPush: () -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
-    var showTelegramToken by rememberSaveable { mutableStateOf(false) }
-    var showBarkKey by rememberSaveable { mutableStateOf(false) }
-    var showWebhookSecret by rememberSaveable { mutableStateOf(false) }
+    // Non-saveable so revealed tokens automatically re-mask after config changes
+    var showTelegramToken by remember { mutableStateOf(false) }
+    var showBarkKey by remember { mutableStateOf(false) }
+    var showWebhookSecret by remember { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PulseSectionHeader(
@@ -1255,6 +1326,11 @@ private fun PushChannelAndIsolationSection(
                     },
                     shape = PulseArchitecturalShapes.EditorialCard,
                 )
+                .toggleable(
+                    value = state.useIsolatedPushOverride,
+                    role = Role.Switch,
+                    onValueChange = onToggleIsolatedPushOverride,
+                )
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1277,7 +1353,7 @@ private fun PushChannelAndIsolationSection(
             }
             Switch(
                 checked = state.useIsolatedPushOverride,
-                onCheckedChange = onToggleIsolatedPushOverride,
+                onCheckedChange = null,
             )
         }
 
@@ -1288,6 +1364,17 @@ private fun PushChannelAndIsolationSection(
             exit = fadeOut() + shrinkVertically(),
         ) {
             val draft = state.isolatedPushDraft
+            val telegramThreadError = draft.telegramThreadId.trim().let {
+                it.isNotEmpty() && (it.toLongOrNull() ?: 0L) <= 0L
+            }
+            val telegramApiBaseError = draft.telegramApiBaseUrl.trim().let {
+                it.isNotEmpty() && !isValidHttpUrl(it)
+            }
+            val barkServerError = draft.barkEnabled && !isValidHttpUrl(draft.barkServerUrl)
+            val webhookUrlError = draft.webhookEnabled &&
+                draft.webhookUrl.isNotBlank() &&
+                !isValidHttpUrl(draft.webhookUrl)
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1317,12 +1404,21 @@ private fun PushChannelAndIsolationSection(
                             label = "Bot Token",
                             placeholder = "123456789:ABC-DEF...",
                             singleLine = true,
+                            isError = draft.telegramBotToken.trim().isEmpty(),
+                            supportingText = if (draft.telegramBotToken.trim().isEmpty()) {
+                                "必填：从 @BotFather 获取的专用 Bot Token"
+                            } else {
+                                null
+                            },
                             visualTransformation = if (showTelegramToken) {
                                 VisualTransformation.None
                             } else {
                                 PasswordVisualTransformation()
                             },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false,
+                            ),
                             trailingIcon = {
                                 IconButton(
                                     onClick = { showTelegramToken = !showTelegramToken },
@@ -1349,6 +1445,13 @@ private fun PushChannelAndIsolationSection(
                             label = "Chat ID",
                             placeholder = "例如：123456789 或 -1001234567890",
                             singleLine = true,
+                            isError = draft.telegramChatId.trim().isEmpty(),
+                            supportingText = if (draft.telegramChatId.trim().isEmpty()) {
+                                "必填：目标会话或频道 Chat ID"
+                            } else {
+                                null
+                            },
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                             modifier = Modifier.fillMaxWidth(),
                         )
                         PulseTextField(
@@ -1359,7 +1462,16 @@ private fun PushChannelAndIsolationSection(
                             label = "Thread ID（可选）",
                             placeholder = "超级群组话题 ID，留空则发至主会话",
                             singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            isError = telegramThreadError,
+                            supportingText = if (telegramThreadError) {
+                                "Thread ID 需为正整数，或留空发送至主会话"
+                            } else {
+                                null
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
+                                autoCorrectEnabled = false,
+                            ),
                             modifier = Modifier.fillMaxWidth(),
                         )
                         PulseTextField(
@@ -1370,7 +1482,16 @@ private fun PushChannelAndIsolationSection(
                             label = "API 反代地址（可选）",
                             placeholder = DEFAULT_REMOTE_TELEGRAM_API_BASE_URL,
                             singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            isError = telegramApiBaseError,
+                            supportingText = if (telegramApiBaseError) {
+                                "反代地址需为有效的 http:// 或 https:// 网址"
+                            } else {
+                                null
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                autoCorrectEnabled = false,
+                            ),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -1397,7 +1518,16 @@ private fun PushChannelAndIsolationSection(
                             label = "服务地址",
                             placeholder = DEFAULT_REMOTE_BARK_SERVER_URL,
                             singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            isError = barkServerError,
+                            supportingText = if (barkServerError) {
+                                "请输入有效的 http:// 或 https:// Bark 服务地址"
+                            } else {
+                                null
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                autoCorrectEnabled = false,
+                            ),
                             modifier = Modifier.fillMaxWidth(),
                         )
                         PulseTextField(
@@ -1408,12 +1538,21 @@ private fun PushChannelAndIsolationSection(
                             label = "Device Key",
                             placeholder = "Bark 设备推送 Key",
                             singleLine = true,
+                            isError = draft.barkDeviceKey.trim().isEmpty(),
+                            supportingText = if (draft.barkDeviceKey.trim().isEmpty()) {
+                                "必填：Bark App 中显示的设备推送 Key"
+                            } else {
+                                null
+                            },
                             visualTransformation = if (showBarkKey) {
                                 VisualTransformation.None
                             } else {
                                 PasswordVisualTransformation()
                             },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false,
+                            ),
                             trailingIcon = {
                                 IconButton(
                                     onClick = { showBarkKey = !showBarkKey },
@@ -1456,7 +1595,16 @@ private fun PushChannelAndIsolationSection(
                             label = "Webhook URL",
                             placeholder = "https://your-webhook.example.com/restock",
                             singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            isError = draft.webhookUrl.trim().isEmpty() || webhookUrlError,
+                            supportingText = when {
+                                draft.webhookUrl.trim().isEmpty() -> "必填：接收补货 JSON POST 的回调地址"
+                                webhookUrlError -> "请输入有效的 http:// 或 https:// Webhook 地址"
+                                else -> null
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                autoCorrectEnabled = false,
+                            ),
                             modifier = Modifier.fillMaxWidth(),
                         )
                         PulseTextField(
@@ -1464,15 +1612,19 @@ private fun PushChannelAndIsolationSection(
                             onValueChange = {
                                 onIsolatedPushDraftChange(draft.copy(webhookSecretHeaderValue = it))
                             },
-                            label = "签名 Header 值（可选）",
+                            label = "签名 Header 值（X-Anode-Secret，可选）",
                             placeholder = "Bearer xxx 或自定义签名 Token",
+                            supportingText = "填写后将在请求头 X-Anode-Secret 中自动附带",
                             singleLine = true,
                             visualTransformation = if (showWebhookSecret) {
                                 VisualTransformation.None
                             } else {
                                 PasswordVisualTransformation()
                             },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false,
+                            ),
                             trailingIcon = {
                                 IconButton(
                                     onClick = { showWebhookSecret = !showWebhookSecret },
@@ -1561,7 +1713,7 @@ private fun PushChannelAndIsolationSection(
         // Remote test push action
         FilledTonalButton(
             onClick = onSendRemoteTestPush,
-            enabled = !state.isSendingRemoteTestPush && state.selectedServer?.canRemoteExecute == true,
+            enabled = !state.isAnyBusyOperation && state.selectedServer?.canRemoteExecute == true,
             shape = PulseArchitecturalShapes.MediumBadge,
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             modifier = Modifier.fillMaxWidth(),
@@ -1570,6 +1722,7 @@ private fun PushChannelAndIsolationSection(
                 CircularProgressIndicator(
                     modifier = Modifier.size(15.dp),
                     strokeWidth = 2.dp,
+                    color = LocalContentColor.current,
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
@@ -1667,7 +1820,15 @@ private fun IsolatedChannelToggleRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(PulseArchitecturalShapes.SmallChip)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -1687,7 +1848,7 @@ private fun IsolatedChannelToggleRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -1762,7 +1923,7 @@ private fun FlareSolverrSection(
                         )
                     }
 
-                    if (probe != null && probe.probeError.isNullOrBlank() && probe.loopbackFlareSolverrRunning) {
+                    if (state.isLoopbackFlareSolverrRunningEffective) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1784,12 +1945,57 @@ private fun FlareSolverrSection(
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                             )
                         }
+
+                        if (probe == null || probe.dockerAvailable) {
+                            OutlinedButton(
+                                onClick = onDeployLoopback,
+                                enabled = !state.isAnyBusyOperation &&
+                                    state.selectedServer?.canRemoteExecute == true,
+                                shape = PulseArchitecturalShapes.MediumBadge,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                if (state.isDeployingFlareSolverr) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(15.dp),
+                                        strokeWidth = 2.dp,
+                                        color = LocalContentColor.current,
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "正在更新并重建回环 FlareSolverr…",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "拉取最新镜像并重建 FlareSolverr 容器",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
                     } else {
+                        val dockerStopped = probe != null &&
+                            probe.probeError.isNullOrBlank() &&
+                            probe.isDockerDaemonStopped
                         val dockerMissing = probe != null &&
                             probe.probeError.isNullOrBlank() &&
-                            !probe.dockerAvailable
+                            !probe.dockerInstalled
 
-                        if (dockerMissing) {
+                        if (dockerStopped || dockerMissing) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1806,7 +2012,11 @@ private fun FlareSolverrSection(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Text(
-                                    text = "目标主机尚未安装 Docker，请先安装 Docker 或切换至「外部 FlareSolverr 地址」。",
+                                    text = if (dockerStopped) {
+                                        "目标主机已安装 Docker，但守护进程未启动或当前账号无权限访问 docker.sock，请先启动 Docker 或切换至「外部 FlareSolverr 地址」。"
+                                    } else {
+                                        "目标主机尚未安装 Docker，请先安装 Docker 或切换至「外部 FlareSolverr 地址」。"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1815,9 +2025,10 @@ private fun FlareSolverrSection(
 
                         FilledTonalButton(
                             onClick = onDeployLoopback,
-                            enabled = !state.isDeployingFlareSolverr &&
+                            enabled = !state.isAnyBusyOperation &&
                                 state.selectedServer?.canRemoteExecute == true &&
-                                !dockerMissing,
+                                !dockerMissing &&
+                                !dockerStopped,
                             shape = PulseArchitecturalShapes.MediumBadge,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -1826,6 +2037,7 @@ private fun FlareSolverrSection(
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(15.dp),
                                     strokeWidth = 2.dp,
+                                    color = LocalContentColor.current,
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
@@ -1855,11 +2067,36 @@ private fun FlareSolverrSection(
                     }
 
                     if (!state.flareSolverrDeployMessage.isNullOrBlank()) {
-                        Text(
-                            text = state.flareSolverrDeployMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        when (state.flareSolverrDeploySuccess) {
+                            false -> WizardErrorBanner(message = state.flareSolverrDeployMessage)
+                            true -> Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(PulseArchitecturalShapes.CodeBlock)
+                                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = state.flareSolverrDeployMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            null -> Text(
+                                text = state.flareSolverrDeployMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
 
                     FlareSolverrTimeoutChipRow(
@@ -1877,16 +2114,24 @@ private fun FlareSolverrSection(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    val externalUrlInvalid = state.externalFlareSolverrUrl.isNotBlank() &&
+                        !isValidHttpUrl(state.externalFlareSolverrUrl)
                     PulseTextField(
                         value = state.externalFlareSolverrUrl,
                         onValueChange = onExternalUrlChange,
                         label = "外部 FlareSolverr 地址",
                         placeholder = "http://192.168.1.10:8191",
-                        supportingText = "支持自建 NAS 或高配 VPS 的 FlareSolverr 实例，需能被当前托管 VPS 访问",
+                        supportingText = if (externalUrlInvalid) {
+                            "请输入有效的 http:// 或 https:// 服务地址（例如 http://192.168.1.10:8191）"
+                        } else {
+                            "支持自建 NAS 或高配 VPS 的 FlareSolverr 实例，需能被当前托管 VPS 访问"
+                        },
                         singleLine = true,
-                        isError = state.externalFlareSolverrUrl.isNotBlank() &&
-                            !isValidHttpUrl(state.externalFlareSolverrUrl),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        isError = externalUrlInvalid,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            autoCorrectEnabled = false,
+                        ),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     FlareSolverrTimeoutChipRow(
@@ -1951,7 +2196,7 @@ private fun HeartbeatAndOperationsSection(
     onRequestUnbind: () -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
-    val isBusy = state.isSubmittingDeploy || state.isMigrating || state.isUnbinding
+    val isBusy = state.isAnyBusyOperation
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PulseSectionHeader(
@@ -1999,30 +2244,51 @@ private fun HeartbeatAndOperationsSection(
             }
         }
 
+        // Surface deploy/migrate/unbind error directly above Section 4 CTAs so it is never off-screen
+        if (!state.operationError.isNullOrBlank()) {
+            WizardErrorBanner(message = state.operationError)
+        }
+
         if (!readiness.isReady) {
-            val blockingText = readiness.primaryBlockingMessage.orEmpty()
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(PulseArchitecturalShapes.CodeBlock)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                     .padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.ErrorOutline,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = blockingText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
+                readiness.blockingIssues.forEach { issue ->
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .padding(top = 1.dp)
+                                .size(15.dp),
+                        )
+                        Text(
+                            text = issue.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
+        } else if (readiness.warnings.isNotEmpty()) {
+            val combinedWarnings = readiness.warnings.joinToString("\n") { "• ${it.message}" }
+            WizardWarningBanner(message = combinedWarnings)
+        }
+
+        if (state.isSwitchingHost) {
+            WizardWarningBanner(
+                message = "已选择新主机「${state.selectedServer?.displayName ?: "目标 VPS"}」：点击下方按钮将执行无损热迁移，验证新主机在线后自动清理旧主机上的守护脚本与 0600 凭据。",
+            )
         }
 
         // Primary CTA button
@@ -2039,11 +2305,15 @@ private fun HeartbeatAndOperationsSection(
                 CircularProgressIndicator(
                     modifier = Modifier.size(16.dp),
                     strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onPrimary,
+                    color = LocalContentColor.current,
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (state.isAlreadyHosted) "正在保存并热更远端配置…" else "正在部署云端守护进程…",
+                    text = when {
+                        state.isSwitchingHost -> "正在迁移并切换到新 VPS…"
+                        state.isAlreadyHosted -> "正在保存并热更远端配置…"
+                        else -> "正在部署云端守护进程…"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -2052,16 +2322,16 @@ private fun HeartbeatAndOperationsSection(
                 )
             } else {
                 Icon(
-                    imageVector = Icons.Rounded.Bolt,
+                    imageVector = if (state.isSwitchingHost) Icons.Rounded.SwapHoriz else Icons.Rounded.Bolt,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (state.isAlreadyHosted) {
-                        "保存并热更远端配置"
-                    } else {
-                        "一键部署并开启云端 24h 托管"
+                    text = when {
+                        state.isSwitchingHost -> "迁移并切换到「${state.selectedServer?.displayName ?: "新 VPS"}」"
+                        state.isAlreadyHosted -> "保存并热更远端配置"
+                        else -> "一键部署并开启云端 24h 托管"
                     },
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
@@ -2094,6 +2364,7 @@ private fun HeartbeatAndOperationsSection(
                         CircularProgressIndicator(
                             modifier = Modifier.size(15.dp),
                             strokeWidth = 2.dp,
+                            color = LocalContentColor.current,
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
@@ -2135,7 +2406,11 @@ private fun HeartbeatAndOperationsSection(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "正在解绑并擦除远端文件…",
+                            text = if (state.canForceLocalUnbind) {
+                                "正在强制解除本机托管…"
+                            } else {
+                                "正在解绑并擦除远端文件…"
+                            },
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.error,
                             maxLines = 1,
@@ -2150,12 +2425,17 @@ private fun HeartbeatAndOperationsSection(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "解绑并彻底擦除远端文件",
+                            text = if (state.canForceLocalUnbind) {
+                                "强制仅解除本机托管（跳过远端擦除）"
+                            } else {
+                                "解绑并彻底擦除远端文件"
+                            },
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.error,
                             maxLines = 1,
                             softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }

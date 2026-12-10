@@ -1,5 +1,7 @@
 package com.nodeseek.app.ui.restock
 
+import com.nodeseek.app.domain.restock.RestockStockStatus
+import com.nodeseek.app.domain.restock.RestockWatchItem
 import com.nodeseek.app.domain.ssh.SshAuthMethod
 import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshServerProfile
@@ -386,5 +388,139 @@ class RemoteRestockUiComponentsTest {
         assertTrue(isolatedResult.isReady)
         assertTrue(isolatedResult.blockingIssues.isEmpty())
         assertTrue(isolatedResult.warnings.isEmpty())
+    }
+
+    @Test
+    fun validateRestockWatchUrl_acceptsNormalizedHttpUrlsAndRejectsMalformedHosts() {
+        val validHttps = validateRestockWatchUrl("https://www.dmit.io/cart.php?a=add&pid=186")
+        assertTrue(validHttps.isValid)
+        assertEquals("https://www.dmit.io/cart.php?a=add&pid=186", validHttps.resolvedUrl)
+
+        val validBareDomain = validateRestockWatchUrl("  my.racknerd.com/cart.php?a=add&pid=123  ")
+        assertTrue(validBareDomain.isValid)
+        assertEquals("https://my.racknerd.com/cart.php?a=add&pid=123", validBareDomain.resolvedUrl)
+
+        val validIpv4 = validateRestockWatchUrl("http://192.168.1.10:8191")
+        assertTrue(validIpv4.isValid)
+
+        assertFalse(validateRestockWatchUrl("").isValid)
+        assertFalse(validateRestockWatchUrl("   ").isValid)
+        assertFalse(validateRestockWatchUrl("https://").isValid)
+        assertFalse(validateRestockWatchUrl("http://:8080").isValid)
+        assertFalse(validateRestockWatchUrl("https://foo bar/cart.php").isValid)
+        assertFalse(validateRestockWatchUrl("https://dmit.io/cart.php?pid=1 （有货）").isValid)
+        assertFalse(validateRestockWatchUrl("ftp://merchant.example/item").isValid)
+        assertFalse(validateRestockWatchUrl("https://singleword").isValid)
+        assertFalse(validateRestockWatchUrl("https://foo..bar/cart.php").isValid)
+    }
+
+    @Test
+    fun formatCompactOrderUrl_omitsSchemeAndWwwWithoutDuplicatingMalformedStrings() {
+        assertEquals(
+            "dmit.io/cart.php?a=add&pid=186",
+            formatCompactOrderUrl("https://www.dmit.io/cart.php?a=add&pid=186"),
+        )
+        assertEquals(
+            "panel.example.com:8443/order/package/42",
+            formatCompactOrderUrl("https://panel.example.com:8443/order/package/42"),
+        )
+        assertEquals(
+            "not a valid uri",
+            formatCompactOrderUrl("not a valid uri"),
+        )
+    }
+
+    @Test
+    fun sortAndFilterRestockWatches_surfacesInStockAndErrorsFirstAndPausedLast() {
+        val pausedInStock = RestockWatchItem(
+            id = "w-paused",
+            title = "Paused",
+            rawUrl = "https://a.example/1",
+            resolvedOrderUrl = "https://a.example/1",
+            isEnabled = false,
+            stockStatus = RestockStockStatus.IN_STOCK,
+        )
+        val unknown = RestockWatchItem(
+            id = "w-unknown",
+            title = "Unknown",
+            rawUrl = "https://a.example/2",
+            resolvedOrderUrl = "https://a.example/2",
+            isEnabled = true,
+            stockStatus = RestockStockStatus.UNKNOWN,
+        )
+        val oos = RestockWatchItem(
+            id = "w-oos",
+            title = "OOS",
+            rawUrl = "https://a.example/3",
+            resolvedOrderUrl = "https://a.example/3",
+            isEnabled = true,
+            stockStatus = RestockStockStatus.OUT_OF_STOCK,
+        )
+        val err = RestockWatchItem(
+            id = "w-err",
+            title = "Error",
+            rawUrl = "https://a.example/4",
+            resolvedOrderUrl = "https://a.example/4",
+            isEnabled = true,
+            stockStatus = RestockStockStatus.CHECK_ERROR,
+        )
+        val inStock = RestockWatchItem(
+            id = "w-instock",
+            title = "InStock",
+            rawUrl = "https://a.example/5",
+            resolvedOrderUrl = "https://a.example/5",
+            isEnabled = true,
+            stockStatus = RestockStockStatus.IN_STOCK,
+        )
+
+        val all = listOf(pausedInStock, unknown, oos, err, inStock)
+        assertEquals(
+            listOf("w-instock", "w-err", "w-oos", "w-unknown", "w-paused"),
+            sortAndFilterRestockWatches(all, RestockWatchFilter.ALL).map { it.id },
+        )
+        assertEquals(
+            listOf("w-instock"),
+            sortAndFilterRestockWatches(all, RestockWatchFilter.IN_STOCK).map { it.id },
+        )
+        assertEquals(
+            listOf("w-oos"),
+            sortAndFilterRestockWatches(all, RestockWatchFilter.OUT_OF_STOCK).map { it.id },
+        )
+        assertEquals(
+            listOf("w-err"),
+            sortAndFilterRestockWatches(all, RestockWatchFilter.ERROR).map { it.id },
+        )
+        assertEquals(
+            listOf("w-paused"),
+            sortAndFilterRestockWatches(all, RestockWatchFilter.PAUSED).map { it.id },
+        )
+    }
+
+    @Test
+    fun wizardUiState_computedFlagsAndDockerStoppedDetectionWorkAccurately() {
+        val srv1 = directSshServer(id = "s1", alias = "HK")
+        val srv2 = directSshServer(id = "s2", alias = "JP")
+        val stoppedDockerProbe = healthyProbe(
+            dockerAvailable = false,
+            loopbackFlareSolverrRunning = false,
+        ).copy(
+            dockerInstalled = true,
+            dockerVersion = "守护进程未启动",
+        )
+        assertTrue(stoppedDockerProbe.isDockerDaemonStopped)
+
+        val switchingState = validBaseWizardState(server = srv2, probe = stoppedDockerProbe).copy(
+            isAlreadyHosted = true,
+            hostedServerId = srv1.id,
+            availableServers = listOf(srv1, srv2),
+            selectedServerId = srv2.id,
+            isLoopbackFlareSolverrVerified = true,
+        )
+        assertTrue(switchingState.isSwitchingHost)
+        assertTrue(switchingState.isLoopbackFlareSolverrRunningEffective)
+        val readiness = validateRemoteDeployReadiness(switchingState)
+        assertTrue(readiness.isReady)
+        assertFalse(RemoteDeployWarning.LOOPBACK_FLARESOLVERR_NOT_RUNNING in readiness.warnings)
+        assertFalse(RemoteDeployWarning.DOCKER_NOT_INSTALLED_FOR_LOOPBACK in readiness.warnings)
     }
 }

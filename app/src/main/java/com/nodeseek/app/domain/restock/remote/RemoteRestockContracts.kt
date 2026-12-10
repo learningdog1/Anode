@@ -53,6 +53,7 @@ data class RemoteEnvProbeResult(
     val installedScriptVersion: Int? = null,
     val isDaemonRunning: Boolean = false,
     val keepAliveMode: RemoteKeepAliveMode = RemoteKeepAliveMode.NONE,
+    val warningSummary: String? = null,
 ) {
     val recommendedKeepAliveMode: RemoteKeepAliveMode
         get() = when {
@@ -198,14 +199,19 @@ data class RemoteFlareSolverrDto(
         get() {
             val trimmed = baseUrl.trim()
             if (trimmed.isEmpty()) return ""
-            val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) ||
+            val hasHttpScheme = trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true)
-            ) {
-                trimmed
-            } else {
-                "http://$trimmed"
+            if (!hasHttpScheme && NON_HTTP_SCHEME_REGEX.containsMatchIn(trimmed)) {
+                return ""
             }
-            return withScheme.trimEnd('/')
+            val withScheme = if (hasHttpScheme) trimmed else "http://$trimmed"
+            var cleaned = withScheme.trimEnd('/')
+            while (cleaned.endsWith("/v1", ignoreCase = true)) {
+                cleaned = cleaned.dropLast(3).trimEnd('/')
+            }
+            val afterScheme = cleaned.substringAfter("://", "")
+            if (afterScheme.isBlank()) return ""
+            return cleaned
         }
 
     val isConfigured: Boolean
@@ -221,6 +227,7 @@ data class RemoteFlareSolverrDto(
         const val MIN_MAX_TIMEOUT_MILLIS: Int = 15_000
         const val MAX_MAX_TIMEOUT_MILLIS: Int = 120_000
         const val DEFAULT_MAX_TIMEOUT_MILLIS: Int = 60_000
+        private val NON_HTTP_SCHEME_REGEX = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:(?!\d)""")
     }
 }
 
@@ -274,6 +281,9 @@ data class RemoteWatchRuntimeStateDto(
     val currentBackoffMultiplier: Int = 1,
     val lastErrorMessage: String? = null,
     val lastEvidenceSummary: String = "",
+    val detectedTitle: String? = null,
+    val detectedPriceHint: String? = null,
+    val panelType: MerchantPanelType? = null,
 )
 
 /**
@@ -319,6 +329,7 @@ data class RemotePullResult(
     val events: List<RemoteRestockWaveEventDto> = emptyList(),
     val localFlareSolverrReachable: Boolean = false,
     val installedScriptVersion: Int? = null,
+    val serverNowEpochMillis: Long = 0L,
 )
 
 /**

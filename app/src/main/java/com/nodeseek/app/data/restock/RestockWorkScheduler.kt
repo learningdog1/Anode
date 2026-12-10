@@ -84,8 +84,10 @@ class RestockWorkScheduler internal constructor(
         scope: CoroutineScope,
         settingsFlow: Flow<RestockMonitorSettings>,
         watchItemsFlow: Flow<List<RestockWatchItem>>,
+        isLoadedFlow: Flow<Boolean>? = null,
     ) {
-        val loadedFlow: Flow<Boolean> = RestockLoadStateRegistry.loadedFlowFor(watchItemsFlow)
+        val loadedFlow: Flow<Boolean> = isLoadedFlow
+            ?: RestockLoadStateRegistry.loadedFlowFor(watchItemsFlow)
             ?: flowOf(true)
         synchronized(observerLock) {
             observerJob?.cancel()

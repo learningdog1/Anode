@@ -30,7 +30,7 @@ open class RestockNotificationHelper(
 
     open fun ensureChannel() {
         val manager = appContext.getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
+        val urgentChannel = NotificationChannel(
             CHANNEL_VPS_RESTOCK_URGENT,
             CHANNEL_NAME,
             NotificationManager.IMPORTANCE_HIGH,
@@ -41,7 +41,19 @@ open class RestockNotificationHelper(
             setShowBadge(true)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
-        manager.createNotificationChannel(channel)
+        val statusChannel = NotificationChannel(
+            CHANNEL_VPS_RESTOCK_STATUS,
+            STATUS_CHANNEL_NAME,
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "云端补货托管主机失联或切回本机兜底时的状态通知"
+            enableVibration(false)
+            enableLights(false)
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        manager.createNotificationChannel(urgentChannel)
+        manager.createNotificationChannel(statusChannel)
     }
 
     open fun hasPostNotificationsPermission(): Boolean {
@@ -59,6 +71,7 @@ open class RestockNotificationHelper(
     open fun createDirectCheckoutIntent(resolvedOrderUrl: String): Intent {
         val targetUrl = MerchantLinkDetector.resolveOrderUrl(resolvedOrderUrl)
         return Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
@@ -80,6 +93,12 @@ open class RestockNotificationHelper(
         }
     }
 
+    open fun cancelSummaryNotification() {
+        runCatching {
+            NotificationManagerCompat.from(appContext).cancel(ID_RESTOCK_SUMMARY)
+        }
+    }
+
     open fun postRestockUrgentNotifications(events: List<RestockEventRecord>) {
         if (events.isEmpty() || !hasPostNotificationsPermission()) return
         ensureChannel()
@@ -90,6 +109,8 @@ open class RestockNotificationHelper(
         }
         if (events.size > MAX_INDIVIDUAL_RESTOCK_NOTIFICATIONS) {
             postRestockSummaryNotification(events)
+        } else {
+            cancelSummaryNotification()
         }
     }
 
@@ -128,7 +149,8 @@ open class RestockNotificationHelper(
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setGroup(GROUP_VPS_RESTOCK)
             .setGroupSummary(true)
-            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+            .setOnlyAlertOnce(true)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .build()
@@ -153,8 +175,7 @@ open class RestockNotificationHelper(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val hasHttpCheckoutUrl = checkoutUrl.startsWith("http://", ignoreCase = true) ||
-            checkoutUrl.startsWith("https://", ignoreCase = true)
+        val hasHttpCheckoutUrl = isValidHttpCheckoutUrl(checkoutUrl)
         val primaryPendingIntent = if (hasHttpCheckoutUrl) {
             val directCheckoutIntent = createDirectCheckoutIntent(checkoutUrl)
             PendingIntent.getActivity(
@@ -245,12 +266,12 @@ open class RestockNotificationHelper(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val notification = NotificationCompat.Builder(appContext, CHANNEL_VPS_RESTOCK_URGENT)
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_VPS_RESTOCK_STATUS)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(title)
             .setContentText(summaryLine)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
@@ -288,6 +309,8 @@ open class RestockNotificationHelper(
     companion object {
         const val CHANNEL_VPS_RESTOCK_URGENT = "vps_restock_urgent"
         const val CHANNEL_NAME = "VPS 补货抢购提醒"
+        const val CHANNEL_VPS_RESTOCK_STATUS = "vps_restock_status"
+        const val STATUS_CHANNEL_NAME = "VPS 补货托管状态提醒"
 
         const val ACTION_OPEN_RESTOCK_MONITOR = "com.nodeseek.app.action.OPEN_RESTOCK_MONITOR"
         const val EXTRA_RESTOCK_WATCH_ID = "com.nodeseek.app.extra.RESTOCK_WATCH_ID"
@@ -296,9 +319,12 @@ open class RestockNotificationHelper(
         const val MAX_INDIVIDUAL_RESTOCK_NOTIFICATIONS = 3
 
         private const val BASE_ID_RESTOCK = 60_000
-        private const val ACTION_REQUEST_CODE_OFFSET = 5_000
-        const val ID_RESTOCK_SUMMARY = 69_100
-        const val ID_CLOUD_HOST_OFFLINE_FALLBACK = 69_200
+        internal const val ACTION_REQUEST_CODE_OFFSET = 5_000
+        // Keep fixed summary/status IDs strictly outside [60_000..69_499] so per-watch
+        // notification IDs (60_000..64_499) and action PendingIntent request codes
+        // (65_000..69_499) can never collide with summary or offline-fallback PendingIntents.
+        const val ID_RESTOCK_SUMMARY = 70_100
+        const val ID_CLOUD_HOST_OFFLINE_FALLBACK = 70_200
 
         fun isRestockMonitorIntent(intent: Intent?): Boolean =
             intent?.action == ACTION_OPEN_RESTOCK_MONITOR
@@ -306,6 +332,20 @@ open class RestockNotificationHelper(
         internal fun notificationIdForWatch(watchId: String): Int {
             val masked = watchId.hashCode() and 0x00FF_FFFF
             return BASE_ID_RESTOCK + (masked % 4_500)
+        }
+
+        internal fun actionRequestCodeForWatch(watchId: String): Int =
+            notificationIdForWatch(watchId) + ACTION_REQUEST_CODE_OFFSET
+
+        internal fun isValidHttpCheckoutUrl(url: String): Boolean {
+            if (!url.startsWith("http://", ignoreCase = true) &&
+                !url.startsWith("https://", ignoreCase = true)
+            ) {
+                return false
+            }
+            if (url.any { it.isWhitespace() || it.code < 0x20 }) return false
+            val host = runCatching { java.net.URI(url).host }.getOrNull()?.trim().orEmpty()
+            return host.isNotEmpty()
         }
     }
 }

@@ -146,6 +146,12 @@ data class RestockEventRecord(
     val sourceTopicId: Long? = null,
 )
 
+@Immutable
+data class FlareSolverrPingResult(
+    val ok: Boolean,
+    val detail: String = "",
+)
+
 /**
  * Self-hosted FlareSolverr endpoint used to auto-solve Cloudflare challenges on
  * monitored merchant pages. The app acts as a pure client: solved HTML comes back
@@ -161,19 +167,42 @@ data class FlareSolverrConfig(
     val isConfigured: Boolean
         get() = enabled && normalizedBaseUrl.isNotBlank()
 
-    /** Trims and guarantees an http(s) scheme so [java.net.URI] parsing always works. */
+    /**
+     * Trims whitespace, rejects non-http(s) schemes and whitespace/control characters,
+     * guarantees an `http://` or `https://` scheme, and strips trailing slashes and a
+     * trailing `/v1` path segment so pasting `http://host:8191/v1` never double-appends `/v1/v1`.
+     */
     val normalizedBaseUrl: String
         get() {
             val trimmed = baseUrl.trim()
             if (trimmed.isBlank()) return ""
-            val withScheme = if (trimmed.startsWith("http://", true) ||
-                trimmed.startsWith("https://", true)
-            ) {
-                trimmed
-            } else {
-                "http://$trimmed"
+            if (trimmed.any { it.isWhitespace() || it.code < 0x20 }) return ""
+
+            val hasHttpScheme = trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            if (!hasHttpScheme) {
+                // Reject explicit non-http(s) schemes like ftp://, file://, javascript:, data:
+                // while preserving bare host:port (e.g. 127.0.0.1:8191, localhost:8191, [::1]:8191).
+                if (NON_HTTP_SCHEME_REGEX.containsMatchIn(trimmed)) return ""
             }
-            return withScheme.trimEnd('/')
+
+            val withScheme = if (hasHttpScheme) trimmed else "http://$trimmed"
+            val schemeIdx = withScheme.indexOf("://")
+            if (schemeIdx < 0) return ""
+            val afterScheme = withScheme.substring(schemeIdx + 3)
+            if (afterScheme.isBlank() || afterScheme.startsWith("/")) return ""
+
+            var cleaned = withScheme.trimEnd('/')
+            val pathStart = cleaned.indexOf('/', startIndex = schemeIdx + 3)
+            if (pathStart > schemeIdx + 3) {
+                val pathPart = cleaned.substring(pathStart)
+                if (pathPart.equals("/v1", ignoreCase = true) ||
+                    pathPart.endsWith("/v1", ignoreCase = true)
+                ) {
+                    cleaned = cleaned.dropLast(3).trimEnd('/')
+                }
+            }
+            return cleaned
         }
 
     fun normalized(): FlareSolverrConfig = copy(
@@ -185,6 +214,7 @@ data class FlareSolverrConfig(
         const val MIN_MAX_TIMEOUT_MILLIS = 15_000
         const val MAX_MAX_TIMEOUT_MILLIS = 120_000
         const val DEFAULT_MAX_TIMEOUT_MILLIS = 60_000
+        private val NON_HTTP_SCHEME_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*:(?://|(?!\d))""")
     }
 }
 
@@ -244,13 +274,17 @@ data class CloudRestockHostSettings(
     val lastRemoteHeartbeatEpochMillis: Long = 0L,
     val healthState: CloudHostHealthState = CloudHostHealthState.UNCONFIGURED,
     val lastErrorSummary: String? = null,
+    val lastPulledEventEpochMillis: Long = 0L,
 ) {
     /**
      * When `true`, the hosted VPS daemon owns polling and local Android WorkManager / foreground
      * HTTP loops automatically yield to avoid duplicate checks and battery drain.
      */
     val shouldPauseLocalPolling: Boolean
-        get() = enabled && healthState != CloudHostHealthState.OFFLINE_FALLBACK
+        get() = enabled &&
+            !hostedServerId.isNullOrBlank() &&
+            healthState != CloudHostHealthState.UNCONFIGURED &&
+            healthState != CloudHostHealthState.OFFLINE_FALLBACK
 
     /**
      * Effective FlareSolverr base URL sent to the remote daemon based on [flareSolverrMode].
@@ -282,6 +316,7 @@ data class CloudRestockHostSettings(
         lastSyncedEpochMillis = lastSyncedEpochMillis.coerceAtLeast(0L),
         lastRemoteHeartbeatEpochMillis = lastRemoteHeartbeatEpochMillis.coerceAtLeast(0L),
         lastErrorSummary = lastErrorSummary?.trim()?.takeIf { it.isNotEmpty() },
+        lastPulledEventEpochMillis = lastPulledEventEpochMillis.coerceAtLeast(0L),
     )
 
     companion object {
@@ -303,6 +338,9 @@ data class RemoteWatchStatusSnapshot(
     val consecutiveErrors: Int = 0,
     val lastErrorMessage: String? = null,
     val lastEvidenceSummary: String = "",
+    val detectedTitle: String? = null,
+    val detectedPriceHint: String? = null,
+    val panelType: MerchantPanelType? = null,
 )
 
 /**
@@ -399,6 +437,8 @@ data class RestockWatchDraft(
     val initialEvidenceSummary: String = "",
     val editingId: String? = null,
     val pollIntervalSeconds: Int = pollIntervalMinutes.coerceAtLeast(RestockWatchItem.MIN_POLL_INTERVAL_MINUTES) * 60,
+    val hasFreshProbe: Boolean = false,
+    val initialErrorMessage: String? = null,
 ) {
     val effectivePollIntervalSeconds: Int
         get() {

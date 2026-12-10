@@ -69,4 +69,12 @@ class MerchantLinkDetectorTest {
         assertFalse(MerchantLinkDetector.isLikelyMerchantLink("https://i.imgur.com/demo.png"))
         assertFalse(MerchantLinkDetector.isLikelyMerchantLink("https://ping.pe/1.1.1.1"))
     }
+
+    @Test
+    fun `resolveOrderUrl does not prepend https to explicit non-http schemes or whitespace inputs`() {
+        assertEquals("ftp://merchant.example/cart.php", MerchantLinkDetector.resolveOrderUrl("ftp://merchant.example/cart.php"))
+        assertEquals("javascript:alert(1.0)", MerchantLinkDetector.resolveOrderUrl("javascript:alert(1.0)"))
+        assertEquals("file:///etc/passwd.txt", MerchantLinkDetector.resolveOrderUrl("file:///etc/passwd.txt"))
+        assertEquals("https://my.racknerd.com/cart.php?a=add&pid=1", MerchantLinkDetector.resolveOrderUrl("my.racknerd.com/cart.php?a=add&pid=1"))
+    }
 }

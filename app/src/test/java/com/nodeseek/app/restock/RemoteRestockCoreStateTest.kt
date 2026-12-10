@@ -1564,7 +1564,7 @@ class RemoteRestockCoreStateTest {
     }
 
     @Test
-    fun `RemoteRestockCoordinator pullLatestNow auto-upgrades outdated v1 remote daemon via syncConfigLocked and skips when already v2`() = runTest {
+    fun `RemoteRestockCoordinator pullLatestNow auto-upgrades outdated remote daemon via syncConfigLocked and skips when current`() = runTest {
         val testDispatcher = StandardTestDispatcher(testScheduler)
         val repo = RestockRepositoryImpl(
             storeFile = File(tempDir, "coord_v2_upgrade_store.json"),
@@ -1628,7 +1628,7 @@ class RemoteRestockCoreStateTest {
         assertEquals(CloudHostHealthState.HEALTHY, repo.getSettingsSnapshot().cloudHost.healthState)
         assertFalse(repo.getSettingsSnapshot().cloudHost.pendingRemoteSync)
 
-        // 2. Once remote daemon reports CURRENT_SCRIPT_VERSION (2), subsequent pull does NOT push redundantly!
+        // 2. Once remote daemon reports CURRENT_SCRIPT_VERSION, subsequent pull does NOT push redundantly!
         remotePort.nextHealthResult = Result.success(
             RemoteHostHealthCheckResult(
                 reachable = true,
@@ -1643,8 +1643,487 @@ class RemoteRestockCoreStateTest {
                 ),
             ),
         )
-        val v2Pull = coordinator.pullLatestNow()
-        assertTrue(v2Pull.isSuccess)
+        val currentPull = coordinator.pullLatestNow()
+        assertTrue(currentPull.isSuccess)
         assertEquals(1, remotePort.pushCalls.size)
+    }
+
+    @Test
+    fun `RemoteRestockCoordinator isolates lastEnvProbeServerId and persists pushOverrideDraft only after deploy or migrate succeeds`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val repo = RestockRepositoryImpl(
+            storeFile = File(tempDir, "coord_draft_store.json"),
+            clockMillis = { fakeClockMillis },
+            ioDispatcher = testDispatcher,
+        )
+        val overrideStore = RemotePushOverrideStore(
+            storeFile = File(tempDir, "coord_draft_override.json"),
+            secretCipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey()),
+            ioDispatcher = testDispatcher,
+        )
+        overrideStore.replaceConfig(
+            AlertForwardingConfig(
+                enabled = true,
+                telegram = TelegramForwardConfig(enabled = true, botToken = "111:OLD_TOKEN", chatId = "100"),
+            ),
+        )
+        val alertForwarder = FakeAlertForwarder()
+        val sshVault = FakeSshVaultRepository(
+            listOf(
+                SshServerProfile(id = "srv-a", alias = "Host-A", host = "198.51.100.1", encryptedSecret = "enc"),
+                SshServerProfile(id = "srv-b", alias = "Host-B", host = "198.51.100.2", encryptedSecret = "enc"),
+            ),
+        )
+        val remotePort = FakeRemoteExecutionPort().apply {
+            nextDeployResult = Result.success(
+                RemoteHostEnvProbe(
+                    python3Available = true,
+                    pythonVersion = "3.11.8",
+                    hasSystemd = true,
+                    localFlareSolverrReachable = false,
+                    isDaemonRunning = true,
+                    keepAliveModeLabel = "systemd",
+                ),
+            )
+        }
+        val coordinator = RemoteRestockCoordinator(
+            restockRepository = repo,
+            remotePushOverrideStore = overrideStore,
+            alertForwarder = alertForwarder,
+            sshVaultRepository = sshVault,
+            executionPort = remotePort,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+        )
+
+        // 1. Probe srv-a -> lastEnvProbeServerId == "srv-a"; installing FlareSolverr on srv-b must NOT mutate srv-a's probe
+        assertTrue(coordinator.probeEnvironment("srv-a").isSuccess)
+        assertEquals("srv-a", coordinator.stateFlow.value.lastEnvProbeServerId)
+        assertFalse(coordinator.stateFlow.value.lastEnvProbe!!.localFlareSolverrReachable)
+
+        assertTrue(coordinator.deployLoopbackFlareSolverr("srv-b").isSuccess)
+        assertFalse(
+            "Deploying FlareSolverr on srv-b must not flip srv-a's probe flag",
+            coordinator.stateFlow.value.lastEnvProbe!!.localFlareSolverrReachable,
+        )
+        assertTrue(coordinator.deployLoopbackFlareSolverr("srv-a").isSuccess)
+        assertTrue(coordinator.stateFlow.value.lastEnvProbe!!.localFlareSolverrReachable)
+
+        // 2. Failing deployAndEnable with pushOverrideDraft must NOT persist draft to overrideStore!
+        val draftA = AlertForwardingConfig(
+            enabled = true,
+            telegram = TelegramForwardConfig(enabled = true, botToken = "222:DRAFT_A", chatId = "200"),
+        )
+        remotePort.nextDeployResult = Result.failure(IOException("SSH unreachable"))
+        val failedDeploy = coordinator.deployAndEnable(
+            serverId = "srv-a",
+            usePushChannelOverride = true,
+            pushOverrideDraft = draftA,
+        )
+        assertTrue(failedDeploy.isFailure)
+        assertEquals("111:OLD_TOKEN", overrideStore.ensureLoaded().telegram.botToken)
+        assertFalse(repo.getSettingsSnapshot().cloudHost.enabled)
+
+        // 3. Deploy returning isDaemonRunning == false must also fail & NOT persist draft!
+        remotePort.nextDeployResult = Result.success(
+            RemoteHostEnvProbe(python3Available = true, isDaemonRunning = false, keepAliveModeLabel = "systemd"),
+        )
+        val deadDeploy = coordinator.deployAndEnable(
+            serverId = "srv-a",
+            usePushChannelOverride = true,
+            pushOverrideDraft = draftA,
+        )
+        assertTrue(deadDeploy.isFailure)
+        assertEquals("111:OLD_TOKEN", overrideStore.ensureLoaded().telegram.botToken)
+        assertFalse(repo.getSettingsSnapshot().cloudHost.enabled)
+
+        // 4. Succeeding deployAndEnable sends draftA in payload AND persists it AFTER SSH succeeds
+        remotePort.nextDeployResult = Result.success(
+            RemoteHostEnvProbe(python3Available = true, isDaemonRunning = true, keepAliveModeLabel = "systemd"),
+        )
+        val okDeploy = coordinator.deployAndEnable(
+            serverId = "srv-a",
+            usePushChannelOverride = true,
+            pushOverrideDraft = draftA,
+        )
+        assertTrue(okDeploy.isSuccess)
+        assertEquals("222:DRAFT_A", remotePort.deployCalls.last().payload.pushChannels.telegram.botToken)
+        assertEquals("222:DRAFT_A", overrideStore.ensureLoaded().telegram.botToken)
+
+        // 5. migrateHost with wizard overrides & draftB: failure leaves draftA intact; success persists draftB & wizard params
+        val draftB = AlertForwardingConfig(
+            enabled = true,
+            telegram = TelegramForwardConfig(enabled = true, botToken = "333:DRAFT_B", chatId = "300"),
+        )
+        remotePort.nextDeployResult = Result.failure(IOException("Target host timeout"))
+        val failedMigrate = coordinator.migrateHost(
+            toServerId = "srv-b",
+            flareSolverrMode = CloudFlareSolverrMode.CUSTOM_URL,
+            customFlareSolverrUrl = "http://10.0.0.5:8191",
+            flareSolverrTimeoutMillis = 90_000,
+            usePushChannelOverride = true,
+            heartbeatDigestMode = CloudHeartbeatDigestMode.WEEKLY,
+            pushOverrideDraft = draftB,
+        )
+        assertTrue(failedMigrate.isFailure)
+        assertEquals("222:DRAFT_A", overrideStore.ensureLoaded().telegram.botToken)
+        assertEquals("srv-a", repo.getSettingsSnapshot().cloudHost.hostedServerId)
+        assertEquals(CloudHostHealthState.HEALTHY, repo.getSettingsSnapshot().cloudHost.healthState)
+        assertTrue(repo.getSettingsSnapshot().cloudHost.lastErrorSummary.orEmpty().contains("Target host timeout"))
+
+        remotePort.nextDeployResult = Result.success(
+            RemoteHostEnvProbe(python3Available = true, isDaemonRunning = true, keepAliveModeLabel = "cron"),
+        )
+        val okMigrate = coordinator.migrateHost(
+            toServerId = "srv-b",
+            flareSolverrMode = CloudFlareSolverrMode.CUSTOM_URL,
+            customFlareSolverrUrl = "http://10.0.0.5:8191",
+            flareSolverrTimeoutMillis = 90_000,
+            usePushChannelOverride = true,
+            heartbeatDigestMode = CloudHeartbeatDigestMode.WEEKLY,
+            pushOverrideDraft = draftB,
+        )
+        assertTrue(okMigrate.isSuccess)
+        assertEquals("333:DRAFT_B", overrideStore.ensureLoaded().telegram.botToken)
+        val migratedCloud = repo.getSettingsSnapshot().cloudHost
+        assertEquals("srv-b", migratedCloud.hostedServerId)
+        assertEquals(CloudFlareSolverrMode.CUSTOM_URL, migratedCloud.flareSolverrMode)
+        assertEquals("http://10.0.0.5:8191", migratedCloud.customFlareSolverrUrl)
+        assertEquals(90_000, migratedCloud.flareSolverrTimeoutMillis)
+        assertEquals(CloudHeartbeatDigestMode.WEEKLY, migratedCloud.heartbeatDigestMode)
+        assertEquals("cron", migratedCloud.keepAliveModeLabel)
+        assertEquals("srv-b", coordinator.stateFlow.value.lastEnvProbeServerId)
+    }
+
+    @Test
+    fun `RemoteRestockCoordinator detects mid-deploy watch mutation and schedules follow-up sync`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val repo = RestockRepositoryImpl(
+            storeFile = File(tempDir, "coord_mid_deploy_store.json"),
+            clockMillis = { fakeClockMillis },
+            ioDispatcher = testDispatcher,
+        )
+        val overrideStore = RemotePushOverrideStore(
+            storeFile = File(tempDir, "coord_mid_deploy_override.json"),
+            secretCipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey()),
+            ioDispatcher = testDispatcher,
+        )
+        val alertForwarder = FakeAlertForwarder()
+        val sshVault = FakeSshVaultRepository(
+            listOf(SshServerProfile(id = "vps-1", alias = "VPS-1", host = "198.51.100.1", encryptedSecret = "enc")),
+        )
+
+        val deployEntered = CompletableDeferred<Unit>()
+        val releaseDeploy = CompletableDeferred<Unit>()
+        val pushedPayloads = mutableListOf<RemoteRestockSyncPayload>()
+        val gatedPort = object : RemoteRestockExecutionPort {
+            override val isAvailable: Boolean = true
+            override suspend fun probeEnvironment(serverId: String): Result<RemoteHostEnvProbe> =
+                Result.success(RemoteHostEnvProbe(python3Available = true, isDaemonRunning = true))
+            override suspend fun deployOrUpgrade(
+                serverId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<RemoteHostEnvProbe> {
+                deployEntered.complete(Unit)
+                releaseDeploy.await()
+                return Result.success(
+                    RemoteHostEnvProbe(python3Available = true, isDaemonRunning = true, keepAliveModeLabel = "systemd"),
+                )
+            }
+            override suspend fun deployLoopbackFlareSolverr(serverId: String): Result<Unit> = Result.success(Unit)
+            override suspend fun pushConfigAndReload(
+                serverId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<Unit> {
+                pushedPayloads += payload
+                return Result.success(Unit)
+            }
+            override suspend fun pullStateAndEvents(
+                serverId: String,
+                afterEpochMillis: Long,
+            ): Result<RemotePulledSnapshot> = Result.success(RemotePulledSnapshot(daemonRunning = true))
+            override suspend fun probeUrlViaRemote(
+                serverId: String,
+                rawUrl: String,
+                customInStockKeyword: String,
+                customOutOfStockKeyword: String,
+                flareSolverrEnabled: Boolean,
+                flareSolverrUrl: String,
+                flareSolverrTimeoutMillis: Int,
+            ): Result<StockAnalysisResult> = Result.failure(UnsupportedOperationException())
+            override suspend fun sendRemoteTestPush(
+                serverId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<Unit> = Result.success(Unit)
+            override suspend fun migrateHost(
+                fromServerId: String?,
+                toServerId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<RemoteHostEnvProbe> = Result.success(RemoteHostEnvProbe(python3Available = true, isDaemonRunning = true))
+            override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = Result.success(Unit)
+        }
+
+        val coordinator = RemoteRestockCoordinator(
+            restockRepository = repo,
+            remotePushOverrideStore = overrideStore,
+            alertForwarder = alertForwarder,
+            sshVaultRepository = sshVault,
+            executionPort = gatedPort,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+            syncDebounceMillis = 100L,
+        )
+        coordinator.start()
+        runCurrent()
+
+        val deployJob = async { coordinator.deployAndEnable(serverId = "vps-1") }
+        deployEntered.await()
+
+        // User adds a new watch while SSH deployment is in flight!
+        repo.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "w-mid-deploy",
+                title = "Added Mid Deploy",
+                rawUrl = "https://shop.example/cart.php?a=add&pid=99",
+                resolvedOrderUrl = "https://shop.example/cart.php?a=add&pid=99",
+            ),
+        )
+        runCurrent()
+
+        releaseDeploy.complete(Unit)
+        assertTrue(deployJob.await().isSuccess)
+
+        advanceTimeBy(300L)
+        advanceUntilIdle()
+        assertEquals("Follow-up sync must push watch added during DEPLOYING", 1, pushedPayloads.size)
+        assertEquals(listOf("w-mid-deploy"), pushedPayloads.single().watches.map { it.id })
+        assertEquals(CloudHostHealthState.HEALTHY, repo.getSettingsSnapshot().cloudHost.healthState)
+        coordinator.stop()
+    }
+
+    @Test
+    fun `RemoteRestockCoordinator persists monotonic event watermark across history clear merges events on stopped daemon and uses 5m recovery throttle`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val repo = RestockRepositoryImpl(
+            storeFile = File(tempDir, "coord_watermark_store.json"),
+            clockMillis = { fakeClockMillis },
+            ioDispatcher = testDispatcher,
+        )
+        val overrideStore = RemotePushOverrideStore(
+            storeFile = File(tempDir, "coord_watermark_override.json"),
+            secretCipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey()),
+            ioDispatcher = testDispatcher,
+        )
+        val alertForwarder = FakeAlertForwarder()
+        val sshVault = FakeSshVaultRepository(
+            listOf(SshServerProfile(id = "vps-1", alias = "VPS-1", host = "198.51.100.1", encryptedSecret = "enc")),
+        )
+        repo.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "w-1",
+                title = "Plan 1",
+                rawUrl = "https://shop.example/1",
+                resolvedOrderUrl = "https://shop.example/1",
+            ),
+        )
+        repo.updateSettings {
+            it.copy(
+                cloudHost = CloudRestockHostSettings(
+                    enabled = true,
+                    hostedServerId = "vps-1",
+                    hostedServerAliasSnapshot = "VPS-1",
+                    healthState = CloudHostHealthState.HEALTHY,
+                ),
+            )
+        }
+
+        val evt1 = RestockEventRecord(
+            id = "ev-1",
+            watchItemId = "w-1",
+            watchTitle = "Plan 1",
+            resolvedOrderUrl = "https://shop.example/1",
+            panelType = MerchantPanelType.WHMCS,
+            previousStatus = RestockStockStatus.OUT_OF_STOCK,
+            detectedStatus = RestockStockStatus.IN_STOCK,
+            detectedAtEpochMillis = 1_760_000_500_000L,
+        )
+        val evt2 = evt1.copy(id = "ev-2", detectedAtEpochMillis = 1_760_000_600_000L)
+
+        val remotePort = FakeRemoteExecutionPort().apply {
+            nextHealthResult = Result.success(
+                RemoteHostHealthCheckResult(
+                    reachable = true,
+                    daemonRunning = true,
+                    keepAliveModeLabel = "systemd",
+                    lastHeartbeatEpochMillis = fakeClockMillis + 1_000L,
+                    pulledSnapshot = RemotePulledSnapshot(
+                        daemonRunning = true,
+                        keepAliveModeLabel = "systemd",
+                        scriptVersion = RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION,
+                        lastHeartbeatEpochMillis = fakeClockMillis + 1_000L,
+                        events = listOf(evt1),
+                    ),
+                ),
+            )
+        }
+        val coordinator = RemoteRestockCoordinator(
+            restockRepository = repo,
+            remotePushOverrideStore = overrideStore,
+            alertForwarder = alertForwarder,
+            sshVaultRepository = sshVault,
+            executionPort = remotePort,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+        )
+
+        // 1. First pull starts at watermark 0 and advances lastPulledEventEpochMillis to evt1.detectedAtEpochMillis
+        assertTrue(coordinator.pullLatestNow().isSuccess)
+        assertEquals(0L, remotePort.healthCheckCalls.last().second)
+        assertEquals(1_760_000_500_000L, repo.getSettingsSnapshot().cloudHost.lastPulledEventEpochMillis)
+
+        // 2. Clearing local event history MUST NOT reset the persisted incremental pull watermark!
+        repo.clearEventHistory()
+        assertTrue(repo.getEventHistorySnapshot().isEmpty())
+
+        // 3. Even when daemon is stopped (reachable=true, daemonRunning=false), pre-crash events & statuses are still merged
+        remotePort.nextHealthResult = Result.success(
+            RemoteHostHealthCheckResult(
+                reachable = true,
+                daemonRunning = false,
+                keepAliveModeLabel = "systemd",
+                lastHeartbeatEpochMillis = fakeClockMillis + 2_000L,
+                errorSummary = "远端补货守护进程未在运行",
+                pulledSnapshot = RemotePulledSnapshot(
+                    daemonRunning = false,
+                    keepAliveModeLabel = "systemd",
+                    lastHeartbeatEpochMillis = fakeClockMillis + 2_000L,
+                    watchStatuses = mapOf(
+                        "w-1" to RemoteWatchStatusSnapshot(
+                            watchId = "w-1",
+                            stockStatus = RestockStockStatus.IN_STOCK,
+                            lastCheckedEpochMillis = fakeClockMillis + 2_000L,
+                        ),
+                    ),
+                    events = listOf(evt2),
+                ),
+            ),
+        )
+        assertTrue(coordinator.onAppLaunchOrForegroundCheck(force = true)!!.isSuccess)
+        assertEquals(1_760_000_500_000L, remotePort.healthCheckCalls.last().second)
+        assertEquals(CloudHostHealthState.OFFLINE_FALLBACK, repo.getSettingsSnapshot().cloudHost.healthState)
+        assertEquals(1_760_000_600_000L, repo.getSettingsSnapshot().cloudHost.lastPulledEventEpochMillis)
+        assertEquals(listOf("ev-2"), repo.getEventHistorySnapshot().map { it.id })
+        assertEquals(RestockStockStatus.IN_STOCK, repo.getWatchItemsSnapshot().single().stockStatus)
+
+        // 4. In OFFLINE_FALLBACK, foreground recovery throttle is shortened to 5 minutes (instead of 3 hours!)
+        fakeClockMillis += 4L * 60_000L // +4m -> still throttled
+        assertNull(coordinator.onAppLaunchOrForegroundCheck(force = false))
+
+        remotePort.nextHealthResult = Result.success(
+            RemoteHostHealthCheckResult(
+                reachable = true,
+                daemonRunning = true,
+                keepAliveModeLabel = "systemd",
+                lastHeartbeatEpochMillis = fakeClockMillis + 10_000L,
+                pulledSnapshot = RemotePulledSnapshot(
+                    daemonRunning = true,
+                    keepAliveModeLabel = "systemd",
+                    scriptVersion = RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION,
+                    lastHeartbeatEpochMillis = fakeClockMillis + 10_000L,
+                ),
+            ),
+        )
+        fakeClockMillis += 61_000L // total +5m 1s -> bypasses 3h healthy throttle and recovers!
+        val recovered = coordinator.onAppLaunchOrForegroundCheck(force = false)
+        assertNotNull("Expected 5-minute recovery check to run during OFFLINE_FALLBACK", recovered)
+        assertTrue(recovered!!.isSuccess)
+        assertEquals(CloudHostHealthState.HEALTHY, repo.getSettingsSnapshot().cloudHost.healthState)
+    }
+
+    @Test
+    fun `RemoteRestockCoordinator migrateHost rolls back DEPLOYING state and clears isMigrating on CancellationException`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val repo = RestockRepositoryImpl(
+            storeFile = File(tempDir, "coord_mig_cancel_store.json"),
+            clockMillis = { fakeClockMillis },
+            ioDispatcher = testDispatcher,
+        )
+        val overrideStore = RemotePushOverrideStore(
+            storeFile = File(tempDir, "coord_mig_cancel_override.json"),
+            secretCipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey()),
+            ioDispatcher = testDispatcher,
+        )
+        val sshVault = FakeSshVaultRepository(
+            listOf(
+                SshServerProfile(id = "srv-old", alias = "Old", host = "198.51.100.1", encryptedSecret = "enc"),
+                SshServerProfile(id = "srv-new", alias = "New", host = "198.51.100.2", encryptedSecret = "enc"),
+            ),
+        )
+        repo.updateSettings {
+            it.copy(
+                cloudHost = CloudRestockHostSettings(
+                    enabled = true,
+                    hostedServerId = "srv-old",
+                    hostedServerAliasSnapshot = "Old",
+                    healthState = CloudHostHealthState.HEALTHY,
+                ),
+            )
+        }
+        val entered = CompletableDeferred<Unit>()
+        val never = CompletableDeferred<Unit>()
+        val blockingPort = object : RemoteRestockExecutionPort {
+            override val isAvailable: Boolean = true
+            override suspend fun probeEnvironment(serverId: String): Result<RemoteHostEnvProbe> =
+                Result.success(RemoteHostEnvProbe(python3Available = true, isDaemonRunning = true))
+            override suspend fun deployOrUpgrade(serverId: String, payload: RemoteRestockSyncPayload): Result<RemoteHostEnvProbe> =
+                Result.success(RemoteHostEnvProbe(python3Available = true, isDaemonRunning = true))
+            override suspend fun deployLoopbackFlareSolverr(serverId: String): Result<Unit> = Result.success(Unit)
+            override suspend fun pushConfigAndReload(serverId: String, payload: RemoteRestockSyncPayload): Result<Unit> =
+                Result.success(Unit)
+            override suspend fun pullStateAndEvents(serverId: String, afterEpochMillis: Long): Result<RemotePulledSnapshot> =
+                Result.success(RemotePulledSnapshot(daemonRunning = true))
+            override suspend fun probeUrlViaRemote(
+                serverId: String,
+                rawUrl: String,
+                customInStockKeyword: String,
+                customOutOfStockKeyword: String,
+                flareSolverrEnabled: Boolean,
+                flareSolverrUrl: String,
+                flareSolverrTimeoutMillis: Int,
+            ): Result<StockAnalysisResult> = Result.failure(UnsupportedOperationException())
+            override suspend fun sendRemoteTestPush(serverId: String, payload: RemoteRestockSyncPayload): Result<Unit> =
+                Result.success(Unit)
+            override suspend fun migrateHost(
+                fromServerId: String?,
+                toServerId: String,
+                payload: RemoteRestockSyncPayload,
+            ): Result<RemoteHostEnvProbe> {
+                entered.complete(Unit)
+                never.await()
+                return Result.success(RemoteHostEnvProbe(python3Available = true, isDaemonRunning = true))
+            }
+            override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = Result.success(Unit)
+        }
+
+        val coordinator = RemoteRestockCoordinator(
+            restockRepository = repo,
+            remotePushOverrideStore = overrideStore,
+            alertForwarder = FakeAlertForwarder(),
+            sshVaultRepository = sshVault,
+            executionPort = blockingPort,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+        )
+
+        val job = async { coordinator.migrateHost(toServerId = "srv-new") }
+        entered.await()
+        assertTrue(coordinator.stateFlow.value.isMigrating)
+        assertEquals(CloudHostHealthState.DEPLOYING, repo.getSettingsSnapshot().cloudHost.healthState)
+
+        job.cancel()
+        job.join()
+        assertFalse(coordinator.stateFlow.value.isMigrating)
+        assertEquals("srv-old", repo.getSettingsSnapshot().cloudHost.hostedServerId)
+        assertEquals(CloudHostHealthState.HEALTHY, repo.getSettingsSnapshot().cloudHost.healthState)
     }
 }

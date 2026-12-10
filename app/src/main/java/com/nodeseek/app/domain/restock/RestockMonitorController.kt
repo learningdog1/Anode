@@ -41,6 +41,12 @@ interface RestockMonitorController {
     suspend fun checkAllNow(onlyEnabled: Boolean = true): List<StockAnalysisResult>
 
     /**
+     * Tests connectivity against a draft or saved [FlareSolverrConfig] without mutating persisted settings.
+     */
+    suspend fun testFlareSolverrConnection(config: FlareSolverrConfig): FlareSolverrPingResult =
+        FlareSolverrPingResult(ok = false, detail = "当前不支持连接测试")
+
+    /**
      * Executes a serialized background check pass intended for WorkManager execution.
      */
     suspend fun runBackgroundPollPass(): RestockBackgroundPollOutcome

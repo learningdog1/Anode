@@ -37,6 +37,8 @@ import com.nodeseek.app.domain.ssh.SshSftpWriteResult
 import com.nodeseek.app.domain.ssh.SshStreamEvent
 import com.nodeseek.app.domain.ssh.SshTransport
 import com.nodeseek.app.domain.ssh.SshVaultRepository
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +61,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class RemoteRestockSshManagerTest {
 
@@ -338,12 +341,16 @@ class RemoteRestockSshManagerTest {
         val res = manager.deployLoopbackFlareSolverr("vps-1")
         assertTrue(res.isSuccess)
         val dockerCmd = transport.executedCommands.single().second
+        assertTrue(dockerCmd.contains("pull ghcr.io/flaresolverr/flaresolverr:latest"))
         assertTrue(
             dockerCmd.contains(
                 "run -d --restart unless-stopped --name anode-flaresolverr " +
+                    "--shm-size=512m --log-opt max-size=10m --log-opt max-file=2 " +
+                    "-e LANG=en_US -e TZ=UTC -e LOG_LEVEL=info " +
                     "-p 127.0.0.1:8191:8191 ghcr.io/flaresolverr/flaresolverr:latest",
             ),
         )
+        assertFalse(dockerCmd.contains("BROWSER_WAIT_TIMEOUT"))
         assertFalse(dockerCmd.contains("0.0.0.0:8191"))
         assertFalse(dockerCmd.contains("-p 8191:8191"))
     }
@@ -531,7 +538,7 @@ class RemoteRestockSshManagerTest {
     }
 
     @Test
-    fun `probeUrlViaRemote auto-upgrades outdated v1 remote script to v2 in the same session before probing`() = runTest {
+    fun `probeUrlViaRemote auto-upgrades outdated remote script to current version in the same session before probing`() = runTest {
         val vault = FakeSshVaultRepository(listOf(sampleProfile()))
         val sftpClient = FakeSshSftpClient(homeDirectory = "/root")
         val muxTransport = FakeMultiplexedSshTransport(
@@ -631,11 +638,13 @@ class RemoteRestockSshManagerTest {
         assertTrue(emptyPushRes.isFailure)
         assertTrue(transport.executedCommands.isEmpty())
 
-        // Configured channels -> uploads temp config & executes test push
+        // Configured channels -> uploads temp config, executes test push & cleans up via SFTP
         val okRes = manager.sendRemoteTestPush("vps-1", sampleConfig())
         assertTrue(okRes.isSuccess)
         assertTrue(sftpClient.uploadedFiles.containsKey("/root/.anode/restock/.test_push_config.json"))
+        assertTrue(sftpClient.deletedFiles.contains("/root/.anode/restock/.test_push_config.json"))
         assertFalse(sftpClient.uploadedFiles.containsKey("/root/.anode/restock/.config.json.tmp"))
+        assertFalse(sftpClient.uploadedFiles.containsKey("/root/.anode/restock/.anode_restockd.py.tmp"))
     }
 
     @Test
@@ -901,6 +910,12 @@ class RemoteRestockSshManagerTest {
             assertEquals(listOf("ev-new"), decodedEvents.map { it.id })
             assertEquals("New 中文", decodedEvents.single().watchTitle)
         } finally {
+            val restockDir = File(fakeHome, RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL)
+            File(restockDir, "daemon.pid").takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()?.let { pid ->
+                runCatching {
+                    ProcessBuilder("kill", "-TERM", pid.toString()).start().waitFor(5, TimeUnit.SECONDS)
+                }
+            }
             fakeHome.deleteRecursively()
         }
     }
@@ -977,6 +992,20 @@ class RemoteRestockSshManagerTest {
                                 exitCode = 0,
                             )
                         }
+                        cmd.contains("<<'__ANODE_PAYLOAD__'") && cmd.contains("systemctl enable") -> {
+                            // Combined PANEL_TERMINAL deploy: run staging part locally to verify
+                            // SHA-256 staging of .anode_restockd.py.tmp + .config.json.tmp, then
+                            // return mocked systemd probe result.
+                            val stageOnly = cmd.substringBefore("\nset -e\nexport PATH=")
+                            val stageOutcome = runLocalSh(stageOnly, fakeHome)
+                            assertEquals("Combined deploy stage failed: ${stageOutcome.output}", 0, stageOutcome.exitCode)
+                            FakeExecResponse(
+                                output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.6|is_root=1|sudo_np=0|" +
+                                    "systemd=1|user_systemd=0|crontab=1|docker=1|docker_ready=1|mem_total=2048|" +
+                                    "mem_avail=1500|fs_local=0|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                                exitCode = 0,
+                            )
+                        }
                         cmd.contains("<<'__ANODE_PAYLOAD__'") -> runLocalSh(cmd, fakeHome)
                         cmd.contains("__ANODE_RESTOCK_PULL__|") -> runLocalSh(cmd, fakeHome)
                         cmd.contains("__ANODE_RESTOCK_PREP__|") -> runLocalSh(cmd, fakeHome)
@@ -1026,8 +1055,9 @@ class RemoteRestockSshManagerTest {
             assertEquals(30, stagedCfg.watches.single().pollIntervalSeconds)
 
             // 2. pushConfigAndReload -> prep + combined stage & promote (2 WS opens instead of 3!)
+            //    Use empty watches so live daemon self-heal doesn't hit external URLs during unit tests.
             val panelCallsBeforePush = panelTransport.executedCommands.size
-            val updatedCfg = sampleConfig("Komari-HK-Reloaded")
+            val updatedCfg = sampleConfig("Komari-HK-Reloaded").copy(watches = emptyList())
             val pushRes = manager.pushConfigAndReload("komari-hk", updatedCfg)
             assertTrue("pushConfigAndReload failed: ${pushRes.exceptionOrNull()}", pushRes.isSuccess)
             assertEquals(2, panelTransport.executedCommands.size - panelCallsBeforePush)
@@ -1036,6 +1066,28 @@ class RemoteRestockSshManagerTest {
             )
             assertEquals("Komari-HK-Reloaded", reloadedCfg.serverAlias)
             assertFalse(File(restockDir, ".config.json.tmp").exists())
+            // Stop the live daemon spawned by self-heal and wait until it exits completely
+            // so its shutdown finally-block cannot clobber state.json written in Step 3.
+            File(restockDir, "daemon.pid").takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()?.let { pid ->
+                runCatching {
+                    ProcessBuilder("kill", "-TERM", pid.toString()).start().waitFor(5, TimeUnit.SECONDS)
+                    var alive = true
+                    repeat(30) {
+                        val check = ProcessBuilder("kill", "-0", pid.toString()).start()
+                        check.waitFor(2, TimeUnit.SECONDS)
+                        if (check.exitValue() != 0) {
+                            alive = false
+                            return@repeat
+                        }
+                        Thread.sleep(100)
+                    }
+                    if (alive) {
+                        ProcessBuilder("kill", "-KILL", pid.toString()).start().waitFor(5, TimeUnit.SECONDS)
+                    }
+                }
+            }
+            // Remove script so Step 5 verifies probeUrlViaRemote auto-upgrade when script is absent
+            File(restockDir, RemoteRestockDaemonScriptBuilder.REMOTE_SCRIPT_NAME).delete()
 
             // 3. pullStateAndEvents -> single round-trip live python3 GZIP+Base64 decode
             val remoteState = RemoteDaemonStateDto(
@@ -1095,6 +1147,12 @@ class RemoteRestockSshManagerTest {
             assertTrue(vault.recordedFingerprints.isEmpty())
             assertEquals(1_760_200_000_000L, vault.recordedConnections["komari-hk"])
         } finally {
+            val restockDir = File(fakeHome, RemoteRestockDaemonScriptBuilder.REMOTE_BASE_DIR_REL)
+            File(restockDir, "daemon.pid").takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()?.let { pid ->
+                runCatching {
+                    ProcessBuilder("kill", "-TERM", pid.toString()).start().waitFor(5, TimeUnit.SECONDS)
+                }
+            }
             fakeHome.deleteRecursively()
         }
     }
@@ -1233,6 +1291,17 @@ class RemoteRestockSshManagerTest {
                                 else -> FakeExecResponse(exitCode = 0)
                             }
                             "nezha-dst" -> when {
+                                cmd.contains("<<'__ANODE_PAYLOAD__'") && cmd.contains("systemctl enable") -> {
+                                    val stageOnly = cmd.substringBefore("\nset -e\nexport PATH=")
+                                    val stageOutcome = runLocalSh(stageOnly, panelTargetHome)
+                                    assertEquals("Combined nezha migrate stage failed: ${stageOutcome.output}", 0, stageOutcome.exitCode)
+                                    FakeExecResponse(
+                                        output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.0|is_root=1|sudo_np=0|" +
+                                            "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                                            "mem_avail=800|fs_local=0|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                                        exitCode = 0,
+                                    )
+                                }
                                 cmd.contains("<<'__ANODE_PAYLOAD__'") -> runLocalSh(cmd, panelTargetHome)
                                 cmd.contains("__ANODE_RESTOCK_PREP__|") -> runLocalSh(cmd, panelTargetHome)
                                 cmd.contains("systemctl enable") -> FakeExecResponse(
@@ -1380,13 +1449,13 @@ class RemoteRestockSshManagerTest {
         assertEquals("SHA256:muxHostKey", vault.recordedFingerprints["vps-1"])
         assertEquals(1_760_500_000_000L, vault.recordedConnections["vps-1"])
 
-        // 2. sendRemoteTestPush -> 1 multiplexed session (prep + SFTP + testPush)
+        // 2. sendRemoteTestPush -> 1 multiplexed session (prep + SFTP upload + testPush + NonCancellable SFTP cleanup)
         val testPushRes = manager.sendRemoteTestPush("vps-1", sampleConfig())
         assertTrue("testPush failed: ${testPushRes.exceptionOrNull()}", testPushRes.isSuccess)
         assertEquals(2, muxTransport.openSessionCount)
         assertEquals(2, muxTransport.closedSessionCount)
         assertEquals(0, muxTransport.legacyExecuteCount)
-        assertEquals(2, muxTransport.muxSftpCallCount)
+        assertEquals(3, muxTransport.muxSftpCallCount)
 
         // 3. pushConfigAndReload -> 1 multiplexed session (prep + SFTP + reload)
         val pushRes = manager.pushConfigAndReload("vps-1", sampleConfig())
@@ -1708,6 +1777,213 @@ class RemoteRestockSshManagerTest {
         )
     }
 
+    @Test
+    fun `legacy exec fails instead of fabricating exitCode 0 when Completed event is missing`() = runTest {
+        val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+        val abruptLegacyTransport = object : SshTransport {
+            override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow {
+                emit(SshStreamEvent.Connected)
+                emit(SshStreamEvent.OutputChunk("partial output before drop\n"))
+                // Deliberately omit SshStreamEvent.Completed
+            }
+        }
+        val manager = RemoteRestockSshManager(
+            vaultRepository = vault,
+            sshTransport = abruptLegacyTransport,
+            sftpTransport = null,
+            retryDelayMillis = 0L,
+        )
+
+        val res = manager.uninstallAndWipe("vps-1")
+        assertTrue("Expected failure on missing legacy Completed event", res.isFailure)
+        assertTrue(res.exceptionOrNull()?.message.orEmpty().contains("未收到退出状态"))
+    }
+
+    @Test
+    fun `deployOrUpgradeDaemon fails when post-install probe reports daemon not running`() = runTest {
+        val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+        val sftpClient = FakeSshSftpClient(homeDirectory = "/root")
+        val transport = FakeSshAndSftpTransport(
+            sftpClient = sftpClient,
+            commandHandler = { _, cmd ->
+                when {
+                    cmd.contains("systemctl enable") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.8|is_root=1|sudo_np=0|" +
+                            "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                            "mem_avail=800|fs_local=0|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}|running=0|keep_alive=SYSTEMD_SYSTEM\n",
+                        exitCode = 0,
+                    )
+                    cmd.contains("__ANODE_RESTOCK_PROBE__|") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.8|is_root=1|sudo_np=0|" +
+                            "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                            "mem_avail=800|fs_local=0|script_ver=|running=0|keep_alive=NONE\n",
+                        exitCode = 0,
+                    )
+                    else -> FakeExecResponse(exitCode = 0)
+                }
+            },
+        )
+        val manager = RemoteRestockSshManager(vault, transport)
+
+        val res = manager.deployOrUpgradeDaemon("vps-1", sampleConfig())
+        assertTrue("Expected deploy failure when daemon is not running", res.isFailure)
+        assertTrue(res.exceptionOrNull()?.message.orEmpty().contains("未能保持运行"))
+    }
+
+    @Test
+    fun `pushConfigAndReload self-heals missing script when prepare reports empty script_ver`() = runTest {
+        val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+        val sftpClient = FakeSshSftpClient(homeDirectory = "/root")
+        val transport = FakeSshAndSftpTransport(
+            sftpClient = sftpClient,
+            commandHandler = { _, cmd ->
+                if (cmd.contains("__ANODE_RESTOCK_PREP__|")) {
+                    FakeExecResponse(output = "__ANODE_RESTOCK_PREP__|script_ver=\n", exitCode = 0)
+                } else {
+                    FakeExecResponse(exitCode = 0)
+                }
+            },
+        )
+        val manager = RemoteRestockSshManager(vault, transport)
+
+        val res = manager.pushConfigAndReload("vps-1", sampleConfig())
+        assertTrue(res.isSuccess)
+        assertTrue(sftpClient.uploadedFiles.containsKey("/root/.anode/restock/.anode_restockd.py.tmp"))
+        assertTrue(sftpClient.uploadedFiles.containsKey("/root/.anode/restock/.config.json.tmp"))
+    }
+
+    @Test
+    fun `sendRemoteTestPush fails on missing marker redacts secrets skips redundant script upload and cleans up on error`() = runTest {
+        val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+        val sftpClient = FakeSshSftpClient(homeDirectory = "/root")
+        var returnMissingMarker = true
+        val transport = FakeSshAndSftpTransport(
+            sftpClient = sftpClient,
+            commandHandler = { _, cmd ->
+                when {
+                    cmd.contains("__ANODE_RESTOCK_PREP__|") -> FakeExecResponse(
+                        output = "__ANODE_RESTOCK_PREP__|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}\n",
+                        exitCode = 0,
+                    )
+                    cmd.contains("--test-push") -> if (returnMissingMarker) {
+                        FakeExecResponse(output = "shell closed early without marker", exitCode = 0)
+                    } else {
+                        FakeExecResponse(
+                            output = "__ANODE_RESTOCK_TEST_PUSH__|ok=0|detail=Telegram failed https://api.telegram.org/bot123456:SECRET_PUSH_TOKEN/sendMessage\n",
+                            exitCode = 1,
+                        )
+                    }
+                    else -> FakeExecResponse(exitCode = 0)
+                }
+            },
+        )
+        val manager = RemoteRestockSshManager(vault, transport)
+        val cfg = sampleConfig().copy(
+            pushChannels = RemotePushChannelsDto(
+                telegram = RemoteTelegramPushDto(
+                    enabled = true,
+                    botToken = "123456:SECRET_PUSH_TOKEN",
+                    chatId = "42",
+                ),
+            ),
+        )
+
+        // 1. Missing marker with exitCode == 0 MUST fail (and skip redundant script upload since version matched)
+        val missingRes = manager.sendRemoteTestPush("vps-1", cfg)
+        assertTrue(missingRes.isFailure)
+        assertEquals(setOf("/root/.anode/restock/.test_push_config.json"), sftpClient.uploadedFiles.keys)
+        assertTrue(sftpClient.deletedFiles.contains("/root/.anode/restock/.test_push_config.json"))
+
+        // 2. Error detail containing bot token MUST be redacted AND cleanup must still run
+        returnMissingMarker = false
+        sftpClient.deletedFiles.clear()
+        val failedRes = manager.sendRemoteTestPush("vps-1", cfg)
+        assertTrue(failedRes.isFailure)
+        val errMsg = failedRes.exceptionOrNull()?.message.orEmpty()
+        assertFalse("Secret token leaked in test-push error: $errMsg", errMsg.contains("SECRET_PUSH_TOKEN"))
+        assertTrue("Expected [REDACTED] in error: $errMsg", errMsg.contains("[REDACTED]"))
+        assertTrue(sftpClient.deletedFiles.contains("/root/.anode/restock/.test_push_config.json"))
+    }
+
+    @Test
+    fun `migrateHost surfaces non-fatal warningSummary when old host wipe fails`() = runTest {
+        val oldVps = sampleProfile(id = "vps-old", alias = "Old-VPS", host = "203.0.113.1")
+        val newVps = sampleProfile(id = "vps-new", alias = "New-VPS", host = "203.0.113.2")
+        val vault = FakeSshVaultRepository(listOf(oldVps, newVps))
+        val transport = FakeSshAndSftpTransport(
+            commandHandler = { req, cmd ->
+                when (req.serverId) {
+                    "vps-old" -> when {
+                        cmd.contains("rm -rf") -> FakeExecResponse(output = "old host unreachable", exitCode = 1)
+                        cmd.contains("__ANODE_RESTOCK_PULL__|") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_PULL__|running=1|keep_alive=SYSTEMD_SYSTEM|fs_local=0|script_ver=4\n",
+                            exitCode = 0,
+                        )
+                        else -> FakeExecResponse(exitCode = 0)
+                    }
+                    "vps-new" -> when {
+                        cmd.contains("systemctl enable") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.12.0|is_root=1|sudo_np=0|" +
+                                "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                                "mem_avail=800|fs_local=0|script_ver=${RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION}|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                            exitCode = 0,
+                        )
+                        cmd.contains("__ANODE_RESTOCK_PROBE__|") -> FakeExecResponse(
+                            output = "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.12.0|is_root=1|sudo_np=0|" +
+                                "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                                "mem_avail=800|fs_local=0|script_ver=|running=0|keep_alive=NONE\n",
+                            exitCode = 0,
+                        )
+                        else -> FakeExecResponse(exitCode = 0)
+                    }
+                    else -> FakeExecResponse(exitCode = 1)
+                }
+            },
+        )
+        val manager = RemoteRestockSshManager(vault, transport)
+
+        val migrated = manager.migrateHost("vps-old", "vps-new", sampleConfig("New-VPS"))
+        assertTrue(migrated.isSuccess)
+        val probe = migrated.getOrThrow()
+        assertTrue(probe.isDaemonRunning)
+        assertTrue(probe.warningSummary.orEmpty().contains("旧主机清理失败"))
+    }
+
+    @Test
+    fun `withRemoteSession serializes concurrent calls targeting the same serverId`() = runTest {
+        val vault = FakeSshVaultRepository(listOf(sampleProfile()))
+        val inFlight = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+        val slowTransport = object : SshTransport {
+            override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow {
+                val cur = inFlight.incrementAndGet()
+                maxConcurrent.accumulateAndGet(cur, Math::max)
+                try {
+                    emit(SshStreamEvent.Connected)
+                    delay(50L)
+                    emit(
+                        SshStreamEvent.OutputChunk(
+                            "__ANODE_RESTOCK_PROBE__|py_ok=1|py_ver=3.11.0|is_root=1|sudo_np=0|" +
+                                "systemd=1|user_systemd=0|crontab=1|docker=0|docker_ready=0|mem_total=1024|" +
+                                "mem_avail=800|fs_local=0|script_ver=4|running=1|keep_alive=SYSTEMD_SYSTEM\n",
+                        ),
+                    )
+                    emit(SshStreamEvent.Completed(0))
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            }
+        }
+        val manager = RemoteRestockSshManager(vault, slowTransport, sftpTransport = null, retryDelayMillis = 0L)
+
+        val jobs = (1..3).map {
+            async { manager.probeEnvironment("vps-1") }
+        }
+        val results = jobs.map { it.await() }
+        assertTrue(results.all { it.isSuccess })
+        assertEquals("Concurrent operations on same serverId must serialize", 1, maxConcurrent.get())
+    }
+
     // ── Test Doubles ────────────────────────────────────────────────────────────────────────
 
     private data class FakeExecResponse(
@@ -1766,6 +2042,7 @@ class RemoteRestockSshManagerTest {
     ) : SshSftpClient {
         override var isConnected: Boolean = true
         val uploadedFiles = linkedMapOf<String, ByteArray>()
+        val deletedFiles = mutableListOf<String>()
 
         override suspend fun listDir(path: String): List<SshSftpEntry> = emptyList()
 
@@ -1805,7 +2082,9 @@ class RemoteRestockSshManagerTest {
         }
 
         override suspend fun mkdir(remotePath: String) = Unit
-        override suspend fun delete(remotePath: String, isDirectory: Boolean) = Unit
+        override suspend fun delete(remotePath: String, isDirectory: Boolean) {
+            deletedFiles += remotePath
+        }
         override fun close() {
             isConnected = false
         }
