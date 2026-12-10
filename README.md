@@ -32,7 +32,7 @@
 > 前往 [**GitHub Releases (`v3.1.0`)**](https://github.com/learningdog1/Anode/releases/latest) 下载已签名正式版 `Anode-v3.1.0-release.apk` 直接安装，后续支持在应用内检查与更新。
 
 - **包名与版本**：`com.nodeseek.app` · 当前正式版 `v3.1.0`（`versionCode = 33`）
-- **最新测试版**：[`v3.2.0-rc.4`](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.4)（`versionCode = 37`，Pre-release）— 抢先体验 **主力 VPS 7×24 Telegram 云端监控守护（`anode_tg_monitord.py` 覆盖 12 类全站通知云端闭环、`/status` 自检、模块级熔断与失联本机兜底）、VPS 补货监控云端 7×24 秒级托管、功能界面与底部抽屉应用内消息弹窗全场景弹出修复，以及 `NodeSeekAvatarCache` 头像磁盘缓存与过期刷新优化**，可前往 [GitHub Releases](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.4) 下载或在应用内开启「接收测试版更新」自动获取
+- **最新测试版**：[`v3.2.0-rc.5`](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.5)（`versionCode = 38`，Pre-release）— 抢先体验 **VPS 补货监控全栈深度优化（本地 `StockPageAnalyzer` 与云端 Python 守护 `v4` 双端检测规则对齐、FlareSolverr 并发串行与错误诊断加固、SSH/探针部署与热迁移事务化改造及监控/向导交互全面升级）**、主力 VPS 7×24 Telegram 云端监控守护（`anode_tg_monitord.py` 12 类全站通知闭环）、全场景应用内消息弹窗修复与头像缓存优化，可前往 [GitHub Releases](https://github.com/learningdog1/Anode/releases/tag/v3.2.0-rc.5) 下载或在应用内开启「接收测试版更新」自动获取
 - **系统要求**：Android 8.0+（`minSdk = 26`，`targetSdk = 36`），适配手机、平板与折叠屏双栏浏览
 
 ---
@@ -45,7 +45,7 @@
 | **交易、拼车与风控** | 15 币种 VPS 剩余价值双向折算（总价 / 溢价）、同款市场溢价参考与高清估值参考卡片一键图卡回帖、卖家交易信誉卡（曝光初筛 + 官方交易平台成交明细）、已出结帖脱敏与交割清单、拼车分摊计算器与车位状态管理 |
 | **主机监控与域名资产** | 哪吒 v0/v1 与 Komari（含 RPC2）2s 实时探针、流量耗尽预测与闲置识别、票根式多币种 VPS 资产账本与一键出机发帖、独立域名 RDAP 到期与 HTTPS TLS 证书巡检 |
 | **手机端测机与轻量 SSH** | 物理网卡绑定 ICMP Ping / TCPing、原生并发 `iperf3`、去程与一键 VPS 反向回程 Traceroute、原生 IP 鉴定、自动出图测评报告、购入基线 `Before vs After` 对比、加密 SSH 主机保险库、探针 WebSocket 终端、SFTP 文件抽屉与 NodeQuality 官方四栏导出 |
-| **邮箱、活动与雷达** | 会话隔离 Seek 邮箱（`seek.li`）、OTP 验证码守望与通知栏一键复制、VPS/域名账单邮件自动入库、社区活动聚合与 drand 链上验奖、LET 海外促销聚合、VPS 补货监控（本机巡检 + 自有 VPS 云端 7×24 秒级托管，支持直连 SSH 与哪吒 v1 / Komari 探针终端免密一键部署、回环 FlareSolverr 解盾与失联兜底）、关键词/正则脉搏雷达、Telegram Bot 独立通知中心（三步引导自动发现、14 类全站通知分项订阅与主力 VPS 7×24 云端监控守护 `anode_tg_monitord.py` 覆盖 12 类通知闭环、`/status` 自检、模块级熔断与失联本机兜底）及 Bark / Webhook 外部告警转发 |
+| **邮箱、活动与雷达** | 会话隔离 Seek 邮箱（`seek.li`）、OTP 验证码守望与通知栏一键复制、VPS/域名账单邮件自动入库、社区活动聚合与 drand 链上验奖、LET 海外促销聚合、VPS 补货监控（本机巡检 + 自有 VPS 云端 `v4` 守护 7×24 秒级托管，双端对齐解析引擎、直连 SSH 与哪吒 v1 / Komari 探针终端免密一键部署、回环 FlareSolverr 解盾加固与失联兜底）、关键词/正则脉搏雷达、Telegram Bot 独立通知中心（三步引导自动发现、14 类全站通知分项订阅与主力 VPS 7×24 云端监控守护 `anode_tg_monitord.py` 覆盖 12 类通知闭环、`/status` 自检、模块级熔断与失联本机兜底）及 Bark / Webhook 外部告警转发 |
 | **账号、桌面与数据安全** | 多账号加密分槽隔离切换、一行签到与手气榜、鸡腿/星尘账簿、邀请码与小黑屋公示、Jetpack Glance 桌面小组件与 App Shortcuts、内容过滤屏蔽、v1 明文 JSON 与 v2 口令加密全量备份恢复 |
 
 ---
@@ -166,7 +166,7 @@
 
 - **Telegram Bot 独立通知中心与主力 VPS 7×24 云端监控守护**：提供**功能栏与设置双入口**，内置三步式引导接入——支持 `getMe` 机器人校验、`t.me/<bot>?start=anode` 一键唤起、`getUpdates` 自动发现私聊 / 群组 / 频道与超级群话题 `Thread ID`（免手查 Chat ID）、自定义 Bot API 反代地址及 **14 类通知模板实时测试推送**；支持一键预设、按组全选与逐项开关订阅**全站 14 类通知**（帖子回复、`@提及`、社区私信、关键词雷达命中、关注帖追更、探针掉线/恢复、流量预警、VPS 账本与域名 RDAP / TLS 证书临期提醒、VPS 补货有货、LET 海外促销、社区新活动、Seek 邮箱验证码（默认关闭按需开启）与 SSH 测机完成）；支持在主力 VPS 一键部署独立零依赖 Python 3 守护进程（`~/.anode/tg_monitor/anode_tg_monitord.py`，兼容直连 SSH 与哪吒 v1 / Komari 探针终端免密部署及双模回退），实现 **8 模块 / 12 类全站通知 7×24 云端闭环**、三档轮询频率、`/status` 交互自检（`409` 冲突自动退避）、登录态 Cookie / 安全验证模块级精准熔断、双端防重水位静默回填与失联本机自动兜底；网络通道无 Cookie、禁重定向并启用 DNS SSRF 防护，`Bot Token`、自定义反代地址及云端凭据均经 `AES-256-GCM` 加密落盘，排除明文 v1 备份并纳入 v2 口令加密完整备份。
 - **脉搏雷达与多通道告警转发**：支持按版块配置关键词 / 正则表达式与排除词规则、任意帖子一键追更、可调前后台轮询与免打扰时段；除 Telegram Bot 外，亦可按需联动 **Bark / Webhook** 外部告警转发。
-- **VPS 补货监控与云端 7×24 秒级托管**：自动识别 WHMCS / SolusVM / HostBill / VirtFusion 商品链接，支持手机本机后台 `缺货 → 有货` 波次去重巡检，并支持通过内置主机保险库（兼容**直连 SSH 与哪吒 v1 / Komari 探针终端免密一键部署托管**）在自有 VPS 上**一键部署零依赖 Python 3 守护进程**（`systemd` / `cron` 双栈保活、**零公网入站端口**）实现云端 7×24 秒级托管；内置 `30s` 秒级随机抖动与 `429/403` 指数退避防封，支持本地回环 `127.0.0.1:8191` 一键 Docker 部署 **FlareSolverr** 解盾与借道实测；支持为灵车小鸡配置 Android Keystore 加密隔离的独立推送凭据（Telegram / Bark / Webhook 云端直推），并联动探针状态与心跳检测，托管机失联时自动切换本机 `WorkManager` 兜底巡检，点击提醒直跳下单或一键录入资产账本。
+- **VPS 补货监控与云端 7×24 秒级托管**：自动识别 WHMCS / SolusVM / HostBill / VirtFusion / Shopify / WooCommerce 商品链接，本机 `StockPageAnalyzer` 与云端 Python 守护 `v4` 采用**双端对齐的可见 DOM 解析与反误报引擎**（隔离隐藏节点/关联推荐与否定词、WHMCS 会话 Cookie 追踪、GBK 编码与千分位价格/余量提取），支持手机本机后台 `缺货 → 有货` 波次去重巡检，并支持通过内置主机保险库（兼容**直连 SSH 与哪吒 v1 / Komari 探针终端免密一键部署托管**）在自有 VPS 上**一键部署零依赖 Python 3 `v4` 守护进程**（`systemd` / `cron` 双栈保活与 `Linger` 校验、并发巡检、**零公网入站端口**）实现云端 7×24 秒级托管；内置 `30s` 秒级随机抖动与 `429/403` 指数退避防封，支持本地回环 `127.0.0.1:8191` 一键 Docker 部署 **FlareSolverr** 解盾、并发串行保护与借道实测；支持为灵车小鸡配置 Android Keystore 加密隔离的独立推送凭据（Telegram / Bark / Webhook 云端直推与退避重试，事务化部署与热迁移），并联动探针状态与心跳检测，托管机失联时自动切换本机 `WorkManager` 兜底巡检，点击提醒直跳下单或一键录入资产账本。
 - **社区活动与 drand 公平抽奖**：聚合社区抽奖与福利活动（二级状态筛选与可选新活动通知），内置 **drand 链上随机信标开奖与验奖工具**，支持一键生成抽奖链接与核验中奖结果。
 - **海外情报聚合**：接入 LowEndTalk 实时促销监控，内置可配置质量去噪过滤（屏蔽低质推广与非 VPS 帖）、后台新促销通知与一键中文搬运发帖。
 
