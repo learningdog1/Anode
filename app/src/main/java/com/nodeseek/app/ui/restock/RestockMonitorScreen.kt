@@ -157,6 +157,7 @@ import com.nodeseek.app.ui.components.SortSegmentItem
 import com.nodeseek.app.ui.components.SortSegmentedSwitcher
 import com.nodeseek.app.ui.components.formatRelativeTimeChinese
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
+import com.nodeseek.app.ui.theme.PulseAccentPill
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
 import com.nodeseek.app.ui.theme.PulseGradientDivider
 import com.nodeseek.app.ui.theme.PulseSectionHeader
@@ -722,11 +723,17 @@ private fun RestockMonitorTopBar(
             ) {
                 Text(
                     text = "补货监控",
+                    modifier = Modifier.weight(1f, fill = false),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.ExtraBold,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+                PulseAccentPill(
+                    text = "Beta",
+                    containerColor = ext.drumstickContainer,
+                    contentColor = ext.onDrumstickContainer,
                 )
                 Box(
                     modifier = Modifier
@@ -872,6 +879,11 @@ private fun RestockWatchesTabContent(
                 item(key = "notif_warning") {
                     NotificationPermissionBanner(onGrantClick = onRequestNotificationPermission)
                 }
+            }
+
+            // Experimental / Beta disclosure banner
+            item(key = "experimental_notice") {
+                RestockExperimentalNoticeBanner()
             }
 
             // VPS Cloud-Hosted Monitor status & 1-click setup banner
@@ -1095,6 +1107,69 @@ private fun NotificationPermissionBanner(
                 text = "去开启",
                 maxLines = 1,
                 softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RestockExperimentalNoticeBanner() {
+    val ext = NodePulseThemeTokens.extendedColors
+    var expanded by rememberSaveable { mutableStateOf(true) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(PulseArchitecturalShapes.EditorialCard)
+            .background(ext.drumstickContainer.copy(alpha = 0.72f))
+            .border(
+                width = 0.85.dp,
+                color = ext.drumstickGoldEnd.copy(alpha = 0.42f),
+                shape = PulseArchitecturalShapes.EditorialCard,
+            )
+            .clickable(
+                role = Role.Button,
+                onClick = { expanded = !expanded },
+            )
+            .padding(horizontal = 13.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Science,
+                contentDescription = null,
+                tint = ext.onDrumstickContainer,
+                modifier = Modifier.size(17.dp),
+            )
+            Text(
+                text = "实验性功能提示（Beta）",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = ext.onDrumstickContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (expanded) "收起提示" else "展开提示",
+                tint = ext.onDrumstickContainer.copy(alpha = 0.8f),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+        ) {
+            Text(
+                text = "补货监控当前仍处于 Beta 实验性阶段，持续打磨优化中。受各商家页面模板差异、Cloudflare / Turnstile 验证升级与反爬限制影响，可能出现误判、漏报或解盾超时。建议先使用「测试检测」核验，并为关键商品配置自定义有货/缺货关键词，请勿作为唯一抢购依据。",
+                style = MaterialTheme.typography.bodySmall,
+                color = ext.onDrumstickContainer.copy(alpha = 0.92f),
             )
         }
     }
@@ -2224,11 +2299,30 @@ private fun RestockMonitorSettingsBottomSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "补货监控与轮询设置",
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                PulseAccentPill(
+                    text = "Beta",
+                    containerColor = ext.drumstickContainer,
+                    contentColor = ext.onDrumstickContainer,
+                )
+            }
+
             Text(
-                text = "补货监控与轮询设置",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
+                text = "当前功能处于 Beta 实验性阶段，如遇识别偏差或 CF 拦截，建议结合自定义关键词与 FlareSolverr 调试，请勿作为唯一抢购依据。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             SettingSwitchRow(

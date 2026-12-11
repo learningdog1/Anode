@@ -3885,13 +3885,13 @@ private fun FloorActionBottomSheet(
                         icon = Icons.Rounded.Bolt,
                         label = "加入补货监控",
                         subtitle = if (merchantLinkCount > 1) {
-                            "检测到 $merchantLinkCount 个商家链接 · 优先监控主下单页"
+                            "实验性 · 检测到 $merchantLinkCount 个商家链接，优先监控主下单页"
                         } else {
-                            firstMerchantLinkUrl
+                            "实验性 · $firstMerchantLinkUrl"
                         },
-                        badgeText = "盯盘",
-                        badgeContainer = MaterialTheme.colorScheme.primaryContainer,
-                        iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        badgeText = "Beta",
+                        badgeContainer = ext.drumstickContainer,
+                        iconTint = ext.onDrumstickContainer,
                         onClick = { onAddMerchantLinkToRestock(firstMerchantLinkUrl) },
                     )
                 }
@@ -3935,6 +3935,7 @@ private fun ExternalLinkActionBottomSheet(
     onCopyLink: () -> Unit,
     onOpenInBrowser: () -> Unit,
 ) {
+    val ext = NodePulseThemeTokens.extendedColors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isMerchantLink = remember(url) { MerchantLinkDetector.isLikelyMerchantLink(url) }
     val detectedPanel = remember(url) { MerchantLinkDetector.inferPanelTypeFromUrl(url) }
@@ -4001,10 +4002,11 @@ private fun ExternalLinkActionBottomSheet(
                 FloorSheetActionRow(
                     icon = Icons.Rounded.Bolt,
                     label = "加入补货监控",
-                    subtitle = "自动解包跳转链接并周期检测库存，补货即发高优弹窗直达下单",
-                    badgeText = if (isMerchantLink) "推荐" else null,
-                    badgeContainer = MaterialTheme.colorScheme.primaryContainer,
-                    iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    subtitle = "实验性功能 · 自动解包商品链接并周期检测库存，复杂反爬页面可能存在识别偏差",
+                    subtitleMaxLines = 2,
+                    badgeText = "Beta",
+                    badgeContainer = ext.drumstickContainer,
+                    iconTint = ext.onDrumstickContainer,
                     onClick = onAddToRestockMonitor,
                 )
                 PulseGradientDivider(
@@ -4038,6 +4040,7 @@ private fun FloorSheetActionRow(
     icon: ImageVector,
     label: String,
     subtitle: String? = null,
+    subtitleMaxLines: Int = 1,
     badgeText: String? = null,
     badgeContainer: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
     iconTint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -4083,7 +4086,7 @@ private fun FloorSheetActionRow(
                     text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = subtitleMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

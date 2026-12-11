@@ -1358,9 +1358,10 @@ private fun RestockCrossLinkFooter(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     PulseAccentPill(
                         text = crossLink.badgeText,
@@ -1374,6 +1375,11 @@ private fun RestockCrossLinkFooter(
                             crossLink.isCloudHosted -> MaterialTheme.colorScheme.onSecondaryContainer
                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
+                    )
+                    PulseAccentPill(
+                        text = "Beta",
+                        containerColor = ext.drumstickContainer,
+                        contentColor = ext.onDrumstickContainer,
                     )
                 }
                 Text(

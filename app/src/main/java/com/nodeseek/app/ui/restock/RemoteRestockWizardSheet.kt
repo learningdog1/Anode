@@ -480,6 +480,10 @@ fun RemoteRestockWizardBottomSheet(
                 onDismiss = onDismiss,
             )
 
+            WizardWarningBanner(
+                message = "实验性功能（Beta）：7×24 VPS 云端托管与 FlareSolverr 解盾仍在持续完善中。受站点反爬策略与 VPS 内存/网络环境影响，可能出现漏报、误判或解盾超时；建议使用非核心小鸡托管并按需开启下方独立推送凭据隔离，请勿作为唯一抢购依据。",
+            )
+
             if (!state.operationError.isNullOrBlank()) {
                 WizardErrorBanner(message = state.operationError)
             }
@@ -573,6 +577,7 @@ private fun WizardSheetHeader(
     isAlreadyHosted: Boolean,
     onDismiss: () -> Unit,
 ) {
+    val ext = NodePulseThemeTokens.extendedColors
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -596,12 +601,25 @@ private fun WizardSheetHeader(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(
-                text = if (isAlreadyHosted) "管理 VPS 云端托管" else "一键托管到我的 VPS",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = if (isAlreadyHosted) "管理 VPS 云端托管" else "一键托管到我的 VPS",
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                PulseAccentPill(
+                    text = "Beta",
+                    containerColor = ext.drumstickContainer,
+                    contentColor = ext.onDrumstickContainer,
+                )
+            }
             Text(
                 text = "7×24 秒级蹲守 · systemd/cron 自动保活 · 0600 凭据隔离",
                 style = MaterialTheme.typography.bodySmall,

@@ -92,6 +92,7 @@ import com.nodeseek.app.domain.restock.RestockWatchItem
 import com.nodeseek.app.domain.restock.StockAnalysisResult
 import com.nodeseek.app.ui.components.PulseTextField
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
+import com.nodeseek.app.ui.theme.PulseAccentPill
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
 import com.nodeseek.app.ui.theme.PulseGradientDivider
 import com.nodeseek.app.ui.theme.pulseCard
@@ -295,12 +296,25 @@ fun AddRestockWatchBottomSheet(
                     )
                 }
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (editingItem != null) "编辑补货监控" else "添加补货监控",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = if (editingItem != null) "编辑补货监控" else "添加补货监控",
+                            modifier = Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        PulseAccentPill(
+                            text = "Beta",
+                            containerColor = ext.drumstickContainer,
+                            contentColor = ext.onDrumstickContainer,
+                        )
+                    }
                     Text(
                         text = "自动识别 WHMCS / SolusVM / HostBill / VirtFusion 与缺货状态",
                         style = MaterialTheme.typography.bodySmall,
@@ -313,6 +327,35 @@ fun AddRestockWatchBottomSheet(
                         contentDescription = "关闭",
                     )
                 }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(PulseArchitecturalShapes.CodeBlock)
+                    .background(ext.drumstickContainer.copy(alpha = 0.72f))
+                    .border(
+                        width = 0.85.dp,
+                        color = ext.drumstickGoldEnd.copy(alpha = 0.42f),
+                        shape = PulseArchitecturalShapes.CodeBlock,
+                    )
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Science,
+                    contentDescription = null,
+                    tint = ext.onDrumstickContainer,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(15.dp),
+                )
+                Text(
+                    text = "实验性功能（Beta）：商家模板与反爬规则差异较大，可能出现误判或漏报。建议先点「测试检测」核验，并为关键商品展开下方高级规则配置自定义关键词。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.onDrumstickContainer.copy(alpha = 0.92f),
+                )
             }
 
             if (sourceTopicId != null && sourceTopicId > 0L) {

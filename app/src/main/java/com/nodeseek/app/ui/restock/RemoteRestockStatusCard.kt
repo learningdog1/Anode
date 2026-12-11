@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -156,6 +157,7 @@ private fun LocalOnlyRestockBannerCard(
     modifier: Modifier = Modifier,
 ) {
     val isDark = NodePulseThemeTokens.isDark
+    val ext = NodePulseThemeTokens.extendedColors
     val secondary = MaterialTheme.colorScheme.secondary
 
     Column(
@@ -182,9 +184,10 @@ private fun LocalOnlyRestockBannerCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = "本机巡检模式",
@@ -199,6 +202,11 @@ private fun LocalOnlyRestockBannerCard(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    PulseAccentPill(
+                        text = "Beta",
+                        containerColor = ext.drumstickContainer,
+                        contentColor = ext.onDrumstickContainer,
+                    )
                 }
                 Text(
                     text = "本机巡检模式 · 退后台受 Android 限制最短 15 分钟且易被系统冻结",
@@ -206,6 +214,35 @@ private fun LocalOnlyRestockBannerCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(PulseArchitecturalShapes.CodeBlock)
+                .background(ext.drumstickContainer.copy(alpha = 0.65f))
+                .border(
+                    width = 0.8.dp,
+                    color = ext.drumstickGoldEnd.copy(alpha = 0.38f),
+                    shape = PulseArchitecturalShapes.CodeBlock,
+                )
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Science,
+                contentDescription = null,
+                tint = ext.onDrumstickContainer,
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(14.dp),
+            )
+            Text(
+                text = "云端托管与 CF 解盾仍在实验打磨中，建议使用非核心小鸡并按需启用独立推送凭据隔离。",
+                style = MaterialTheme.typography.labelSmall,
+                color = ext.onDrumstickContainer.copy(alpha = 0.92f),
+            )
         }
 
         FilledTonalButton(

@@ -94,6 +94,7 @@ private data class FeatureTileItem(
     val title: String,
     val subtitle: String,
     val icon: ImageVector,
+    val titleTag: String? = null,
     val statusText: String? = null,
     val isStatusHighlighted: Boolean = false,
     val badgeCount: Int = 0,
@@ -235,11 +236,12 @@ fun FeatureHubScreen(
         FeatureTileItem(
             title = "补货监控",
             subtitle = if (resolvedTelemetry.restockCloudHosted) {
-                "VPS 云端 7×24 托管 · 断网自动兜底"
+                "实验性 · VPS 云端 7×24 托管"
             } else {
-                "商家库存巡检与到货提醒"
+                "实验性 · 库存巡检与到货提醒"
             },
             icon = Icons.Rounded.NotificationsActive,
+            titleTag = "Beta",
             statusText = when {
                 resolvedTelemetry.restockCloudOfflineFallback -> "托管失联 · 兜底中"
                 resolvedTelemetry.restockCloudHosted ->
@@ -507,6 +509,7 @@ private fun FeatureBentoTileCard(
     modifier: Modifier = Modifier,
 ) {
     val isDark = NodePulseThemeTokens.isDark
+    val ext = NodePulseThemeTokens.extendedColors
     val resolvedAccent = item.accentColor ?: MaterialTheme.colorScheme.primary
     val iconBadgeShape = RoundedCornerShape(12.dp)
 
@@ -575,14 +578,39 @@ private fun FeatureBentoTileCard(
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
-                text = item.title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    text = item.title,
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!item.titleTag.isNullOrBlank()) {
+                    Text(
+                        text = item.titleTag,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = ext.onDrumstickContainer,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clip(PulseArchitecturalShapes.SmallChip)
+                            .background(ext.drumstickContainer)
+                            .border(
+                                width = 0.75.dp,
+                                color = ext.drumstickGoldEnd.copy(alpha = 0.42f),
+                                shape = PulseArchitecturalShapes.SmallChip,
+                            )
+                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                    )
+                }
+            }
             Text(
                 text = item.subtitle,
                 style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
