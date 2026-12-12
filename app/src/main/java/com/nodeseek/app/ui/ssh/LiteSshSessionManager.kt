@@ -53,6 +53,7 @@ import com.nodeseek.app.domain.ssh.SshStdinCallbackContext
 import com.nodeseek.app.domain.ssh.SshStdinWriter
 import com.nodeseek.app.domain.ssh.SshVaultCatalogFilter
 import com.nodeseek.app.domain.ssh.SshVaultRepository
+import com.nodeseek.app.domain.ssh.isValidBakBackupFileName
 import com.nodeseek.app.data.ssh.JschSftpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -2618,7 +2619,8 @@ class LiteSshSessionManager(
                     maxBytes = maxBytes,
                     tailIfLarger = !preferEditMode,
                 )
-                val bakCandidatePath = if (content.remotePath.endsWith(".bak")) null else "${content.remotePath}.bak"
+                val fileName = content.remotePath.substringAfterLast('/').ifBlank { content.remotePath }
+                val bakCandidatePath = if (isValidBakBackupFileName(fileName)) null else "${content.remotePath}.bak"
                 val hasBak = if (bakCandidatePath != null) {
                     _uiState.value.sftpDrawer.entries.any { !it.isDirectory && it.fullPath == bakCandidatePath } ||
                         runCatching { handle.client.fileExists(bakCandidatePath) }.getOrDefault(false)
@@ -2626,7 +2628,6 @@ class LiteSshSessionManager(
                     false
                 }
                 if (sftpGeneration != generation) return@launch
-                val fileName = content.remotePath.substringAfterLast('/').ifBlank { content.remotePath }
                 val enterEdit = preferEditMode && content.canEdit
                 _uiState.update {
                     it.copy(

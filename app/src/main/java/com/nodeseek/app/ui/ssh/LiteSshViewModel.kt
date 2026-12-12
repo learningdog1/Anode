@@ -43,6 +43,7 @@ import com.nodeseek.app.domain.ssh.SshSftpEntry
 import com.nodeseek.app.domain.ssh.SshVaultCatalogFilter
 import com.nodeseek.app.domain.ssh.SshVaultCollapseState
 import com.nodeseek.app.domain.ssh.SshVaultRepository
+import com.nodeseek.app.domain.ssh.isValidBakBackupFileName
 import com.nodeseek.app.domain.ssh.SshVaultServerGroup
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -101,7 +102,7 @@ data class SshSftpOpenFileState(
         get() = isEditMode && editedText != originalText
 
     val isBakBackupFile: Boolean
-        get() = fileName.endsWith(".bak") && fileName.length > 4
+        get() = isValidBakBackupFileName(fileName)
 
     val rollbackTargetPath: String?
         get() = when {

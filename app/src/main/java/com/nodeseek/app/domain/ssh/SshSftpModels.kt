@@ -76,6 +76,16 @@ data class SshSftpRollbackResult(
 )
 
 /**
+ * Returns `true` when [fileName] is a valid `.bak` backup file name whose stripped target name
+ * is non-empty and neither `.` nor `..` (rejecting `.bak`, `..bak`, `...bak`, and paths with `/`).
+ */
+fun isValidBakBackupFileName(fileName: String): Boolean {
+    if (!fileName.endsWith(".bak") || fileName.contains('/')) return false
+    val stripped = fileName.removeSuffix(".bak")
+    return stripped.isNotEmpty() && stripped != "." && stripped != ".."
+}
+
+/**
  * Curated quick-access shortcut for common VPS configuration files and log paths.
  */
 @Immutable

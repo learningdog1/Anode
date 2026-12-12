@@ -87,6 +87,7 @@ import androidx.compose.ui.unit.sp
 import com.nodeseek.app.domain.ssh.SshSftpEntry
 import com.nodeseek.app.domain.ssh.SshSftpQuickShortcut
 import com.nodeseek.app.domain.ssh.SshSftpQuickShortcuts
+import com.nodeseek.app.domain.ssh.isValidBakBackupFileName
 import com.nodeseek.app.ui.components.PulseAlertDialog
 import com.nodeseek.app.ui.components.PulseConfirmDialog
 import com.nodeseek.app.ui.components.PulseDialogTone
@@ -570,7 +571,7 @@ internal fun SshSftpDrawerSheet(
                     val bakFileNames = remember(drawer.entries) {
                         drawer.entries
                             .asSequence()
-                            .filter { !it.isDirectory && it.name.endsWith(".bak") && it.name.length > 4 }
+                            .filter { !it.isDirectory && isValidBakBackupFileName(it.name) }
                             .map { it.name }
                             .toSet()
                     }
@@ -583,8 +584,7 @@ internal fun SshSftpDrawerSheet(
                     ) {
                         items(drawer.entries, key = { it.fullPath }) { entry ->
                             val isBakBackupFile = !entry.isDirectory &&
-                                entry.name.endsWith(".bak") &&
-                                entry.name.length > 4
+                                isValidBakBackupFileName(entry.name)
                             val hasSiblingBak = !entry.isDirectory &&
                                 !isBakBackupFile &&
                                 "${entry.name}.bak" in bakFileNames
@@ -703,7 +703,7 @@ internal fun SshSftpDrawerSheet(
             onConfirm = {
                 pendingRollbackTargetPath = null
                 pendingRollbackBackupPath = null
-                onRollbackFromBak(rollbackTarget)
+                onRollbackFromBak(rollbackBackup)
             },
         )
     }

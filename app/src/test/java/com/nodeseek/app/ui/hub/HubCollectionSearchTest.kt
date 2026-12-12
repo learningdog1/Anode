@@ -274,4 +274,46 @@ class HubCollectionSearchTest {
 
             collector.cancel()
         }
+
+    @Test
+    fun `HubCollectionSearchEchoGuard suppresses stale async echoes while applying genuine external resets`() {
+        val guard = HubCollectionSearchEchoGuard(initialQuery = "")
+
+        // Initial composition sync with matching query is a no-op
+        assertFalse(guard.shouldApplyExternalQuery(externalQuery = "", currentFieldText = ""))
+        assertFalse(guard.onLocalTextChanged(""))
+
+        // Rapid typing ("a" -> "ab" -> "abc") before ViewModel emits "a"
+        assertTrue(guard.onLocalTextChanged("a"))
+        assertTrue(guard.onLocalTextChanged("ab"))
+        assertTrue(guard.onLocalTextChanged("abc"))
+
+        // Stale echoes "a" and "ab" must NOT overwrite current field text "abc"
+        assertFalse(guard.shouldApplyExternalQuery(externalQuery = "a", currentFieldText = "abc"))
+        assertFalse(guard.shouldApplyExternalQuery(externalQuery = "ab", currentFieldText = "abc"))
+        assertFalse(guard.shouldApplyExternalQuery(externalQuery = "abc", currentFieldText = "abc"))
+
+        // External clear (empty-state "清空筛选" or account switch) MUST overwrite field text
+        assertTrue(guard.shouldApplyExternalQuery(externalQuery = "", currentFieldText = "abc"))
+        assertFalse(guard.onLocalTextChanged(""))
+
+        // Conflated StateFlow emission: user types "x" -> "xy" -> "xyz", VM skips directly to "xyz"
+        assertTrue(guard.onLocalTextChanged("x"))
+        assertTrue(guard.onLocalTextChanged("xy"))
+        assertTrue(guard.onLocalTextChanged("xyz"))
+        assertFalse(guard.shouldApplyExternalQuery(externalQuery = "xyz", currentFieldText = "xyz"))
+
+        // Local clear button while an earlier keystroke is still in-flight must reject the stale echo
+        assertTrue(guard.onLocalTextChanged("xyza"))
+        guard.onLocalClearRequested()
+        assertFalse(guard.onLocalTextChanged(""))
+        assertFalse(guard.shouldApplyExternalQuery(externalQuery = "xyza", currentFieldText = ""))
+        assertFalse(guard.shouldApplyExternalQuery(externalQuery = "", currentFieldText = ""))
+
+        // Typing -> immediate backspace before VM echoes still dispatches the backspace
+        assertTrue(guard.onLocalTextChanged("n"))
+        assertTrue(guard.onLocalTextChanged(""))
+        assertFalse(guard.shouldApplyExternalQuery(externalQuery = "n", currentFieldText = ""))
+        assertFalse(guard.shouldApplyExternalQuery(externalQuery = "", currentFieldText = ""))
+    }
 }

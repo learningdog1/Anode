@@ -32,8 +32,10 @@ import com.nodeseek.app.domain.ssh.SshSftpTransport
 import com.nodeseek.app.domain.ssh.SshSftpWriteResult
 import com.nodeseek.app.domain.ssh.SshStreamEvent
 import com.nodeseek.app.domain.ssh.SshTransport
+import com.nodeseek.app.domain.ssh.isValidBakBackupFileName
 import com.nodeseek.app.ui.ssh.LiteSshSessionManager
 import com.nodeseek.app.ui.ssh.LiteSshViewModel
+import com.nodeseek.app.ui.ssh.SshSftpOpenFileState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1633,6 +1635,116 @@ class JschSftpClientAndDrawerTest {
             } finally {
                 queuedManager.disposeOwnedScopeForTests()
             }
+        } finally {
+            manager.disposeOwnedScopeForTests()
+        }
+    }
+
+    @Test
+    fun `nested bak rollback restores foo_bak from foo_bak_bak without touching foo and rejects degenerate dot bak names`() = runTest {
+        // 1. Valid .bak filename guard rejects degenerate `.bak`, `..bak`, `...bak`, and paths containing `/`
+        assertFalse(isValidBakBackupFileName(".bak"))
+        assertFalse(isValidBakBackupFileName("..bak"))
+        assertFalse(isValidBakBackupFileName("...bak"))
+        assertFalse(isValidBakBackupFileName("foo"))
+        assertFalse(isValidBakBackupFileName("/etc/foo.bak"))
+        assertTrue(isValidBakBackupFileName("foo.bak"))
+        assertTrue(isValidBakBackupFileName("foo.bak.bak"))
+        assertTrue(isValidBakBackupFileName(".env.bak"))
+        assertTrue(isValidBakBackupFileName("....bak"))
+
+        val dotBakOpen = SshSftpOpenFileState(
+            remotePath = "/etc/..bak",
+            fileName = "..bak",
+            originalText = "",
+            editedText = "",
+            hasBakBackup = false,
+        )
+        assertFalse(dotBakOpen.isBakBackupFile)
+        assertNull(dotBakOpen.rollbackTargetPath)
+        assertNull(dotBakOpen.rollbackBackupPath)
+
+        val dotDotBakOpen = SshSftpOpenFileState(
+            remotePath = "/etc/...bak",
+            fileName = "...bak",
+            originalText = "",
+            editedText = "",
+            hasBakBackup = false,
+        )
+        assertFalse(dotDotBakOpen.isBakBackupFile)
+        assertNull(dotDotBakOpen.rollbackTargetPath)
+        assertNull(dotDotBakOpen.rollbackBackupPath)
+
+        // 2. Client-level rollback on foo.bak.bak restores ONLY foo.bak and never modifies foo
+        val ch = FakeManagedSftpChannel()
+        val fooContent = "live foo content\n".toByteArray(StandardCharsets.UTF_8)
+        val fooBakEdited = "edited foo.bak content\n".toByteArray(StandardCharsets.UTF_8)
+        val fooBakBakOriginal = "original foo.bak snapshot\n".toByteArray(StandardCharsets.UTF_8)
+        ch.files["/etc/ssh/foo"] = fooContent
+        ch.files["/etc/ssh/foo.bak"] = fooBakEdited
+        ch.files["/etc/ssh/foo.bak.bak"] = fooBakBakOriginal
+
+        val client = JschSftpClient(ch, homeDirectory = "/root", ioDispatcher = Dispatchers.Unconfined)
+        val nestedRes = client.rollbackFromBak("/etc/ssh/foo.bak.bak")
+        assertEquals("/etc/ssh/foo.bak", nestedRes.targetPath)
+        assertEquals("/etc/ssh/foo.bak.bak", nestedRes.backupPath)
+        assertArrayEquals("foo.bak must be restored from foo.bak.bak", fooBakBakOriginal, ch.files["/etc/ssh/foo.bak"])
+        assertArrayEquals("foo.bak.bak must be preserved", fooBakBakOriginal, ch.files["/etc/ssh/foo.bak.bak"])
+        assertArrayEquals("foo must NEVER be modified when rolling back foo.bak.bak", fooContent, ch.files["/etc/ssh/foo"])
+
+        assertTrue(runCatching { client.rollbackFromBak("/etc/..bak") }.exceptionOrNull() is SshSftpException)
+        assertTrue(runCatching { client.rollbackFromBak("/etc/...bak") }.exceptionOrNull() is SshSftpException)
+
+        // 3. Session manager flow passing rollbackBackupPath for nested foo.bak.bak restores foo.bak and leaves foo intact
+        ch.files["/etc/ssh/foo.bak"] = fooBakEdited
+        val vault = SshServerVault(
+            vaultFile = File(tempFolder.root, "sftp_nested_bak_vault_${System.nanoTime()}.json"),
+            cipher = InMemoryTestCipher(),
+            ioDispatcher = testDispatcher,
+        )
+        val server = vault.saveServer(
+            SshServerDraft(
+                alias = "NestedBakBox",
+                host = "198.51.100.46",
+                port = 22,
+                username = "root",
+                authMethod = SshAuthMethod.PASSWORD,
+                secret = "pw",
+            ),
+        )
+        val transport = object : SshSftpTransport {
+            override suspend fun openSftpSession(
+                request: SshConnectionRequest,
+                onHostKeyObserved: (HostKeyVerificationResult, String?) -> Unit,
+            ): SshSftpClient = client
+        }
+        val noopTransport = object : SshTransport {
+            override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow {
+                emit(SshStreamEvent.Completed(0))
+            }
+        }
+        val manager = LiteSshSessionManager(
+            vaultRepository = vault,
+            executor = LiteSshExecutor(transport = noopTransport),
+            externalScope = CoroutineScope(SupervisorJob() + testDispatcher),
+            enableElapsedTicker = false,
+            sftpTransportOverride = transport,
+        )
+        try {
+            manager.openSftpDrawer(server.id)
+            manager.sftpListDir("/etc/ssh")
+            manager.sftpOpenFile("/etc/ssh/foo.bak.bak", preferEditMode = false)
+            val openNested = manager.uiState.value.sftpDrawer.openFile!!
+            assertTrue(openNested.isBakBackupFile)
+            assertEquals("/etc/ssh/foo.bak", openNested.rollbackTargetPath)
+            assertEquals("/etc/ssh/foo.bak.bak", openNested.rollbackBackupPath)
+
+            // Matches SshSftpDrawerSheet confirm dialog passing rollbackBackupPath
+            manager.sftpRollbackFromBak(openNested.rollbackBackupPath!!)
+            assertArrayEquals("foo.bak must be restored", fooBakBakOriginal, ch.files["/etc/ssh/foo.bak"])
+            assertArrayEquals("foo must remain untouched", fooContent, ch.files["/etc/ssh/foo"])
+            assertEquals("/etc/ssh/foo.bak", manager.uiState.value.sftpDrawer.openFile?.remotePath)
+            assertEquals("original foo.bak snapshot\n", manager.uiState.value.sftpDrawer.openFile?.originalText)
         } finally {
             manager.disposeOwnedScopeForTests()
         }

@@ -888,6 +888,55 @@ fun HubCollectionScreen(
     }
 }
 
+/**
+ * Tracks locally emitted search text values for [HubCollectionSearchBar] so stale asynchronous
+ * echoes from `HubCollectionViewModel.uiState` (`combine(...).stateIn(...)`) never overwrite
+ * in-flight fast keystrokes or disrupt Chinese IME composition, while genuine external updates
+ * (empty-state clear, account switch) still sync cleanly into `TextFieldState`.
+ */
+internal class HubCollectionSearchEchoGuard(initialQuery: String = "") {
+    private val pendingEmitted = ArrayDeque<String>()
+    var lastDispatchedQuery: String = initialQuery
+        private set
+
+    fun onLocalTextChanged(typed: String): Boolean {
+        if (typed == lastDispatchedQuery) return false
+        lastDispatchedQuery = typed
+        if (pendingEmitted.lastOrNull() != typed) {
+            pendingEmitted.addLast(typed)
+            if (pendingEmitted.size > MAX_PENDING_ECHOES) {
+                pendingEmitted.removeFirst()
+            }
+        }
+        return true
+    }
+
+    fun onLocalClearRequested() {
+        lastDispatchedQuery = ""
+        if (pendingEmitted.lastOrNull() != "") {
+            pendingEmitted.addLast("")
+            if (pendingEmitted.size > MAX_PENDING_ECHOES) {
+                pendingEmitted.removeFirst()
+            }
+        }
+    }
+
+    fun shouldApplyExternalQuery(externalQuery: String, currentFieldText: String): Boolean {
+        val echoIndex = pendingEmitted.indexOfFirst { it == externalQuery }
+        if (echoIndex >= 0) {
+            repeat(echoIndex + 1) { pendingEmitted.removeFirst() }
+            return false
+        }
+        pendingEmitted.clear()
+        lastDispatchedQuery = externalQuery
+        return currentFieldText != externalQuery
+    }
+
+    companion object {
+        private const val MAX_PENDING_ECHOES = 32
+    }
+}
+
 @Composable
 private fun HubCollectionSearchBar(
     query: String,
@@ -902,11 +951,15 @@ private fun HubCollectionSearchBar(
     val focusManager = LocalFocusManager.current
     var isFocused by remember { mutableStateOf(false) }
     val textFieldState = rememberTextFieldState(initialText = query)
-    val latestQuery by rememberUpdatedState(query)
+    val echoGuard = remember { HubCollectionSearchEchoGuard(initialQuery = query) }
     val latestOnQueryChange by rememberUpdatedState(onQueryChange)
 
     LaunchedEffect(query) {
-        if (textFieldState.text.toString() != query) {
+        if (echoGuard.shouldApplyExternalQuery(
+                externalQuery = query,
+                currentFieldText = textFieldState.text.toString(),
+            )
+        ) {
             textFieldState.setTextAndPlaceCursorAtEnd(query)
         }
     }
@@ -915,23 +968,24 @@ private fun HubCollectionSearchBar(
         snapshotFlow { textFieldState.text.toString() }
             .distinctUntilChanged()
             .collect { typed ->
-                if (typed != latestQuery) {
+                if (echoGuard.onLocalTextChanged(typed)) {
                     latestOnQueryChange(typed)
                 }
             }
     }
 
-    val hasQuery = query.trim().isNotEmpty()
+    val hasAppliedQuery = query.trim().isNotEmpty()
+    val hasVisualQuery = hasAppliedQuery || textFieldState.text.toString().trim().isNotEmpty()
 
     val borderColor by animateColorAsState(
         targetValue = when {
-            isFocused || hasQuery -> MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
+            isFocused || hasVisualQuery -> MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
             else -> ext.cardBorder
         },
         label = "collectionSearchBorder",
     )
     val iconTint by animateColorAsState(
-        targetValue = if (isFocused || hasQuery) {
+        targetValue = if (isFocused || hasVisualQuery) {
             MaterialTheme.colorScheme.primary
         } else {
             MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
@@ -992,7 +1046,7 @@ private fun HubCollectionSearchBar(
                 .onFocusChanged { isFocused = it.isFocused },
         )
 
-        if (hasQuery && totalCount > 0) {
+        if (hasAppliedQuery && totalCount > 0) {
             Text(
                 text = "$matchedCount/$totalCount",
                 style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
@@ -1002,7 +1056,7 @@ private fun HubCollectionSearchBar(
             )
         }
 
-        if (query.isNotEmpty()) {
+        if (textFieldState.text.isNotEmpty() || query.isNotEmpty()) {
             Box(
                 modifier = Modifier
                     .size(28.dp)
@@ -1010,7 +1064,11 @@ private fun HubCollectionSearchBar(
                     .clickable(
                         role = Role.Button,
                         onClickLabel = "清空搜索关键词",
-                        onClick = onClear,
+                        onClick = {
+                            echoGuard.onLocalClearRequested()
+                            textFieldState.setTextAndPlaceCursorAtEnd("")
+                            onClear()
+                        },
                     ),
                 contentAlignment = Alignment.Center,
             ) {
