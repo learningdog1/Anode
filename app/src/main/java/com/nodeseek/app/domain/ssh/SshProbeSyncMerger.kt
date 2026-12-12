@@ -71,6 +71,8 @@ data class ProbeSyncMachine(
             panelType = panel.effectivePanelType,
             remoteServerId = snapshot.remoteServerId,
             name = snapshot.name,
+            ipv4 = snapshot.ipv4,
+            ipv6 = snapshot.ipv6,
             countryCode = snapshot.countryCode,
             flagEmoji = snapshot.resolvedFlagEmoji,
             isOnline = snapshot.isOnline,

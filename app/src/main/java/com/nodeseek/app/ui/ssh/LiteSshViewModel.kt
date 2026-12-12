@@ -49,6 +49,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
 
 /**
@@ -94,9 +95,30 @@ data class SshSftpOpenFileState(
     val canEdit: Boolean = true,
     val isEditMode: Boolean = false,
     val isSaving: Boolean = false,
+    val hasBakBackup: Boolean = false,
 ) {
     val isDirty: Boolean
         get() = isEditMode && editedText != originalText
+
+    val isBakBackupFile: Boolean
+        get() = fileName.endsWith(".bak") && fileName.length > 4
+
+    val rollbackTargetPath: String?
+        get() = when {
+            isBakBackupFile -> remotePath.removeSuffix(".bak").takeIf { it.isNotBlank() && it != "/" }
+            hasBakBackup -> remotePath
+            else -> null
+        }
+
+    val rollbackBackupPath: String?
+        get() = when {
+            isBakBackupFile -> remotePath
+            hasBakBackup -> "$remotePath.bak"
+            else -> null
+        }
+
+    val rollbackTargetFileName: String?
+        get() = rollbackTargetPath?.substringAfterLast('/')?.takeIf { it.isNotEmpty() }
 }
 
 @Immutable
@@ -110,6 +132,7 @@ data class SshSftpDrawerState(
     val isConnected: Boolean = false,
     val isLoadingDir: Boolean = false,
     val isOperating: Boolean = false,
+    val operatingLabel: String? = null,
     val currentPath: String = "/",
     val homePath: String = "/",
     val entries: List<SshSftpEntry> = emptyList(),
@@ -204,6 +227,7 @@ data class LiteSshUiState(
     val pendingHostKeyMismatch: PendingHostKeyMismatchPrompt? = null,
     val showServerEditor: Boolean = false,
     val editingServer: SshServerProfile? = null,
+    val prefilledNewServerDraft: SshServerDraft? = null,
     val showCustomPresetEditor: Boolean = false,
     val editingCustomPreset: CustomSshPreset? = null,
     val showExportPreviewSheet: Boolean = false,
@@ -549,6 +573,17 @@ class LiteSshViewModel(
         get() = sessionManager.consoleStreamHandle
 
     fun selectServer(serverId: String) = sessionManager.selectServer(serverId)
+    fun prepareTargetFromFleet(
+        targetHost: String,
+        displayName: String = "",
+        probePanelId: String? = null,
+        probeNodeId: String? = null,
+    ) = sessionManager.prepareTargetFromFleet(
+        targetHost = targetHost,
+        displayName = displayName,
+        probePanelId = probePanelId,
+        probeNodeId = probeNodeId,
+    )
     fun updateServerSearchQuery(query: String) = sessionManager.updateServerSearchQuery(query)
     fun clearServerSearchQuery() = sessionManager.clearServerSearchQuery()
     fun selectServerGroup(groupKey: String) = sessionManager.selectServerGroup(groupKey)
@@ -664,6 +699,18 @@ class LiteSshViewModel(
     fun sftpSaveFileWithBak() = sessionManager.sftpSaveFileWithBak()
     fun sftpUploadStream(fileName: String, inputStream: InputStream) =
         sessionManager.sftpUploadStream(fileName = fileName, inputStream = inputStream)
+    fun sftpDownloadFileToStream(
+        remotePath: String,
+        fileName: String,
+        outputStream: OutputStream,
+        onFailureCleanup: () -> Unit = {},
+    ) = sessionManager.sftpDownloadFileToStream(
+        remotePath = remotePath,
+        fileName = fileName,
+        outputStream = outputStream,
+        onFailureCleanup = onFailureCleanup,
+    )
+    fun sftpRollbackFromBak(remotePath: String) = sessionManager.sftpRollbackFromBak(remotePath)
     fun sftpCreateDirectory(folderName: String) = sessionManager.sftpCreateDirectory(folderName)
     fun sftpDeleteEntry(entry: SshSftpEntry) = sessionManager.sftpDeleteEntry(entry)
     fun sftpCloseFileViewer() = sessionManager.sftpCloseFileViewer()

@@ -165,6 +165,13 @@ fun MyServersScreen(
     initialHighlightAssetId: String? = null,
     domainRdapClient: DomainRdapClient? = null,
     tlsCertificateInspector: TlsCertificateInspector? = null,
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     val context = LocalContext.current
     val resolvedViewModel: MyServersViewModel = viewModel ?: run {
@@ -323,6 +330,8 @@ fun MyServersScreen(
                         onAddAssetFromProbe = resolvedViewModel::openAddAssetFromProbe,
                         onOpenIdleSalePost = resolvedViewModel::openIdleSalePost,
                         onOpenLinkedAsset = resolvedViewModel::openEditAssetSheet,
+                        onOpenNetBench = onOpenNetBench,
+                        onOpenSshTerminal = onOpenSshTerminal,
                     )
                 }
                 MyServersTab.ASSETS -> {
@@ -340,6 +349,8 @@ fun MyServersScreen(
                         onOpenSalePost = resolvedViewModel::openSalePostSheet,
                         onOpenIdleSalePost = resolvedViewModel::openIdleSalePost,
                         onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                        onOpenNetBench = onOpenNetBench,
+                        onOpenSshTerminal = onOpenSshTerminal,
                     )
                 }
             }
@@ -826,6 +837,13 @@ private fun ProbesTabContent(
     onOpenIdleSalePost: (String) -> Unit,
     onOpenLinkedAsset: ((VpsAssetRecord) -> Unit)? = null,
     previewViewMode: ProbeViewMode? = null,
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     val panelsById = remember(uiState.panels) { uiState.panels.associateBy { it.id } }
     val panelScopedSnapshots = remember(uiState.snapshots, uiState.selectedPanelIdFilter) {
@@ -972,6 +990,8 @@ private fun ProbesTabContent(
                         onAddAssetFromProbe = onAddAssetFromProbe,
                         onOpenIdleSalePost = onOpenIdleSalePost,
                         onOpenLinkedAsset = onOpenLinkedAsset,
+                        onOpenNetBench = onOpenNetBench,
+                        onOpenSshTerminal = onOpenSshTerminal,
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -995,6 +1015,8 @@ private fun ProbesTabContent(
                         onAddAssetFromProbe = onAddAssetFromProbe,
                         onOpenIdleSalePost = onOpenIdleSalePost,
                         onOpenLinkedAsset = onOpenLinkedAsset,
+                        onOpenNetBench = onOpenNetBench,
+                        onOpenSshTerminal = onOpenSshTerminal,
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -1015,6 +1037,13 @@ private fun ProbeServerCard(
     onOpenIdleSalePost: (String) -> Unit,
     modifier: Modifier = Modifier,
     onOpenLinkedAsset: ((VpsAssetRecord) -> Unit)? = null,
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     CompactProbeServerCard(
         snapshot = snapshot,
@@ -1026,6 +1055,8 @@ private fun ProbeServerCard(
         onAddAssetFromProbe = onAddAssetFromProbe,
         onOpenIdleSalePost = onOpenIdleSalePost,
         onOpenLinkedAsset = onOpenLinkedAsset,
+        onOpenNetBench = onOpenNetBench,
+        onOpenSshTerminal = onOpenSshTerminal,
         modifier = modifier,
     )
 }
@@ -1081,8 +1112,18 @@ private fun AssetsTabContent(
     onOpenSalePost: (VpsAssetRecord) -> Unit,
     onOpenIdleSalePost: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     val listState = rememberLazyListState()
+    val panelsById = remember(uiState.panels) {
+        uiState.panels.associateBy { it.id }
+    }
     val renewalsByAssetId = remember(vpsUpcomingRenewals) {
         vpsUpcomingRenewals.associateBy { it.asset.id }
     }
@@ -1156,6 +1197,9 @@ private fun AssetsTabContent(
                         onBindProbe = { onBindProbe(asset) },
                         onOpenSalePost = { onOpenSalePost(asset) },
                         onOpenUrl = onOpenUrl,
+                        panelsById = panelsById,
+                        onOpenNetBench = onOpenNetBench,
+                        onOpenSshTerminal = onOpenSshTerminal,
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -1188,6 +1232,14 @@ private fun VpsAssetCard(
     modifier: Modifier = Modifier,
     onRefreshDomainAndTls: () -> Unit = {},
     isRefreshingDomainAndTls: Boolean = false,
+    panelsById: Map<String, ProbePanelConfig> = emptyMap(),
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     AssetTicketCard(
         asset = asset,
@@ -1204,6 +1256,9 @@ private fun VpsAssetCard(
         modifier = modifier,
         onRefreshDomainAndTls = onRefreshDomainAndTls,
         isRefreshingDomainAndTls = isRefreshingDomainAndTls,
+        panelsById = panelsById,
+        onOpenNetBench = onOpenNetBench,
+        onOpenSshTerminal = onOpenSshTerminal,
     )
 }
 

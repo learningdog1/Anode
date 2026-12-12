@@ -8,10 +8,12 @@ import com.nodeseek.app.domain.ssh.Iperf3ServiceOwnership
 import com.nodeseek.app.domain.ssh.LiteSshExecutionEvent
 import com.nodeseek.app.domain.ssh.LiteSshExecutor
 import com.nodeseek.app.domain.ssh.SshAuthMethod
+import com.nodeseek.app.domain.ssh.SshConnectionMode
 import com.nodeseek.app.domain.ssh.SshConnectionRequest
 import com.nodeseek.app.domain.ssh.SshHostKeyMismatchException
 import com.nodeseek.app.domain.ssh.SshPresetCatalog
 import com.nodeseek.app.domain.ssh.SshServerDraft
+import com.nodeseek.app.domain.ssh.SshServerGroupOption
 import com.nodeseek.app.domain.ssh.SshStdinWriter
 import com.nodeseek.app.domain.ssh.SshStreamEvent
 import com.nodeseek.app.domain.ssh.SshTransport
@@ -628,5 +630,165 @@ class LiteSshSessionManagerTest {
         assertTrue("Expected multiple throttled OutputUpdated events", outputUpdates.size >= 2)
         val lastUpdateText = outputUpdates.last().bufferSnapshot.fullAnsiText
         assertTrue("Expected trailing chunk-4 to be flushed before Completed, got:\n$lastUpdateText", lastUpdateText.contains("chunk-4"))
+    }
+
+    @Test
+    fun `prepareTargetFromFleet matches probe key first then canonical IPv6 or domain host and resets active filters`() = runTest {
+        val vault = createVault()
+        val probeOnlyServer = vault.saveServer(
+            SshServerDraft(
+                id = "srv-probe",
+                alias = "Nezha Hidden Node",
+                host = "",
+                probePanelId = "panel-v1",
+                probeServerId = "42",
+                probePanelName = "Main Panel",
+                probePanelType = "NEZHA_V1",
+                connectionMode = SshConnectionMode.PANEL_TERMINAL,
+            ),
+        )
+        val ipv6Server = vault.saveServer(
+            SshServerDraft(
+                id = "srv-v6",
+                alias = "DE IPv6 Box",
+                host = "2001:db8::9",
+                port = 22,
+                username = "root",
+                secret = "pw",
+                groupTag = "Europe",
+            ),
+        )
+        val reportedHostServer = vault.saveServer(
+            SshServerDraft(
+                id = "srv-reported",
+                alias = "Reported Host Box",
+                host = "alias.internal.example.com",
+                port = 22,
+                username = "root",
+                secret = "pw",
+                probePanelId = "panel-km",
+                probeServerId = "node-km-1",
+                probeReportedHost = "198.51.100.88",
+            ),
+        )
+
+        val noopTransport = object : SshTransport {
+            override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow {
+                emit(SshStreamEvent.Completed(0))
+            }
+        }
+        val manager = LiteSshSessionManager(
+            vaultRepository = vault,
+            executor = LiteSshExecutor(transport = noopTransport),
+            externalScope = CoroutineScope(SupervisorJob() + testDispatcher),
+            enableElapsedTicker = false,
+        )
+        try {
+            // Apply search + group filters first to verify handoff resets them
+            manager.updateServerSearchQuery("unrelated-filter")
+            manager.selectServerGroup("europe")
+
+            // 1. Exact probePanelId + probeNodeId wins even when host is empty (panel terminal)
+            manager.prepareTargetFromFleet(
+                targetHost = "",
+                displayName = "Nezha Hidden Node",
+                probePanelId = "panel-v1",
+                probeNodeId = "42",
+            )
+            assertEquals(probeOnlyServer.id, manager.uiState.value.selectedServerId)
+            assertEquals("", manager.uiState.value.serverSearchQuery)
+            assertEquals(SshServerGroupOption.KEY_ALL, manager.uiState.value.selectedServerGroupKey)
+            assertFalse(manager.uiState.value.showServerEditor)
+            assertNull(manager.uiState.value.prefilledNewServerDraft)
+            assertTrue(manager.uiState.value.statusMessage.orEmpty().contains("探针终端"))
+
+            // 2. Canonical IPv6 match accepts bracketed uppercase URL-wrapped IPv6 with port
+            manager.prepareTargetFromFleet(
+                targetHost = "ssh://root@[2001:0DB8:0000::9]:2222",
+                displayName = "DE IPv6",
+            )
+            assertEquals(ipv6Server.id, manager.uiState.value.selectedServerId)
+            assertFalse(manager.uiState.value.showServerEditor)
+            assertTrue(manager.uiState.value.statusMessage.orEmpty().contains("DE IPv6 Box"))
+
+            // 3. Matches against probeReportedHost when primary host differs
+            manager.prepareTargetFromFleet(
+                targetHost = "https://198.51.100.88:8443/panel",
+                displayName = "Komari Node",
+            )
+            assertEquals(reportedHostServer.id, manager.uiState.value.selectedServerId)
+            assertFalse(manager.uiState.value.showServerEditor)
+
+            // 4. Probe key has higher priority than host match
+            manager.prepareTargetFromFleet(
+                targetHost = "2001:db8::9",
+                displayName = "Prefer Probe Key",
+                probePanelId = "panel-v1",
+                probeNodeId = "42",
+            )
+            assertEquals(probeOnlyServer.id, manager.uiState.value.selectedServerId)
+        } finally {
+            manager.disposeOwnedScopeForTests()
+        }
+    }
+
+    @Test
+    fun `prepareTargetFromFleet prefills add dialog for unmatched host guides probe sync when hostless and ignores invalid targets`() = runTest {
+        val vault = createVault()
+        val noopTransport = object : SshTransport {
+            override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow {
+                emit(SshStreamEvent.Completed(0))
+            }
+        }
+        val manager = LiteSshSessionManager(
+            vaultRepository = vault,
+            executor = LiteSshExecutor(transport = noopTransport),
+            externalScope = CoroutineScope(SupervisorJob() + testDispatcher),
+            enableElapsedTicker = false,
+        )
+        try {
+            // 1. Unmatched valid host opens Add Server editor prefilled with sanitized host & alias
+            manager.prepareTargetFromFleet(
+                targetHost = "https://admin@203.0.113.200:8443/manage",
+                displayName = "SG New VPS",
+            )
+            val prefillState = manager.uiState.value
+            assertTrue(prefillState.showServerEditor)
+            assertNull(prefillState.editingServer)
+            assertNotNull(prefillState.prefilledNewServerDraft)
+            assertEquals("SG New VPS", prefillState.prefilledNewServerDraft?.alias)
+            assertEquals("203.0.113.200", prefillState.prefilledNewServerDraft?.host)
+
+            // Dismissing clears prefill
+            manager.dismissServerEditor()
+            assertFalse(manager.uiState.value.showServerEditor)
+            assertNull(manager.uiState.value.prefilledNewServerDraft)
+
+            // 2. Unmatched probe node without exposed IP expands vault and guides probe sync (NO broken empty dialog)
+            manager.prepareTargetFromFleet(
+                targetHost = "198.51.*.*",
+                displayName = "Masked Komari Node",
+                probePanelId = "panel-km",
+                probeNodeId = "uuid-999",
+            )
+            val syncGuideState = manager.uiState.value
+            assertFalse(syncGuideState.showServerEditor)
+            assertNull(syncGuideState.prefilledNewServerDraft)
+            assertTrue(syncGuideState.isServerVaultExpanded)
+            assertTrue(syncGuideState.statusMessage.orEmpty().contains("同步探针"))
+
+            // 3. Empty/invalid target without probe key never opens editor and never crashes
+            manager.prepareTargetFromFleet(
+                targetHost = "   ",
+                displayName = "Empty",
+                probePanelId = null,
+                probeNodeId = null,
+            )
+            assertFalse(manager.uiState.value.showServerEditor)
+            assertNull(manager.uiState.value.prefilledNewServerDraft)
+            assertTrue(manager.uiState.value.statusMessage.orEmpty().contains("未检测到有效"))
+        } finally {
+            manager.disposeOwnedScopeForTests()
+        }
     }
 }

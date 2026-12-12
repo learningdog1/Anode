@@ -38,6 +38,8 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LocalOffer
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material3.DropdownMenu
@@ -92,6 +94,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.nodeseek.app.domain.fleet.FleetQuickConnectTarget
+import com.nodeseek.app.domain.fleet.FleetServerTargetResolver
 import com.nodeseek.app.domain.fleet.FleetTrafficAndIdleAnalyzer
 import com.nodeseek.app.domain.fleet.ProbePanelConfig
 import com.nodeseek.app.domain.fleet.ProbeServerSnapshot
@@ -510,6 +514,13 @@ internal fun CompactProbeServerCard(
     onOpenIdleSalePost: (String) -> Unit,
     modifier: Modifier = Modifier,
     onOpenLinkedAsset: ((VpsAssetRecord) -> Unit)? = null,
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val isDark = NodePulseThemeTokens.isDark
@@ -572,6 +583,14 @@ internal fun CompactProbeServerCard(
     val trafficDisplay = remember(snapshot, linkedAsset, trafficForecast) {
         resolveTrafficDisplayState(snapshot, linkedAsset, trafficForecast)
     }
+    val quickTarget = remember(snapshot, panel, linkedAsset) {
+        FleetServerTargetResolver.resolveForProbe(
+            snapshot = snapshot,
+            panel = panel,
+            linkedAsset = linkedAsset,
+        )
+    }
+    val showQuickOpsOnCard = isOnline && (quickTarget.canOpenNetBench || quickTarget.canOpenSsh)
 
     var expanded by remember(snapshot.probeKey) { mutableStateOf(false) }
 
@@ -802,6 +821,14 @@ internal fun CompactProbeServerCard(
                     onAddAsset = { onAddAssetFromProbe(snapshot) },
                     onOpenIdleSalePost = { onOpenIdleSalePost(snapshot.probeKey) },
                 )
+
+                if (showQuickOpsOnCard) {
+                    ProbeQuickOpsRow(
+                        target = quickTarget,
+                        onOpenNetBench = onOpenNetBench,
+                        onOpenSshTerminal = onOpenSshTerminal,
+                    )
+                }
             }
 
             // ── Optional Tap-to-Expand Detail Drawer (preserves full telemetry) ─
@@ -819,6 +846,10 @@ internal fun CompactProbeServerCard(
                     onOpenIdleSalePost = onOpenIdleSalePost,
                     onOpenLinkedAsset = onOpenLinkedAsset,
                     showActionChips = !isOnline,
+                    quickTarget = quickTarget,
+                    showQuickOps = !showQuickOpsOnCard,
+                    onOpenNetBench = onOpenNetBench,
+                    onOpenSshTerminal = onOpenSshTerminal,
                 )
             }
         }
@@ -1432,6 +1463,15 @@ private fun ProbeExpandedDetailStrip(
     onOpenIdleSalePost: (String) -> Unit,
     onOpenLinkedAsset: ((VpsAssetRecord) -> Unit)?,
     showActionChips: Boolean,
+    quickTarget: FleetQuickConnectTarget,
+    showQuickOps: Boolean,
+    onOpenNetBench: (targetHost: String) -> Unit,
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val isIdle = snapshot.isOnline && idleAssessment?.isIdle == true
@@ -1538,6 +1578,139 @@ private fun ProbeExpandedDetailStrip(
                 )
             }
         }
+
+        if (showQuickOps) {
+            if (quickTarget.canOpenNetBench || quickTarget.canOpenSsh) {
+                ProbeQuickOpsRow(
+                    target = quickTarget,
+                    onOpenNetBench = onOpenNetBench,
+                    onOpenSshTerminal = onOpenSshTerminal,
+                )
+            } else {
+                Text(
+                    text = "节点未暴露 IP/域名且未配置探针终端，绑定含 IP 账本或配置探针 Token 后可一键测机 / SSH",
+                    style = NodePulseThemeTokens.extraTypography.microLabel.copy(
+                        fontWeight = FontWeight.Normal,
+                    ),
+                    color = MaterialTheme.colorScheme.outline,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProbeQuickOpsRow(
+    target: FleetQuickConnectTarget,
+    onOpenNetBench: (targetHost: String) -> Unit,
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit,
+) {
+    val isDark = NodePulseThemeTokens.isDark
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val secondaryColor = MaterialTheme.colorScheme.secondary
+    val hostCaption = target.cleanHost ?: if (target.supportsProbeTerminal) "支持探针终端" else ""
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (hostCaption.isNotEmpty()) {
+            Text(
+                text = hostCaption,
+                style = TextStyle(
+                    fontFamily = if (target.cleanHost != null) FontFamily.Monospace else FontFamily.SansSerif,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = TABULAR_NUMS_FEATURE,
+                ),
+                color = MaterialTheme.colorScheme.outline,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            Spacer(modifier = Modifier.weight(1f))
+        }
+
+        if (target.canOpenNetBench) {
+            val cleanHost = target.cleanHost!!
+            ProbeQuickActionPill(
+                label = "测机",
+                icon = Icons.Rounded.Speed,
+                containerColor = primaryColor.copy(alpha = if (isDark) 0.16f else 0.11f),
+                contentColor = primaryColor,
+                onClick = { onOpenNetBench(cleanHost) },
+            )
+        }
+        if (target.canOpenSsh) {
+            ProbeQuickActionPill(
+                label = "终端",
+                icon = Icons.Rounded.Terminal,
+                containerColor = secondaryColor.copy(alpha = if (isDark) 0.18f else 0.12f),
+                contentColor = secondaryColor,
+                onClick = {
+                    onOpenSshTerminal(
+                        target.cleanHost.orEmpty(),
+                        target.displayName,
+                        target.probePanelId,
+                        target.probeNodeId,
+                    )
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProbeQuickActionPill(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    containerColor: Color,
+    contentColor: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .height(22.dp)
+            .clip(CircleShape)
+            .background(containerColor)
+            .pulseBouncyClickable(
+                pressedScale = NodePulseMotion.chipPressScale,
+                role = Role.Button,
+                onClickLabel = label,
+                onClick = onClick,
+            )
+            .padding(horizontal = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(12.dp),
+        )
+        Text(
+            text = label,
+            style = TextStyle(
+                fontFamily = FontFamily.SansSerif,
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Bold,
+            ),
+            color = contentColor,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -1626,6 +1799,13 @@ internal fun ProbeDenseListVirtualizedItem(
     onOpenIdleSalePost: (String) -> Unit,
     modifier: Modifier = Modifier,
     onOpenLinkedAsset: ((VpsAssetRecord) -> Unit)? = null,
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val itemShape = if (isLast) {
@@ -1652,6 +1832,8 @@ internal fun ProbeDenseListVirtualizedItem(
             onAddAssetFromProbe = onAddAssetFromProbe,
             onOpenIdleSalePost = onOpenIdleSalePost,
             onOpenLinkedAsset = onOpenLinkedAsset,
+            onOpenNetBench = onOpenNetBench,
+            onOpenSshTerminal = onOpenSshTerminal,
         )
     }
 }
@@ -1668,6 +1850,13 @@ internal fun ProbeDenseListCard(
     onOpenIdleSalePost: (String) -> Unit,
     modifier: Modifier = Modifier,
     onOpenLinkedAsset: ((VpsAssetRecord) -> Unit)? = null,
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     var expandedProbeKey by remember { mutableStateOf<String?>(null) }
@@ -1704,6 +1893,8 @@ internal fun ProbeDenseListCard(
                 onAddAssetFromProbe = onAddAssetFromProbe,
                 onOpenIdleSalePost = onOpenIdleSalePost,
                 onOpenLinkedAsset = onOpenLinkedAsset,
+                onOpenNetBench = onOpenNetBench,
+                onOpenSshTerminal = onOpenSshTerminal,
             )
 
             if (index < snapshots.lastIndex) {
@@ -1729,6 +1920,13 @@ private fun ProbeDenseListRow(
     onAddAssetFromProbe: (ProbeServerSnapshot) -> Unit,
     onOpenIdleSalePost: (String) -> Unit,
     onOpenLinkedAsset: ((VpsAssetRecord) -> Unit)?,
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val isDark = NodePulseThemeTokens.isDark
@@ -1951,6 +2149,13 @@ private fun ProbeDenseListRow(
             enter = expandVertically(tween(180)) + fadeIn(tween(150)),
             exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
         ) {
+            val quickTarget = remember(snapshot, panel, linkedAsset) {
+                FleetServerTargetResolver.resolveForProbe(
+                    snapshot = snapshot,
+                    panel = panel,
+                    linkedAsset = linkedAsset,
+                )
+            }
             Box(modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
                 ProbeExpandedDetailStrip(
                     snapshot = snapshot,
@@ -1961,6 +2166,10 @@ private fun ProbeDenseListRow(
                     onOpenIdleSalePost = onOpenIdleSalePost,
                     onOpenLinkedAsset = onOpenLinkedAsset,
                     showActionChips = true,
+                    quickTarget = quickTarget,
+                    showQuickOps = true,
+                    onOpenNetBench = onOpenNetBench,
+                    onOpenSshTerminal = onOpenSshTerminal,
                 )
             }
         }

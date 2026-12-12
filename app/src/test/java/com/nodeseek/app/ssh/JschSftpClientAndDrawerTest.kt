@@ -26,6 +26,7 @@ import com.nodeseek.app.domain.ssh.SshSftpEntry
 import com.nodeseek.app.domain.ssh.SshSftpErrorCode
 import com.nodeseek.app.domain.ssh.SshSftpException
 import com.nodeseek.app.domain.ssh.SshSftpQuickShortcuts
+import com.nodeseek.app.domain.ssh.SshSftpRollbackResult
 import com.nodeseek.app.domain.ssh.SshSftpTextContent
 import com.nodeseek.app.domain.ssh.SshSftpTransport
 import com.nodeseek.app.domain.ssh.SshSftpWriteResult
@@ -33,6 +34,7 @@ import com.nodeseek.app.domain.ssh.SshStreamEvent
 import com.nodeseek.app.domain.ssh.SshTransport
 import com.nodeseek.app.ui.ssh.LiteSshSessionManager
 import com.nodeseek.app.ui.ssh.LiteSshViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -43,11 +45,13 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -58,9 +62,15 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class JschSftpClientAndDrawerTest {
@@ -1269,6 +1279,360 @@ class JschSftpClientAndDrawerTest {
             failOpsWithDrop = true
             manager.sftpSaveFileWithBak()
             assertFalse(manager.uiState.value.sftpDrawer.isConnected)
+        } finally {
+            manager.disposeOwnedScopeForTests()
+        }
+    }
+
+    @Test
+    fun `downloadToStream streams binary bytes accurately rejects directories broken links and enforces stat plus TOCTOU size limits`() = runBlocking {
+        val ch = FakeManagedSftpChannel()
+        val payload = ByteArray(40 * 1024) { idx -> (idx % 251).toByte() }
+        ch.files["/root/cert.p12"] = payload
+        ch.symlinks["/root/link_etc"] = "/etc"
+        ch.symlinks["/root/broken_link"] = "/no/such/target"
+
+        val client = JschSftpClient(ch, homeDirectory = "/root", ioDispatcher = Dispatchers.Unconfined)
+
+        // 1. Happy path streams exact bytes without closing caller's OutputStream
+        var outputClosed = false
+        val capture = object : ByteArrayOutputStream() {
+            override fun close() {
+                outputClosed = true
+                super.close()
+            }
+        }
+        val bytesWritten = client.downloadToStream("/root/cert.p12", capture, maxBytes = 64L * 1024L)
+        assertEquals(payload.size.toLong(), bytesWritten)
+        assertArrayEquals(payload, capture.toByteArray())
+        assertFalse("downloadToStream must flush but not close caller OutputStream", outputClosed)
+
+        // 2. Rejects directory and symlink-to-directory
+        val dirErr = runCatching {
+            client.downloadToStream("/etc", ByteArrayOutputStream())
+        }.exceptionOrNull()
+        assertTrue(dirErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.IS_DIRECTORY, (dirErr as SshSftpException).code)
+
+        val linkDirErr = runCatching {
+            client.downloadToStream("/root/link_etc", ByteArrayOutputStream())
+        }.exceptionOrNull()
+        assertTrue(linkDirErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.IS_DIRECTORY, (linkDirErr as SshSftpException).code)
+
+        // 3. Rejects missing file and broken symlink
+        val missingErr = runCatching {
+            client.downloadToStream("/root/missing.conf", ByteArrayOutputStream())
+        }.exceptionOrNull()
+        assertTrue(missingErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.NOT_FOUND, (missingErr as SshSftpException).code)
+
+        val brokenErr = runCatching {
+            client.downloadToStream("/root/broken_link", ByteArrayOutputStream())
+        }.exceptionOrNull()
+        assertTrue(brokenErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.NOT_FOUND, (brokenErr as SshSftpException).code)
+        assertTrue(brokenErr.message.orEmpty().contains("断链"))
+
+        // 4. Rejects oversized file at stat check
+        val statTooBigErr = runCatching {
+            client.downloadToStream("/root/cert.p12", ByteArrayOutputStream(), maxBytes = 1024L)
+        }.exceptionOrNull()
+        assertTrue(statTooBigErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.FILE_TOO_LARGE, (statTooBigErr as SshSftpException).code)
+
+        // 5. Rejects TOCTOU file that grows past maxBytes during streaming
+        val growingChannel = object : ManagedSftpChannel by FakeManagedSftpChannel() {
+            override fun stat(path: String): SftpAttrs? = SftpAttrs(isDir = false, sizeBytes = 512L)
+            override fun get(path: String): InputStream = ByteArrayInputStream(ByteArray(4096) { 0x42 })
+        }
+        val growingClient = JschSftpClient(growingChannel, homeDirectory = "/root", ioDispatcher = Dispatchers.Unconfined)
+        val toctouErr = runCatching {
+            growingClient.downloadToStream("/root/growing.log", ByteArrayOutputStream(), maxBytes = 1024L)
+        }.exceptionOrNull()
+        assertTrue(toctouErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.FILE_TOO_LARGE, (toctouErr as SshSftpException).code)
+    }
+
+    @Test
+    fun `downloadToStream cancels promptly mid-stream and closes remote InputStream`() = runBlocking {
+        val readStarted = CountDownLatch(1)
+        val remoteClosed = AtomicBoolean(false)
+        val unblocked = CountDownLatch(1)
+
+        val blockingChannel = object : ManagedSftpChannel by FakeManagedSftpChannel() {
+            override fun stat(path: String): SftpAttrs? = SftpAttrs(isDir = false, sizeBytes = 1024L)
+            override fun get(path: String): InputStream = object : InputStream() {
+                override fun read(): Int = -1
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    readStarted.countDown()
+                    unblocked.await(5, TimeUnit.SECONDS)
+                    return -1
+                }
+
+                override fun close() {
+                    remoteClosed.set(true)
+                    unblocked.countDown()
+                }
+            }
+        }
+        val client = JschSftpClient(blockingChannel, homeDirectory = "/root", ioDispatcher = Dispatchers.IO)
+
+        var caughtCancellation = false
+        val job = launch(Dispatchers.Default) {
+            try {
+                client.downloadToStream("/root/slow.log", ByteArrayOutputStream(), maxBytes = 1024L * 1024L)
+            } catch (_: CancellationException) {
+                caughtCancellation = true
+            }
+        }
+        assertTrue("Expected download read() to start", readStarted.await(3, TimeUnit.SECONDS))
+        job.cancel()
+        job.join()
+
+        assertTrue("Expected remote InputStream to be closed on cancellation", remoteClosed.get())
+        assertTrue("Expected CancellationException to be thrown after cancellation", caughtCancellation)
+    }
+
+    @Test
+    fun `rollbackFromBak restores target from both target path and bak path preserves bak handles non-POSIX SFTP v3 and guards invalid cases`() = runBlocking {
+        val ch = FakeManagedSftpChannel()
+        val originalGood = "Port 22\nPermitRootLogin prohibit-password\n".toByteArray(StandardCharsets.UTF_8)
+        val brokenEdit = "Port invalid_broken_config\n".toByteArray(StandardCharsets.UTF_8)
+        ch.files["/etc/ssh/sshd_config"] = brokenEdit
+        ch.files["/etc/ssh/sshd_config.bak"] = originalGood
+
+        val client = JschSftpClient(ch, homeDirectory = "/root", ioDispatcher = Dispatchers.Unconfined)
+
+        // 1. Rollback by target path restores original and keeps .bak intact
+        val res1 = client.rollbackFromBak("/etc/ssh/sshd_config")
+        assertEquals("/etc/ssh/sshd_config", res1.targetPath)
+        assertEquals("/etc/ssh/sshd_config.bak", res1.backupPath)
+        assertEquals(originalGood.size.toLong(), res1.bytesRestored)
+        assertTrue(res1.backupPreserved)
+        assertArrayEquals(originalGood, ch.files["/etc/ssh/sshd_config"])
+        assertArrayEquals(originalGood, ch.files["/etc/ssh/sshd_config.bak"])
+        assertTrue(client.fileExists("/etc/ssh/sshd_config.bak"))
+        assertFalse("No stray rollback temp files left behind", ch.files.keys.any { "anode-rollback" in it })
+
+        // 2. Rollback by selecting the .bak file directly on a non-POSIX SFTP v3 server
+        ch.files["/etc/ssh/sshd_config"] = "corrupted again\n".toByteArray(StandardCharsets.UTF_8)
+        ch.failPosixRenameOverExisting = true
+        val res2 = client.rollbackFromBak("/etc/ssh/sshd_config.bak")
+        assertEquals("/etc/ssh/sshd_config", res2.targetPath)
+        assertEquals("/etc/ssh/sshd_config.bak", res2.backupPath)
+        assertArrayEquals(originalGood, ch.files["/etc/ssh/sshd_config"])
+        assertArrayEquals(originalGood, ch.files["/etc/ssh/sshd_config.bak"])
+        assertFalse("No stray prev temp files left behind", ch.files.keys.any { "anode-prev" in it })
+
+        // 3. Recreates deleted original file purely from .bak
+        ch.failPosixRenameOverExisting = false
+        ch.files.remove("/etc/ssh/sshd_config")
+        val res3 = client.rollbackFromBak("/etc/ssh/sshd_config.bak")
+        assertEquals("/etc/ssh/sshd_config", res3.targetPath)
+        assertArrayEquals(originalGood, ch.files["/etc/ssh/sshd_config"])
+        assertArrayEquals(originalGood, ch.files["/etc/ssh/sshd_config.bak"])
+
+        // 4. Guards: missing .bak, directory .bak, directory target, oversized .bak, degenerate /.bak
+        val missingBakErr = runCatching { client.rollbackFromBak("/etc/ssh/nonexistent.conf") }.exceptionOrNull()
+        assertTrue(missingBakErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.NOT_FOUND, (missingBakErr as SshSftpException).code)
+
+        ch.dirs += "/etc/ssh/dir.bak"
+        val dirBakErr = runCatching { client.rollbackFromBak("/etc/ssh/dir") }.exceptionOrNull()
+        assertTrue(dirBakErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.IS_DIRECTORY, (dirBakErr as SshSftpException).code)
+
+        ch.dirs += "/etc/ssh/sub"
+        ch.files["/etc/ssh/sub.bak"] = "data".toByteArray()
+        val dirTargetErr = runCatching { client.rollbackFromBak("/etc/ssh/sub.bak") }.exceptionOrNull()
+        assertTrue(dirTargetErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.IS_DIRECTORY, (dirTargetErr as SshSftpException).code)
+
+        val oversizedErr = runCatching {
+            client.rollbackFromBak("/etc/ssh/sshd_config", maxBytes = 8L)
+        }.exceptionOrNull()
+        assertTrue(oversizedErr is SshSftpException)
+        assertEquals(SshSftpErrorCode.FILE_TOO_LARGE, (oversizedErr as SshSftpException).code)
+
+        val degenerateErr = runCatching { client.rollbackFromBak("/etc/.bak") }.exceptionOrNull()
+        assertTrue(degenerateErr is SshSftpException)
+
+        // 5. Staging verification mismatch aborts without overwriting target or deleting .bak, and cleans staging file
+        val chBadStage = FakeManagedSftpChannel()
+        chBadStage.files["/etc/ssh/sshd_config"] = brokenEdit
+        chBadStage.files["/etc/ssh/sshd_config.bak"] = originalGood
+        val mismatchChannel = object : ManagedSftpChannel by chBadStage {
+            override fun stat(path: String): SftpAttrs? {
+                val base = chBadStage.stat(path) ?: return null
+                return if ("anode-rollback" in path) base.copy(sizeBytes = base.sizeBytes + 5L) else base
+            }
+        }
+        val badClient = JschSftpClient(mismatchChannel, homeDirectory = "/root", ioDispatcher = Dispatchers.Unconfined)
+        val stageErr = runCatching { badClient.rollbackFromBak("/etc/ssh/sshd_config") }.exceptionOrNull()
+        assertTrue(stageErr is SshSftpException)
+        assertArrayEquals("Target must remain untouched on staging mismatch", brokenEdit, chBadStage.files["/etc/ssh/sshd_config"])
+        assertArrayEquals(".bak must remain intact on staging mismatch", originalGood, chBadStage.files["/etc/ssh/sshd_config.bak"])
+        assertFalse("Leftover staging file must be cleaned up", chBadStage.files.keys.any { "anode-rollback" in it })
+    }
+
+    @Test
+    fun `LiteSshSessionManager SFTP download cleans up on failure or cancel and rollback refreshes directory and open editor`() = runTest {
+        val vault = SshServerVault(
+            vaultFile = File(tempFolder.root, "sftp_dl_rb_vault_${System.nanoTime()}.json"),
+            cipher = InMemoryTestCipher(),
+            ioDispatcher = testDispatcher,
+        )
+        val server = vault.saveServer(
+            SshServerDraft(
+                alias = "OpsBox",
+                host = "198.51.100.45",
+                port = 22,
+                username = "root",
+                authMethod = SshAuthMethod.PASSWORD,
+                secret = "pw",
+            ),
+        )
+
+        val ch = FakeManagedSftpChannel()
+        ch.files["/etc/ssh/sshd_config"] = "Port 22\n".toByteArray(StandardCharsets.UTF_8)
+        val realClient = JschSftpClient(ch, homeDirectory = "/root", ioDispatcher = Dispatchers.Unconfined)
+
+        val transport = object : SshSftpTransport {
+            override suspend fun openSftpSession(
+                request: SshConnectionRequest,
+                onHostKeyObserved: (HostKeyVerificationResult, String?) -> Unit,
+            ): SshSftpClient = realClient
+        }
+        val noopTransport = object : SshTransport {
+            override fun execute(request: SshConnectionRequest, command: String): Flow<SshStreamEvent> = flow {
+                emit(SshStreamEvent.Completed(0))
+            }
+        }
+        val manager = LiteSshSessionManager(
+            vaultRepository = vault,
+            executor = LiteSshExecutor(transport = noopTransport),
+            externalScope = CoroutineScope(SupervisorJob() + testDispatcher),
+            enableElapsedTicker = false,
+            sftpTransportOverride = transport,
+        )
+        try {
+            manager.openSftpDrawer(server.id)
+            manager.sftpListDir("/etc/ssh")
+            manager.sftpOpenFile("/etc/ssh/sshd_config", preferEditMode = true)
+            assertFalse(manager.uiState.value.sftpDrawer.openFile!!.hasBakBackup)
+
+            // 1. Save with .bak marks hasBakBackup = true and writes sshd_config.bak
+            manager.sftpUpdateEditorContent("Port 2222\n# broken line\n")
+            manager.sftpSaveFileWithBak()
+            val afterSave = manager.uiState.value.sftpDrawer.openFile!!
+            assertTrue(afterSave.hasBakBackup)
+            assertEquals("/etc/ssh/sshd_config.bak", afterSave.rollbackBackupPath)
+            assertEquals("Port 2222\n# broken line\n", afterSave.editedText)
+            assertFalse(afterSave.isDirty)
+
+            // 2. Single-file SAF download writes exact content, closes output stream, never calls cleanup
+            val outBytes = ByteArrayOutputStream()
+            val outClosed = AtomicBoolean(false)
+            val cleanupCount = AtomicInteger(0)
+            val trackedOut = object : OutputStream() {
+                override fun write(b: Int) = outBytes.write(b)
+                override fun write(b: ByteArray, off: Int, len: Int) = outBytes.write(b, off, len)
+                override fun close() {
+                    outClosed.set(true)
+                    outBytes.close()
+                }
+            }
+            manager.sftpDownloadFileToStream(
+                remotePath = "/etc/ssh/sshd_config",
+                fileName = "sshd_config",
+                outputStream = trackedOut,
+                onFailureCleanup = { cleanupCount.incrementAndGet() },
+            )
+            assertTrue(outClosed.get())
+            assertEquals(0, cleanupCount.get())
+            assertEquals("Port 2222\n# broken line\n", outBytes.toString(StandardCharsets.UTF_8.name()))
+            assertNull(manager.uiState.value.sftpDrawer.errorMessage)
+            assertTrue(manager.uiState.value.sftpDrawer.lastBackupBanner.orEmpty().contains("sshd_config"))
+
+            // 3. Download failure (directory) closes output stream and calls cleanup exactly once
+            val failOutClosed = AtomicBoolean(false)
+            val failCleanupCount = AtomicInteger(0)
+            val failOut = object : OutputStream() {
+                override fun write(b: Int) = Unit
+                override fun close() {
+                    failOutClosed.set(true)
+                }
+            }
+            manager.sftpDownloadFileToStream(
+                remotePath = "/etc/ssh",
+                fileName = "ssh",
+                outputStream = failOut,
+                onFailureCleanup = { failCleanupCount.incrementAndGet() },
+            )
+            assertTrue(failOutClosed.get())
+            assertEquals(1, failCleanupCount.get())
+            assertTrue(manager.uiState.value.sftpDrawer.errorMessage.orEmpty().contains("目录"))
+
+            // 4. Rollback from .bak while file is open in edit mode restores content, keeps edit mode, resets isDirty
+            manager.sftpUpdateEditorContent("unsaved edits before rollback\n")
+            assertTrue(manager.uiState.value.sftpDrawer.openFile!!.isDirty)
+            manager.sftpRollbackFromBak("/etc/ssh/sshd_config")
+            val afterRollback = manager.uiState.value.sftpDrawer.openFile!!
+            assertEquals("/etc/ssh/sshd_config", afterRollback.remotePath)
+            assertEquals("Port 22\n", afterRollback.originalText)
+            assertEquals("Port 22\n", afterRollback.editedText)
+            assertFalse(afterRollback.isDirty)
+            assertTrue(afterRollback.isEditMode)
+            assertTrue(afterRollback.hasBakBackup)
+            assertTrue(manager.uiState.value.sftpDrawer.lastBackupBanner.orEmpty().contains("回滚恢复"))
+            assertTrue(manager.uiState.value.sftpDrawer.entries.any { it.name == "sshd_config.bak" })
+
+            // 5. Opening the .bak file itself and rolling back switches open viewer to restored original file
+            ch.files["/etc/ssh/sshd_config"] = "Port 9999\n".toByteArray(StandardCharsets.UTF_8)
+            manager.sftpOpenFile("/etc/ssh/sshd_config.bak", preferEditMode = false)
+            val bakView = manager.uiState.value.sftpDrawer.openFile!!
+            assertTrue(bakView.isBakBackupFile)
+            assertEquals("/etc/ssh/sshd_config", bakView.rollbackTargetPath)
+            manager.sftpRollbackFromBak("/etc/ssh/sshd_config.bak")
+            val restoredFromBakView = manager.uiState.value.sftpDrawer.openFile!!
+            assertEquals("/etc/ssh/sshd_config", restoredFromBakView.remotePath)
+            assertEquals("Port 22\n", restoredFromBakView.originalText)
+            assertTrue(restoredFromBakView.hasBakBackup)
+
+            // 6. Queued download cancelled before coroutine starts closes OutputStream and invokes cleanup once
+            val queuedDispatcher = StandardTestDispatcher(testScheduler)
+            val queuedManager = LiteSshSessionManager(
+                vaultRepository = vault,
+                executor = LiteSshExecutor(transport = noopTransport),
+                externalScope = CoroutineScope(SupervisorJob() + queuedDispatcher),
+                enableElapsedTicker = false,
+                sftpTransportOverride = transport,
+            )
+            try {
+                queuedManager.openSftpDrawer(server.id)
+                testScheduler.advanceUntilIdle()
+                val cancelledOutClosed = AtomicBoolean(false)
+                val cancelledCleanup = AtomicInteger(0)
+                val cancelledOut = object : OutputStream() {
+                    override fun write(b: Int) = Unit
+                    override fun close() {
+                        cancelledOutClosed.set(true)
+                    }
+                }
+                queuedManager.sftpDownloadFileToStream(
+                    remotePath = "/etc/ssh/sshd_config",
+                    fileName = "sshd_config",
+                    outputStream = cancelledOut,
+                    onFailureCleanup = { cancelledCleanup.incrementAndGet() },
+                )
+                queuedManager.dismissSftpDrawer()
+                testScheduler.advanceUntilIdle()
+                assertTrue(cancelledOutClosed.get())
+                assertEquals(1, cancelledCleanup.get())
+            } finally {
+                queuedManager.disposeOwnedScopeForTests()
+            }
         } finally {
             manager.disposeOwnedScopeForTests()
         }

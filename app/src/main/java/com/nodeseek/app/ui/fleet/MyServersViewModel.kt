@@ -134,6 +134,7 @@ data class AssetEditorDraft(
     val tlsCheckError: String? = null,
     val rdapSyncRevision: Int = 0,
     val tlsCheckRevision: Int = 0,
+    val serverHost: String = "",
 ) {
     companion object {
         private val ISO_FORMAT: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
@@ -179,6 +180,7 @@ data class AssetEditorDraft(
             tlsSubject = record.tlsSubject,
             tlsCheckedAtEpochMillis = record.tlsCheckedAtEpochMillis,
             tlsCheckError = record.tlsCheckError,
+            serverHost = record.serverHost,
         )
     }
 }
@@ -960,6 +962,7 @@ class MyServersViewModel(
             linkedProbeKey = snapshot.probeKey,
             monthlyTrafficQuotaGb = quotaGb,
             openSalePostAfterSave = openSalePostAfterSave,
+            serverHost = snapshot.preferredHost,
         )
     }
 

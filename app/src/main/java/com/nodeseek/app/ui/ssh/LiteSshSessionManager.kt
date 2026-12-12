@@ -7,6 +7,7 @@ import com.nodeseek.app.domain.baseline.BaselineDiffEngine
 import com.nodeseek.app.domain.baseline.BaselineSnapshotExtractor
 import com.nodeseek.app.domain.baseline.BenchmarkBaselineRepository
 import com.nodeseek.app.domain.fleet.FleetRepository
+import com.nodeseek.app.domain.fleet.FleetServerTargetResolver
 import com.nodeseek.app.domain.radar.InAppMessageKind
 import com.nodeseek.app.domain.radar.InAppMessagePopup
 import com.nodeseek.app.domain.ssh.CustomSshPreset
@@ -82,8 +83,11 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import java.io.InputStream
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Application-scoped SSH benchmark session manager decoupled from screen and ViewModel lifecycles.
@@ -151,11 +155,12 @@ class LiteSshSessionManager(
     private var defaultPanelTerminalExecutor: LiteSshExecutor? = null
 
     private var executionJob: Job? = null
+    private var fleetHandoffJob: Job? = null
     private var iperf3ServiceJob: Job? = null
     private var iperf3ServiceGeneration: Long = 0L
     private var baselineCompareJob: Job? = null
     private var baselineCompareGeneration: Long = 0L
-    private enum class SftpOpKind { NONE, CONNECT, LIST_DIR, READ_FILE, WRITING }
+    private enum class SftpOpKind { NONE, CONNECT, LIST_DIR, READ_FILE, WRITING, DOWNLOADING }
 
     @Volatile
     private var sftpOpJob: Job? = null
@@ -335,6 +340,101 @@ class LiteSshSessionManager(
 
     fun selectServer(serverId: String) {
         _uiState.update { it.copy(selectedServerId = serverId) }
+    }
+
+    /**
+     * Lightweight handoff entry invoked when jumping from "我的服务器" (`MyServersScreen`) into
+     * `LiteSshRoute`.
+     *
+     * - If the SSH Host Vault already contains a matching server (preferring exact
+     *   `probePanelId + probeNodeId`, falling back to canonical host match including IPv6 forms),
+     *   selects it and resets filters so the user can launch Panel Terminal or Direct SSH in 1 tap.
+     * - If unmatched and a valid [targetHost] is available, opens the Add Server dialog prefilled
+     *   with [displayName] and the sanitized host.
+     * - If unmatched without a host (e.g. a probe node whose panel hides IPs), guides the user to
+     *   sync from probe panels without opening an empty broken editor.
+     */
+    fun prepareTargetFromFleet(
+        targetHost: String,
+        displayName: String = "",
+        probePanelId: String? = null,
+        probeNodeId: String? = null,
+    ) {
+        val cleanHost = FleetServerTargetResolver.sanitizeTargetHost(targetHost)
+        val cleanAlias = displayName.trim()
+        val cleanPanelId = probePanelId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanNodeId = probeNodeId?.trim()?.takeIf { it.isNotEmpty() }
+        val hasProbeKey = cleanPanelId != null && cleanNodeId != null
+
+        if (cleanHost == null && !hasProbeKey) {
+            _uiState.update {
+                it.copy(
+                    statusMessage = "未检测到有效服务器地址或探针节点，请在主机保险库中手动选择或添加",
+                )
+            }
+            return
+        }
+
+        fleetHandoffJob?.cancel()
+        fleetHandoffJob = externalScope.launch {
+            runCatching { vaultRepository.ensureLoaded() }
+            val currentServers = vaultRepository.serversFlow.value.ifEmpty { _uiState.value.servers }
+            val matched = findMatchingServerForFleetTarget(
+                servers = currentServers,
+                targetHost = cleanHost,
+                probePanelId = cleanPanelId,
+                probeNodeId = cleanNodeId,
+            )
+            if (matched != null) {
+                val readyHint = when {
+                    matched.resolvedRemoteExecutionMode == SshConnectionMode.PANEL_TERMINAL ->
+                        "已定位探针主机「${matched.displayName}」，可直接开启探针终端"
+                    matched.canDirectSsh ->
+                        "已定位主机「${matched.displayName}」，可直接连接 SSH 终端"
+                    else ->
+                        "已定位主机「${matched.displayName}」，可补充 SSH 凭据或切换探针终端"
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        selectedServerId = matched.id,
+                        serverSearchQuery = "",
+                        selectedServerGroupKey = SshServerGroupOption.KEY_ALL,
+                        showServerEditor = false,
+                        editingServer = null,
+                        prefilledNewServerDraft = null,
+                        statusMessage = readyHint,
+                    )
+                }
+            } else if (cleanHost != null) {
+                val hint = if (hasProbeKey) {
+                    "该主机尚未入库，已自动预填主机地址（也可点顶部「同步探针」一键导入）"
+                } else {
+                    "该主机尚未加入 SSH 保险库，已自动预填名称与主机地址"
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        showServerEditor = true,
+                        editingServer = null,
+                        prefilledNewServerDraft = SshServerDraft(
+                            alias = cleanAlias,
+                            host = cleanHost,
+                        ),
+                        statusMessage = hint,
+                    )
+                }
+            } else {
+                val label = cleanAlias.ifBlank { cleanNodeId.orEmpty() }
+                _uiState.update { state ->
+                    state.copy(
+                        isServerVaultExpanded = true,
+                        showServerEditor = false,
+                        editingServer = null,
+                        prefilledNewServerDraft = null,
+                        statusMessage = "探针节点「$label」尚未同步至主机保险库，请点「同步探针」后一键开启探针终端",
+                    )
+                }
+            }
+        }
     }
 
     fun updateServerSearchQuery(query: String) {
@@ -609,15 +709,33 @@ class LiteSshSessionManager(
     }
 
     fun openAddServerDialog() {
-        _uiState.update { it.copy(showServerEditor = true, editingServer = null) }
+        _uiState.update {
+            it.copy(
+                showServerEditor = true,
+                editingServer = null,
+                prefilledNewServerDraft = null,
+            )
+        }
     }
 
     fun openEditServerDialog(profile: SshServerProfile) {
-        _uiState.update { it.copy(showServerEditor = true, editingServer = profile) }
+        _uiState.update {
+            it.copy(
+                showServerEditor = true,
+                editingServer = profile,
+                prefilledNewServerDraft = null,
+            )
+        }
     }
 
     fun dismissServerEditor() {
-        _uiState.update { it.copy(showServerEditor = false, editingServer = null) }
+        _uiState.update {
+            it.copy(
+                showServerEditor = false,
+                editingServer = null,
+                prefilledNewServerDraft = null,
+            )
+        }
     }
 
     fun saveServer(draft: SshServerDraft) {
@@ -631,6 +749,7 @@ class LiteSshSessionManager(
                         selectedServerId = saved.id,
                         showServerEditor = false,
                         editingServer = null,
+                        prefilledNewServerDraft = null,
                         statusMessage = "已加密保存主机「${saved.displayName}」",
                     )
                 }
@@ -1744,6 +1863,7 @@ class LiteSshSessionManager(
 
     internal fun disposeOwnedScopeForTests() {
         executionJob?.cancel()
+        fleetHandoffJob?.cancel()
         elapsedTickerJob?.cancel()
         iperf3ServiceJob?.cancel()
         sftpOpJob?.cancel()
@@ -2322,20 +2442,30 @@ class LiteSshSessionManager(
         }
     }
 
-    private fun isSftpWriteInFlight(): Boolean =
-        sftpActiveOpKind == SftpOpKind.WRITING && sftpOpJob?.isActive == true
+    private fun isSftpTransferInFlight(): Boolean =
+        (sftpActiveOpKind == SftpOpKind.WRITING || sftpActiveOpKind == SftpOpKind.DOWNLOADING) &&
+            sftpOpJob?.isActive == true
 
     private fun rejectIfSftpWriteInFlight(
         unusedStreamToClose: InputStream? = null,
+        unusedOutputToClose: OutputStream? = null,
     ): Boolean {
-        if (!isSftpWriteInFlight()) return false
+        if (!isSftpTransferInFlight()) return false
         if (unusedStreamToClose != null) {
             runCatching { unusedStreamToClose.close() }
+        }
+        if (unusedOutputToClose != null) {
+            runCatching { unusedOutputToClose.close() }
+        }
+        val busyMessage = if (sftpActiveOpKind == SftpOpKind.DOWNLOADING) {
+            "当前正在下载文件，请等待完成后再操作"
+        } else {
+            "当前正在写入/上传文件，请等待完成后再操作"
         }
         _uiState.update {
             it.copy(
                 sftpDrawer = it.sftpDrawer.copy(
-                    errorMessage = "当前正在写入/上传文件，请等待完成后再操作",
+                    errorMessage = busyMessage,
                 ),
             )
         }
@@ -2488,6 +2618,13 @@ class LiteSshSessionManager(
                     maxBytes = maxBytes,
                     tailIfLarger = !preferEditMode,
                 )
+                val bakCandidatePath = if (content.remotePath.endsWith(".bak")) null else "${content.remotePath}.bak"
+                val hasBak = if (bakCandidatePath != null) {
+                    _uiState.value.sftpDrawer.entries.any { !it.isDirectory && it.fullPath == bakCandidatePath } ||
+                        runCatching { handle.client.fileExists(bakCandidatePath) }.getOrDefault(false)
+                } else {
+                    false
+                }
                 if (sftpGeneration != generation) return@launch
                 val fileName = content.remotePath.substringAfterLast('/').ifBlank { content.remotePath }
                 val enterEdit = preferEditMode && content.canEdit
@@ -2495,6 +2632,7 @@ class LiteSshSessionManager(
                     it.copy(
                         sftpDrawer = it.sftpDrawer.copy(
                             isOperating = false,
+                            operatingLabel = null,
                             openFile = SshSftpOpenFileState(
                                 remotePath = content.remotePath,
                                 fileName = fileName,
@@ -2506,6 +2644,7 @@ class LiteSshSessionManager(
                                 isBinaryDetected = content.isBinaryDetected,
                                 canEdit = content.canEdit,
                                 isEditMode = enterEdit,
+                                hasBakBackup = hasBak,
                             ),
                             errorMessage = null,
                         ),
@@ -2631,6 +2770,7 @@ class LiteSshSessionManager(
                         statusMessage = backupNotice,
                         sftpDrawer = state.sftpDrawer.copy(
                             isOperating = false,
+                            operatingLabel = null,
                             entries = refreshedEntries ?: state.sftpDrawer.entries,
                             lastBackupBanner = backupNotice,
                             openFile = currentFile?.copy(
@@ -2639,6 +2779,7 @@ class LiteSshSessionManager(
                                 totalBytes = result.bytesWritten,
                                 readBytes = result.bytesWritten,
                                 isSaving = false,
+                                hasBakBackup = currentFile.hasBakBackup || result.backupCreated,
                             ),
                             errorMessage = null,
                         ),
@@ -2932,8 +3073,17 @@ class LiteSshSessionManager(
                         statusMessage = "已删除 ${entry.name}",
                         sftpDrawer = it.sftpDrawer.copy(
                             isOperating = false,
+                            operatingLabel = null,
                             entries = refreshed,
-                            openFile = it.sftpDrawer.openFile?.takeUnless { f -> f.remotePath == entry.fullPath },
+                            openFile = it.sftpDrawer.openFile
+                                ?.takeUnless { f -> f.remotePath == entry.fullPath }
+                                ?.let { f ->
+                                    if ("${f.remotePath}.bak" == entry.fullPath) {
+                                        f.copy(hasBakBackup = false)
+                                    } else {
+                                        f
+                                    }
+                                },
                             errorMessage = null,
                         ),
                     )
@@ -2961,6 +3111,291 @@ class LiteSshSessionManager(
                     _uiState.update { state ->
                         if (state.sftpDrawer.isOperating) {
                             state.copy(sftpDrawer = state.sftpDrawer.copy(isOperating = false))
+                        } else {
+                            state
+                        }
+                    }
+                }
+            }
+        }
+        if (sftpGeneration == generation && job.isActive) {
+            sftpOpJob = job
+        }
+    }
+
+    fun sftpDownloadFileToStream(
+        remotePath: String,
+        fileName: String,
+        outputStream: OutputStream,
+        onFailureCleanup: () -> Unit = {},
+    ) {
+        val cleanedUp = AtomicBoolean(false)
+        fun cleanupOnce() {
+            if (cleanedUp.compareAndSet(false, true)) {
+                runCatching { onFailureCleanup() }
+            }
+        }
+
+        val handle = activeSftpHandle
+        if (handle == null || !handle.client.isConnected) {
+            runCatching { outputStream.close() }
+            cleanupOnce()
+            _uiState.update {
+                it.copy(
+                    sftpDrawer = it.sftpDrawer.copy(
+                        isConnected = false,
+                        errorMessage = "SFTP 连接已断开，请重新连接",
+                    ),
+                )
+            }
+            return
+        }
+        val cleanRemotePath = remotePath.trim()
+        if (cleanRemotePath.isEmpty()) {
+            runCatching { outputStream.close() }
+            cleanupOnce()
+            _uiState.update {
+                it.copy(
+                    sftpDrawer = it.sftpDrawer.copy(errorMessage = "下载文件路径无效"),
+                )
+            }
+            return
+        }
+        if (rejectIfSftpWriteInFlight(unusedOutputToClose = outputStream)) {
+            cleanupOnce()
+            return
+        }
+        val displayName = fileName.trim().ifBlank {
+            cleanRemotePath.substringAfterLast('/').ifBlank { "remote_file" }
+        }
+        sftpOpJob?.cancel()
+        val generation = ++sftpGeneration
+        sftpActiveOpKind = SftpOpKind.DOWNLOADING
+        _uiState.update {
+            it.copy(
+                sftpDrawer = it.sftpDrawer.copy(
+                    isLoadingDir = false,
+                    isOperating = true,
+                    operatingLabel = "正在下载 $displayName…",
+                    openFile = it.sftpDrawer.openFile?.copy(isSaving = false),
+                    errorMessage = null,
+                ),
+            )
+        }
+        val job = externalScope.launch {
+            var completedNormally = false
+            try {
+                val downloadedBytes = outputStream.use { out ->
+                    handle.client.downloadToStream(
+                        remotePath = cleanRemotePath,
+                        output = out,
+                    )
+                }
+                if (sftpGeneration != generation) {
+                    cleanupOnce()
+                    return@launch
+                }
+                val msg = "已保存 $displayName (${formatByteSizeCompact(downloadedBytes)}) 到本地"
+                _uiState.update {
+                    it.copy(
+                        statusMessage = msg,
+                        sftpDrawer = it.sftpDrawer.copy(
+                            isOperating = false,
+                            operatingLabel = null,
+                            lastBackupBanner = msg,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+                completedNormally = true
+            } catch (ce: CancellationException) {
+                cleanupOnce()
+                throw ce
+            } catch (t: Throwable) {
+                cleanupOnce()
+                if (sftpGeneration != generation) return@launch
+                _uiState.update {
+                    it.copy(
+                        sftpDrawer = it.sftpDrawer.copy(
+                            isOperating = false,
+                            operatingLabel = null,
+                            isConnected = handle.client.isConnected,
+                            errorMessage = formatSftpError(t, "下载文件失败"),
+                        ),
+                    )
+                }
+                completedNormally = true
+            } finally {
+                if (sftpGeneration == generation) {
+                    sftpActiveOpKind = SftpOpKind.NONE
+                }
+                if (!completedNormally && sftpGeneration == generation) {
+                    _uiState.update { state ->
+                        if (state.sftpDrawer.isOperating) {
+                            state.copy(
+                                sftpDrawer = state.sftpDrawer.copy(
+                                    isOperating = false,
+                                    operatingLabel = null,
+                                ),
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                }
+            }
+        }
+        job.invokeOnCompletion { throwable ->
+            if (throwable != null) {
+                runCatching { outputStream.close() }
+                cleanupOnce()
+            }
+        }
+        if (sftpGeneration == generation && job.isActive) {
+            sftpOpJob = job
+        }
+    }
+
+    fun sftpRollbackFromBak(remotePath: String) {
+        val handle = activeSftpHandle
+        if (handle == null || !handle.client.isConnected) {
+            _uiState.update {
+                it.copy(
+                    sftpDrawer = it.sftpDrawer.copy(
+                        isConnected = false,
+                        errorMessage = "SFTP 连接已断开，请重新连接",
+                    ),
+                )
+            }
+            return
+        }
+        val cleanRemotePath = remotePath.trim()
+        if (cleanRemotePath.isEmpty()) {
+            _uiState.update {
+                it.copy(sftpDrawer = it.sftpDrawer.copy(errorMessage = "回滚目标路径无效"))
+            }
+            return
+        }
+        if (rejectIfSftpWriteInFlight()) return
+        sftpOpJob?.cancel()
+        val generation = ++sftpGeneration
+        sftpActiveOpKind = SftpOpKind.WRITING
+        val targetDisplayName = cleanRemotePath.removeSuffix(".bak").substringAfterLast('/').ifBlank { cleanRemotePath }
+        _uiState.update {
+            it.copy(
+                sftpDrawer = it.sftpDrawer.copy(
+                    isLoadingDir = false,
+                    isOperating = true,
+                    operatingLabel = "正在从 .bak 回滚 $targetDisplayName…",
+                    openFile = it.sftpDrawer.openFile?.copy(isSaving = false),
+                    errorMessage = null,
+                ),
+            )
+        }
+        val job = externalScope.launch {
+            var completedNormally = false
+            try {
+                val result = handle.client.rollbackFromBak(remotePath = cleanRemotePath)
+                val targetParentDir = JschSftpClient.parentDirectory(result.targetPath)
+                val refreshedEntries = if (targetParentDir == _uiState.value.sftpDrawer.currentPath) {
+                    runCatching { handle.client.listDir(targetParentDir) }.getOrNull()
+                } else {
+                    null
+                }
+                val currentOpen = _uiState.value.sftpDrawer.openFile
+                val shouldRefreshOpenFile = currentOpen != null && (
+                    currentOpen.remotePath == result.targetPath ||
+                        currentOpen.remotePath == result.backupPath
+                    )
+                val reloadedContent = if (shouldRefreshOpenFile) {
+                    runCatching {
+                        handle.client.readTextPreview(
+                            remotePath = result.targetPath,
+                            maxBytes = SshSftpClient.MAX_EDITABLE_BYTES,
+                            tailIfLarger = false,
+                        )
+                    }.getOrElse {
+                        runCatching {
+                            handle.client.readTextPreview(
+                                remotePath = result.targetPath,
+                                maxBytes = SshSftpClient.DEFAULT_PREVIEW_MAX_BYTES,
+                                tailIfLarger = true,
+                            )
+                        }.getOrNull()
+                    }
+                } else {
+                    null
+                }
+                if (sftpGeneration != generation) return@launch
+                val restoredName = result.targetPath.substringAfterLast('/').ifBlank { result.targetPath }
+                val backupName = result.backupPath.substringAfterLast('/').ifBlank { result.backupPath }
+                val msg = "已从 $backupName 回滚恢复 $restoredName（${formatByteSizeCompact(result.bytesRestored)}）"
+                _uiState.update { state ->
+                    val activeOpen = state.sftpDrawer.openFile
+                    val nextOpen = if (reloadedContent != null && activeOpen != null &&
+                        (activeOpen.remotePath == result.targetPath || activeOpen.remotePath == result.backupPath)
+                    ) {
+                        val keepEditMode = activeOpen.remotePath == result.targetPath &&
+                            activeOpen.isEditMode &&
+                            reloadedContent.canEdit
+                        SshSftpOpenFileState(
+                            remotePath = reloadedContent.remotePath,
+                            fileName = restoredName,
+                            originalText = reloadedContent.text,
+                            editedText = reloadedContent.text,
+                            totalBytes = reloadedContent.totalBytes,
+                            readBytes = reloadedContent.readBytes,
+                            isTruncatedFromHead = reloadedContent.isTruncatedFromHead,
+                            isBinaryDetected = reloadedContent.isBinaryDetected,
+                            canEdit = reloadedContent.canEdit,
+                            isEditMode = keepEditMode,
+                            isSaving = false,
+                            hasBakBackup = result.backupPreserved,
+                        )
+                    } else {
+                        activeOpen
+                    }
+                    state.copy(
+                        statusMessage = msg,
+                        sftpDrawer = state.sftpDrawer.copy(
+                            isOperating = false,
+                            operatingLabel = null,
+                            entries = refreshedEntries ?: state.sftpDrawer.entries,
+                            openFile = nextOpen,
+                            lastBackupBanner = msg,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+                completedNormally = true
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (sftpGeneration != generation) return@launch
+                _uiState.update {
+                    it.copy(
+                        sftpDrawer = it.sftpDrawer.copy(
+                            isOperating = false,
+                            operatingLabel = null,
+                            isConnected = handle.client.isConnected,
+                            errorMessage = formatSftpError(t, "从 .bak 回滚失败"),
+                        ),
+                    )
+                }
+                completedNormally = true
+            } finally {
+                if (sftpGeneration == generation) {
+                    sftpActiveOpKind = SftpOpKind.NONE
+                }
+                if (!completedNormally && sftpGeneration == generation) {
+                    _uiState.update { state ->
+                        if (state.sftpDrawer.isOperating) {
+                            state.copy(
+                                sftpDrawer = state.sftpDrawer.copy(
+                                    isOperating = false,
+                                    operatingLabel = null,
+                                ),
+                            )
                         } else {
                             state
                         }
@@ -3583,5 +4018,33 @@ class LiteSshSessionManager(
             Iperf3RemoteServerCommands.PRESET_ID_INSTALL_AND_START,
             Iperf3RemoteServerCommands.PRESET_ID_STOP,
         )
+
+        /**
+         * Matches a server target handed off from "我的服务器" against saved SSH Host Vault entries.
+         * Priority 1: exact `probePanelId + probeNodeId` binding (`probeKey`).
+         * Priority 2: canonical host equality (handles IPv4, case-insensitive domains, and IPv6 forms)
+         * against both `profile.host` and `profile.probeReportedHost`.
+         */
+        internal fun findMatchingServerForFleetTarget(
+            servers: List<SshServerProfile>,
+            targetHost: String?,
+            probePanelId: String?,
+            probeNodeId: String?,
+        ): SshServerProfile? {
+            val cleanPanelId = probePanelId?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanNodeId = probeNodeId?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanPanelId != null && cleanNodeId != null) {
+                val expectedProbeKey = "$cleanPanelId:$cleanNodeId".lowercase(Locale.ROOT)
+                servers.firstOrNull { it.probeKey?.lowercase(Locale.ROOT) == expectedProbeKey }?.let {
+                    return it
+                }
+            }
+            val targetHostKey = FleetServerTargetResolver.canonicalHostKey(targetHost) ?: return null
+            return servers.firstOrNull { srv ->
+                val hostKey = FleetServerTargetResolver.canonicalHostKey(srv.host)
+                val reportedKey = FleetServerTargetResolver.canonicalHostKey(srv.probeReportedHost)
+                hostKey == targetHostKey || reportedKey == targetHostKey
+            }
+        }
     }
 }

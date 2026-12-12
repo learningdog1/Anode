@@ -136,28 +136,36 @@ internal fun SshServerEditorDialog(
     onDismiss: () -> Unit,
     onSave: (SshServerDraft) -> Unit,
     servers: List<SshServerProfile> = emptyList(),
+    prefillDraft: SshServerDraft? = null,
 ) {
     val isEditing = existing != null
     val isProbeSynced = existing?.isProbeSynced == true
-    var alias by rememberSaveable(existing?.id) { mutableStateOf(existing?.cleanAlias.orEmpty()) }
-    var groupTag by rememberSaveable(existing?.id) { mutableStateOf(existing?.resolvedGroup.orEmpty()) }
-    var host by rememberSaveable(existing?.id) { mutableStateOf(existing?.host.orEmpty()) }
-    var portText by rememberSaveable(existing?.id) {
-        mutableStateOf((existing?.port ?: SshServerProfile.DEFAULT_PORT).toString())
+    val editorKey = existing?.id ?: prefillDraft?.let { "prefill:${it.host}:${it.alias}:${it.port}" }
+    var alias by rememberSaveable(editorKey) {
+        mutableStateOf(existing?.cleanAlias ?: prefillDraft?.alias.orEmpty())
     }
-    var username by rememberSaveable(existing?.id) {
-        mutableStateOf(existing?.username ?: SshServerProfile.DEFAULT_USERNAME)
+    var groupTag by rememberSaveable(editorKey) {
+        mutableStateOf(existing?.resolvedGroup ?: prefillDraft?.groupTag.orEmpty())
     }
-    var authMethod by rememberSaveable(existing?.id) {
-        mutableStateOf(existing?.authMethod ?: SshAuthMethod.PASSWORD)
+    var host by rememberSaveable(editorKey) {
+        mutableStateOf(existing?.host ?: prefillDraft?.host.orEmpty())
     }
-    var connectionMode by rememberSaveable(existing?.id) {
+    var portText by rememberSaveable(editorKey) {
+        mutableStateOf((existing?.port ?: prefillDraft?.port ?: SshServerProfile.DEFAULT_PORT).toString())
+    }
+    var username by rememberSaveable(editorKey) {
+        mutableStateOf(existing?.username ?: prefillDraft?.username ?: SshServerProfile.DEFAULT_USERNAME)
+    }
+    var authMethod by rememberSaveable(editorKey) {
+        mutableStateOf(existing?.authMethod ?: prefillDraft?.authMethod ?: SshAuthMethod.PASSWORD)
+    }
+    var connectionMode by rememberSaveable(editorKey) {
         mutableStateOf(existing?.effectiveConnectionMode ?: SshConnectionMode.DIRECT_SSH)
     }
-    var secret by remember(existing?.id) { mutableStateOf("") }
-    var passphrase by remember(existing?.id) { mutableStateOf("") }
-    var showPassword by remember(existing?.id) { mutableStateOf(false) }
-    var selectedJumpHostId by rememberSaveable(existing?.id) {
+    var secret by remember(editorKey) { mutableStateOf("") }
+    var passphrase by remember(editorKey) { mutableStateOf("") }
+    var showPassword by remember(editorKey) { mutableStateOf(false) }
+    var selectedJumpHostId by rememberSaveable(editorKey) {
         mutableStateOf(
             SshJumpHostResolver.normalizeJumpHostId(existing?.jumpHostId)
                 ?.takeIf { jumpId -> jumpId != existing?.id && (servers.isEmpty() || servers.any { it.id == jumpId }) },

@@ -108,6 +108,8 @@ private data class StoredProbeServerSnapshot(
     val load1: Double? = null,
     val isOnline: Boolean = false,
     val lastActiveEpochMillis: Long = 0L,
+    val ipv4: String = "",
+    val ipv6: String = "",
 )
 
 @Serializable
@@ -149,6 +151,7 @@ private data class StoredVpsAssetRecord(
     val tlsSubject: String = "",
     val tlsCheckedAtEpochMillis: Long? = null,
     val tlsCheckError: String? = null,
+    val serverHost: String = "",
 )
 
 @Serializable
@@ -714,6 +717,7 @@ class FleetRepositoryImpl(
                     tlsIssuer = asset.tlsIssuer.trim(),
                     tlsSubject = asset.tlsSubject.trim(),
                     tlsCheckError = asset.tlsCheckError?.trim()?.takeIf { it.isNotEmpty() },
+                    serverHost = if (asset.isDomainAsset) "" else asset.serverHost.trim(),
                 )
 
                 val updatedAssets = cachedPayload.assets
@@ -1182,6 +1186,8 @@ class FleetRepositoryImpl(
         load1 = load1,
         isOnline = isOnline,
         lastActiveEpochMillis = lastActiveEpochMillis,
+        ipv4 = ipv4,
+        ipv6 = ipv6,
     )
 
     private fun StoredProbeServerSnapshot.toDomain() = ProbeServerSnapshot(
@@ -1207,6 +1213,8 @@ class FleetRepositoryImpl(
         load1 = load1,
         isOnline = isOnline,
         lastActiveEpochMillis = lastActiveEpochMillis,
+        ipv4 = ipv4,
+        ipv6 = ipv6,
     )
 
     private fun VpsAssetRecord.toStored(): StoredVpsAssetRecord {
@@ -1249,6 +1257,7 @@ class FleetRepositoryImpl(
             tlsSubject = tlsSubject,
             tlsCheckedAtEpochMillis = tlsCheckedAtEpochMillis,
             tlsCheckError = tlsCheckError,
+            serverHost = serverHost,
         )
     }
 
@@ -1297,6 +1306,7 @@ class FleetRepositoryImpl(
             tlsSubject = tlsSubject,
             tlsCheckedAtEpochMillis = tlsCheckedAtEpochMillis,
             tlsCheckError = tlsCheckError,
+            serverHost = serverHost.trim(),
         )
     }
 

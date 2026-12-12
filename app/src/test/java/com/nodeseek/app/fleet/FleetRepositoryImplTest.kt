@@ -215,6 +215,69 @@ class FleetRepositoryImplTest {
         assertEquals("JP Tokyo", coldRepo.assetsFlow.value.single().nickname)
     }
 
+    @Test
+    fun `persists and restores asset serverHost and probe ipv4 ipv6 fields`() = runTest {
+        val storeFile = File(tempDir, "host_roundtrip_store.json")
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "success": true,
+                  "data": [
+                    {
+                      "id": 7,
+                      "name": "SG-Node",
+                      "last_active": "2026-01-01T00:00:00Z",
+                      "geoip": {
+                        "country_code": "sg",
+                        "ip": {
+                          "ipv4_addr": "198.51.100.70",
+                          "ipv6_addr": "2001:db8::70"
+                        }
+                      }
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.start()
+        try {
+            val repo = FleetRepositoryImpl(
+                storeFile = storeFile,
+                probeClient = ProbePanelClient(allowLoopbackHttpWithCredentials = true),
+                tokenCipher = cipher,
+            )
+            repo.upsertAsset(
+                sampleAsset(id = "a-host", nickname = "SG GIA").copy(
+                    serverHost = "sg.example.com",
+                ),
+            )
+            repo.upsertPanel(
+                ProbePanelConfig(
+                    id = "p-sg",
+                    name = "SG Panel",
+                    baseUrl = server.url("/").toString(),
+                    panelType = ProbePanelType.NEZHA_V1,
+                ),
+            )
+            assertTrue(repo.refreshPanel("p-sg").isSuccess)
+
+            val reopened = FleetRepositoryImpl(
+                storeFile = storeFile,
+                tokenCipher = cipher,
+            )
+            reopened.loadPersistedState()
+            assertEquals("sg.example.com", reopened.assetsFlow.value.single().serverHost)
+            val snap = reopened.snapshotsFlow.value.single()
+            assertEquals("198.51.100.70", snap.ipv4)
+            assertEquals("2001:db8::70", snap.ipv6)
+        } finally {
+            server.shutdown()
+        }
+    }
+
     private suspend fun assertThrowsIoException(block: suspend () -> Unit) {
         try {
             block()

@@ -559,6 +559,7 @@ fun LiteSshScreen(
             onDismiss = viewModel::dismissServerEditor,
             onSave = viewModel::saveServer,
             servers = uiState.servers,
+            prefillDraft = uiState.prefilledNewServerDraft,
         )
     }
 
@@ -662,6 +663,8 @@ fun LiteSshScreen(
             onSaveFileWithBak = viewModel::sftpSaveFileWithBak,
             onCloseFileViewer = viewModel::sftpCloseFileViewer,
             onUploadStream = viewModel::sftpUploadStream,
+            onDownloadToStream = viewModel::sftpDownloadFileToStream,
+            onRollbackFromBak = viewModel::sftpRollbackFromBak,
             onCreateDirectory = viewModel::sftpCreateDirectory,
             onDeleteEntry = viewModel::sftpDeleteEntry,
             onClearError = viewModel::sftpClearError,

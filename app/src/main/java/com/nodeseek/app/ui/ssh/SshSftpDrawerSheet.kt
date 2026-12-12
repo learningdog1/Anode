@@ -4,6 +4,7 @@ package com.nodeseek.app.ui.ssh
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,10 +42,12 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
@@ -96,6 +99,7 @@ import com.nodeseek.app.ui.theme.PulseGradientDivider
 import com.nodeseek.app.ui.theme.pulseCard
 import com.nodeseek.app.ui.theme.withTabularNumbers
 import java.io.InputStream
+import java.io.OutputStream
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -117,6 +121,13 @@ internal fun SshSftpDrawerSheet(
     onSaveFileWithBak: () -> Unit,
     onCloseFileViewer: () -> Unit,
     onUploadStream: (fileName: String, inputStream: InputStream) -> Unit,
+    onDownloadToStream: (
+        remotePath: String,
+        fileName: String,
+        outputStream: OutputStream,
+        onFailureCleanup: () -> Unit,
+    ) -> Unit = { _, _, out, _ -> runCatching { out.close() } },
+    onRollbackFromBak: (remotePath: String) -> Unit = {},
     onCreateDirectory: (folderName: String) -> Unit,
     onDeleteEntry: (SshSftpEntry) -> Unit,
     onClearError: () -> Unit,
@@ -128,6 +139,10 @@ internal fun SshSftpDrawerSheet(
     val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.90f).dp
     var showMkdirDialog by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteEntry by remember { mutableStateOf<SshSftpEntry?>(null) }
+    var pendingRollbackTargetPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingRollbackBackupPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDownloadRemotePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDownloadFileName by rememberSaveable { mutableStateOf<String?>(null) }
 
     val uploadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -141,6 +156,51 @@ internal fun SshSftpDrawerSheet(
                 onReportError("无法读取所选文件（可能权限受限或文件不可用）")
             }
         }
+    }
+
+    val downloadLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*"),
+    ) { uri: Uri? ->
+        val targetPath = pendingDownloadRemotePath
+        val targetFileName = pendingDownloadFileName
+        pendingDownloadRemotePath = null
+        pendingDownloadFileName = null
+        if (uri != null && !targetPath.isNullOrBlank()) {
+            val resolvedName = targetFileName?.takeIf { it.isNotBlank() }
+                ?: targetPath.substringAfterLast('/').ifBlank { "remote_file" }
+            val outputStream = runCatching {
+                context.contentResolver.openOutputStream(uri, "wt")
+                    ?: context.contentResolver.openOutputStream(uri)
+            }.getOrNull()
+            if (outputStream != null) {
+                onDownloadToStream(targetPath, resolvedName, outputStream) {
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                }
+            } else {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                onReportError("无法写入所选本地保存位置（可能权限受限或存储不可用）")
+            }
+        }
+    }
+
+    fun requestSafDownload(remotePath: String, fileName: String) {
+        val suggestedName = fileName.trim().ifBlank {
+            remotePath.substringAfterLast('/').ifBlank { "remote_file" }
+        }
+        pendingDownloadRemotePath = remotePath
+        pendingDownloadFileName = suggestedName
+        runCatching {
+            downloadLauncher.launch(suggestedName)
+        }.onFailure {
+            pendingDownloadRemotePath = null
+            pendingDownloadFileName = null
+            onReportError("无法打开系统文件保存选择器")
+        }
+    }
+
+    fun requestRollbackConfirm(targetPath: String, backupPath: String) {
+        pendingRollbackTargetPath = targetPath
+        pendingRollbackBackupPath = backupPath
     }
 
     ModalBottomSheet(
@@ -396,10 +456,19 @@ internal fun SshSftpDrawerSheet(
                 SftpFileViewerAndEditor(
                     file = openFile,
                     isOperating = drawer.isOperating,
+                    operatingLabel = drawer.operatingLabel,
                     onCloseViewer = onCloseFileViewer,
                     onEnterEditMode = onEnterEditMode,
                     onUpdateEditorContent = onUpdateEditorContent,
                     onSaveWithBak = onSaveFileWithBak,
+                    onDownloadFile = { requestSafDownload(openFile.remotePath, openFile.fileName) },
+                    onRequestRollback = {
+                        val targetPath = openFile.rollbackTargetPath
+                        val backupPath = openFile.rollbackBackupPath
+                        if (targetPath != null && backupPath != null) {
+                            requestRollbackConfirm(targetPath, backupPath)
+                        }
+                    },
                     onCopyText = {
                         onCopyText(
                             if (openFile.isEditMode) openFile.editedText else openFile.originalText,
@@ -472,7 +541,11 @@ internal fun SshSftpDrawerSheet(
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = if (drawer.isOperating) "正在传输…" else "正在读取目录…",
+                            text = if (drawer.isOperating) {
+                                drawer.operatingLabel ?: "正在传输…"
+                            } else {
+                                "正在读取目录…"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -494,6 +567,13 @@ internal fun SshSftpDrawerSheet(
                         )
                     }
                 } else {
+                    val bakFileNames = remember(drawer.entries) {
+                        drawer.entries
+                            .asSequence()
+                            .filter { !it.isDirectory && it.name.endsWith(".bak") && it.name.length > 4 }
+                            .map { it.name }
+                            .toSet()
+                    }
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -502,9 +582,17 @@ internal fun SshSftpDrawerSheet(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         items(drawer.entries, key = { it.fullPath }) { entry ->
+                            val isBakBackupFile = !entry.isDirectory &&
+                                entry.name.endsWith(".bak") &&
+                                entry.name.length > 4
+                            val hasSiblingBak = !entry.isDirectory &&
+                                !isBakBackupFile &&
+                                "${entry.name}.bak" in bakFileNames
                             SftpDirectoryEntryRow(
                                 entry = entry,
                                 enabled = !drawer.isLoadingDir && !drawer.isOperating,
+                                isBakBackupFile = isBakBackupFile,
+                                hasSiblingBak = hasSiblingBak,
                                 onClick = {
                                     if (entry.isDirectory) {
                                         onOpenDirectory(entry.fullPath)
@@ -512,6 +600,30 @@ internal fun SshSftpDrawerSheet(
                                         val isConfig = looksLikeEditableConfigName(entry.name)
                                         onOpenFile(entry.fullPath, isConfig)
                                     }
+                                },
+                                onDownload = if (!entry.isDirectory) {
+                                    { requestSafDownload(entry.fullPath, entry.name) }
+                                } else {
+                                    null
+                                },
+                                onRollback = when {
+                                    isBakBackupFile -> {
+                                        {
+                                            requestRollbackConfirm(
+                                                targetPath = entry.fullPath.removeSuffix(".bak"),
+                                                backupPath = entry.fullPath,
+                                            )
+                                        }
+                                    }
+                                    hasSiblingBak -> {
+                                        {
+                                            requestRollbackConfirm(
+                                                targetPath = entry.fullPath,
+                                                backupPath = "${entry.fullPath}.bak",
+                                            )
+                                        }
+                                    }
+                                    else -> null
                                 },
                                 onDelete = { pendingDeleteEntry = entry },
                             )
@@ -572,13 +684,40 @@ internal fun SshSftpDrawerSheet(
             },
         )
     }
+
+    val rollbackTarget = pendingRollbackTargetPath
+    val rollbackBackup = pendingRollbackBackupPath
+    if (rollbackTarget != null && rollbackBackup != null) {
+        val targetName = rollbackTarget.substringAfterLast('/').ifBlank { rollbackTarget }
+        val backupName = rollbackBackup.substringAfterLast('/').ifBlank { rollbackBackup }
+        PulseConfirmDialog(
+            onDismissRequest = {
+                pendingRollbackTargetPath = null
+                pendingRollbackBackupPath = null
+            },
+            title = "从 .bak 备份回滚？",
+            message = "将使用备份文件 $backupName 的内容原子覆盖恢复 $targetName。\n原 .bak 备份文件会被安全保留，不会误删。",
+            icon = Icons.Rounded.History,
+            tone = PulseDialogTone.PRIMARY,
+            confirmText = "确认回滚",
+            onConfirm = {
+                pendingRollbackTargetPath = null
+                pendingRollbackBackupPath = null
+                onRollbackFromBak(rollbackTarget)
+            },
+        )
+    }
 }
 
 @Composable
 private fun SftpDirectoryEntryRow(
     entry: SshSftpEntry,
     enabled: Boolean,
+    isBakBackupFile: Boolean,
+    hasSiblingBak: Boolean,
     onClick: () -> Unit,
+    onDownload: (() -> Unit)?,
+    onRollback: (() -> Unit)?,
     onDelete: () -> Unit,
 ) {
     Row(
@@ -588,7 +727,7 @@ private fun SftpDirectoryEntryRow(
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(
             imageVector = if (entry.isDirectory) Icons.Rounded.Folder else Icons.Rounded.Description,
@@ -619,6 +758,19 @@ private fun SftpDirectoryEntryRow(
                         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                if (isBakBackupFile) {
+                    PulseAccentPill(
+                        text = "备份",
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                } else if (hasSiblingBak) {
+                    PulseAccentPill(
+                        text = "可回滚",
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
             }
             val meta = buildList {
                 if (!entry.isDirectory) add(formatSftpSize(entry.sizeBytes))
@@ -635,17 +787,50 @@ private fun SftpDirectoryEntryRow(
                 )
             }
         }
-        IconButton(
-            onClick = onDelete,
-            enabled = enabled,
-            modifier = Modifier.size(28.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.DeleteOutline,
-                contentDescription = "删除",
-                tint = MaterialTheme.colorScheme.error.copy(alpha = 0.8f),
-                modifier = Modifier.size(16.dp),
-            )
+            if (onRollback != null) {
+                IconButton(
+                    onClick = onRollback,
+                    enabled = enabled,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = "从 .bak 回滚",
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            if (onDownload != null) {
+                IconButton(
+                    onClick = onDownload,
+                    enabled = enabled,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = "下载到本地",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDelete,
+                enabled = enabled,
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "删除",
+                    tint = MaterialTheme.colorScheme.error.copy(alpha = 0.8f),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }
@@ -654,14 +839,18 @@ private fun SftpDirectoryEntryRow(
 private fun SftpFileViewerAndEditor(
     file: SshSftpOpenFileState,
     isOperating: Boolean,
+    operatingLabel: String?,
     onCloseViewer: () -> Unit,
     onEnterEditMode: () -> Unit,
     onUpdateEditorContent: (String) -> Unit,
     onSaveWithBak: () -> Unit,
+    onDownloadFile: () -> Unit,
+    onRequestRollback: () -> Unit,
     onCopyText: () -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val codeTypography = NodePulseThemeTokens.extraTypography
+    val canRollback = file.rollbackTargetPath != null && file.rollbackBackupPath != null
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -697,6 +886,18 @@ private fun SftpFileViewerAndEditor(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            IconButton(
+                onClick = onDownloadFile,
+                enabled = !file.isSaving && !isOperating,
+                modifier = Modifier.size(32.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = "下载到本地",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
             if (!file.isBinaryDetected) {
                 IconButton(
                     onClick = onCopyText,
@@ -718,6 +919,70 @@ private fun SftpFileViewerAndEditor(
                     Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("编辑", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+
+        if (isOperating && !file.isSaving) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text(
+                    text = operatingLabel ?: "正在传输…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        if (canRollback) {
+            val targetName = file.rollbackTargetFileName ?: file.fileName
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.History,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = if (file.isBakBackupFile) {
+                        "当前为 .bak 备份，可一键回滚恢复至 $targetName"
+                    } else {
+                        "检测到同名备份 ${file.fileName}.bak，改坏可一键回滚"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                FilledTonalButton(
+                    onClick = onRequestRollback,
+                    enabled = !file.isSaving && !isOperating,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = "从 .bak 回滚",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
