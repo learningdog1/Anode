@@ -1011,6 +1011,7 @@ class RemoteRestockCoordinator(
                         restockRepository.mergeRemoteSnapshot(
                             watchStatuses = snapshot.watchStatuses,
                             remoteEvents = snapshot.events,
+                            serverNowEpochMillis = snapshot.serverNowEpochMillis,
                         )
                         snapshot.events.maxOfOrNull { it.detectedAtEpochMillis } ?: 0L
                     } ?: 0L

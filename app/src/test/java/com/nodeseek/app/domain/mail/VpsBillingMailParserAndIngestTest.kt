@@ -1418,4 +1418,47 @@ class VpsBillingMailParserAndIngestTest {
         assertEquals(1, fleetRepo.assetsFlow.value.size)
         assertEquals(first.asset.id, second.asset.id)
     }
+
+    @Test
+    fun `ingestMail rethrows CancellationException instead of swallowing it into Result failure`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val backingFleetRepo = FleetRepositoryImpl(
+            storeFile = File(tempDir, "cancel_fleet.json"),
+            tokenCipher = fleetCipher,
+            ioDispatcher = dispatcher,
+        )
+        val cancellingFleetRepo = object : com.nodeseek.app.domain.fleet.FleetRepository by backingFleetRepo {
+            override suspend fun loadPersistedState() {
+                throw kotlinx.coroutines.CancellationException("cancelled during load")
+            }
+            override suspend fun upsertAsset(asset: VpsAssetRecord): VpsAssetRecord {
+                throw kotlinx.coroutines.CancellationException("cancelled during upsert")
+            }
+        }
+        val sshVault = SshServerVault(
+            vaultFile = File(tempDir, "cancel_ssh.json"),
+            cipher = sshCipher,
+            ioDispatcher = dispatcher,
+        )
+        val ingestService = VpsMailAutoIngestServiceImpl(
+            fleetRepository = cancellingFleetRepo,
+            sshVaultRepository = sshVault,
+            stateFile = File(tempDir, "cancel_state.json"),
+            ioDispatcher = dispatcher,
+            todayProvider = { LocalDate.of(2026, 3, 15) },
+        )
+        val parsed = ParsedVpsBillingMail(
+            mailType = VpsMailType.PROVISIONING,
+            providerName = "RackNerd",
+            productName = "2G KVM",
+            mainIpv4 = "198.51.100.88",
+        )
+        var caughtCancel = false
+        try {
+            ingestService.ingestMail(summary = null, parsed = parsed)
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            caughtCancel = true
+        }
+        assertTrue("Expected ingestMail to rethrow CancellationException", caughtCancel)
+    }
 }

@@ -417,4 +417,58 @@ class RestockRepositoryAndTransitionTest {
         assertTrue(CloudRestockHostSettings(enabled = true, hostedServerId = "srv-1", healthState = CloudHostHealthState.SYNC_PENDING).shouldPauseLocalPolling)
         assertEquals(0L, CloudRestockHostSettings(lastPulledEventEpochMillis = -50L).normalized().lastPulledEventEpochMillis)
     }
+
+    @Test
+    fun `mergeRemoteSnapshot calibrates lagging VPS clock via serverNowEpochMillis so fresh remote checks are not discarded`() = runTest {
+        val repo = createRepo()
+        val item = repo.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "skew-watch-1",
+                title = "Skew VPS",
+                rawUrl = "https://skew.example/cart.php?a=add&pid=1",
+                resolvedOrderUrl = "https://skew.example/cart.php?a=add&pid=1",
+                stockStatus = RestockStockStatus.OUT_OF_STOCK,
+                alertWaveArmed = true,
+            ),
+        )
+        // Phone checked locally at T = fakeClock
+        repo.recordCheckResult(item.id, analysis(RestockStockStatus.OUT_OF_STOCK))
+        assertEquals(fakeClock, repo.getWatchItemsSnapshot().single().lastCheckedEpochMillis)
+
+        // Advance phone clock by 60s, while VPS clock lags 10 minutes behind phone clock!
+        fakeClock += 60_000L
+        val vpsSkewBehindMs = 10 * 60_000L
+        val vpsNowMs = fakeClock - vpsSkewBehindMs
+        // Remote daemon checked 5s ago on VPS clock -> RAW timestamp is ~9m55s BEFORE phone's local lastCheckedEpochMillis!
+        val remoteCheckedRawMs = vpsNowMs - 5_000L
+
+        val mergeRes = repo.mergeRemoteSnapshot(
+            watchStatuses = mapOf(
+                item.id to RemoteWatchStatusSnapshot(
+                    watchId = item.id,
+                    stockStatus = RestockStockStatus.IN_STOCK,
+                    alertWaveArmed = false,
+                    lastCheckedEpochMillis = remoteCheckedRawMs,
+                    lastEvidenceSummary = "WHMCS 检测到可配置下单表单",
+                ),
+            ),
+            remoteEvents = listOf(
+                RestockEventRecord(
+                    id = "skew-ev-1",
+                    watchItemId = item.id,
+                    watchTitle = "Skew VPS",
+                    resolvedOrderUrl = item.resolvedOrderUrl,
+                    detectedAtEpochMillis = remoteCheckedRawMs,
+                ),
+            ),
+            serverNowEpochMillis = vpsNowMs,
+        )
+
+        assertEquals(1, mergeRes.updatedWatchCount)
+        assertEquals(1, mergeRes.newlyAddedEvents.size)
+        val merged = repo.getWatchItemsSnapshot().single()
+        assertEquals(RestockStockStatus.IN_STOCK, merged.stockStatus)
+        assertEquals(fakeClock - 5_000L, merged.lastCheckedEpochMillis)
+        assertEquals(fakeClock - 5_000L, mergeRes.newlyAddedEvents.single().detectedAtEpochMillis)
+    }
 }

@@ -37,6 +37,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -941,9 +942,9 @@ class RemoteRestockDaemonScriptBuilderTest {
             val latestSource = RemoteRestockDaemonScriptBuilder.buildPythonDaemonScript()
             stagedScript.writeText(latestSource, StandardCharsets.UTF_8)
 
-            // Verify version is bumped to 4
-            assertEquals(4, RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION)
-            assertTrue(latestSource.contains("SCRIPT_VERSION = 4"))
+            // Verify version is bumped to 5 and payload is delivered via stdin heredoc (not CLI arg)
+            assertEquals(5, RemoteRestockDaemonScriptBuilder.CURRENT_SCRIPT_VERSION)
+            assertTrue(latestSource.contains("SCRIPT_VERSION = 5"))
 
             // Unsafe stagedScriptTmpName must be rejected
             val badNameRejected = runCatching {
@@ -968,6 +969,8 @@ class RemoteRestockDaemonScriptBuilderTest {
                 stagedScriptTmpName = uniqueTmpName,
             )
             assertTrue(cmd.contains("""trap 'rm -f "${'$'}BASE/$uniqueTmpName" 2>/dev/null || true' EXIT HUP INT TERM"""))
+            assertTrue(cmd.contains("--probe-url - <<'${RemoteRestockDaemonScriptBuilder.PROBE_PAYLOAD_HEREDOC_DELIMITER}'"))
+            assertFalse("Probe payload must not be placed on python3 CLI line", cmd.lineSequence().any { it.contains("--probe-url") && it.contains(payloadB64) })
             val proc = ProcessBuilder("/bin/sh", "-c", cmd).apply {
                 environment()["HOME"] = fakeHome.absolutePath
                 redirectErrorStream(true)
@@ -977,7 +980,7 @@ class RemoteRestockDaemonScriptBuilderTest {
             assertEquals("Probe promote failed: $out", 0, proc.exitValue())
 
             assertFalse(stagedScript.exists())
-            assertTrue(liveScript.readText(StandardCharsets.UTF_8).contains("SCRIPT_VERSION = 4"))
+            assertTrue(liveScript.readText(StandardCharsets.UTF_8).contains("SCRIPT_VERSION = 5"))
             runCatching {
                 val perms = Files.getPosixFilePermissions(liveScript.toPath())
                 assertEquals("rw-------", PosixFilePermissions.toString(perms))
@@ -1421,6 +1424,129 @@ class RemoteRestockDaemonScriptBuilderTest {
         assertEquals(RestockStockStatus.IN_STOCK, editedWatch.stockStatus)
         assertEquals("$1,299.00/年", editedWatch.detectedPriceHint)
         assertFalse(File(tempDir, "events.jsonl").exists())
+    }
+
+    @Test
+    fun `live python daemon caches redirected finalHost for FlareSolverr, evicts CF cache on transient error, and accepts stdin probe-url`() {
+        assumePython3Available()
+
+        val redirectHits = AtomicInteger(0)
+        val finalDirectHits = AtomicInteger(0)
+        val flareHits = AtomicInteger(0)
+        val flareFailMode = AtomicBoolean(false)
+
+        val localServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = localServer.address.port
+        val redirectorBase = "http://localhost:$port"
+        val finalBase = "http://127.0.0.1:$port"
+
+        localServer.createContext("/redir") { ex ->
+            redirectHits.incrementAndGet()
+            ex.responseHeaders.set("Location", "$finalBase/final-product")
+            ex.sendResponseHeaders(302, -1)
+            ex.close()
+        }
+        localServer.createContext("/final-product") { ex ->
+            finalDirectHits.incrementAndGet()
+            respondText(
+                ex,
+                403,
+                "<html><title>Just a moment...</title><body>Checking your browser before accessing</body></html>",
+                "text/html",
+            )
+        }
+        localServer.createContext("/flaresolverr/v1") { ex ->
+            val callNum = flareHits.incrementAndGet()
+            val body = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            if (flareFailMode.get()) {
+                respondText(ex, 500, """{"status":"error","message":"challenge solver timeout"}""", "application/json")
+            } else {
+                val respJson = """
+                    {
+                      "status": "ok",
+                      "solution": {
+                        "url": "$finalBase/final-product",
+                        "status": 200,
+                        "response": "<html><body><div id=\"order-standard_cart\"><form id=\"frmConfigureProduct\" action=\"cart.php?a=confproduct\"><button type=\"submit\" id=\"btnCompleteProductConfig\">Continue</button></form></div><!-- call=$callNum --></body></html>"
+                      }
+                    }
+                """.trimIndent()
+                respondText(ex, 200, respJson, "application/json")
+            }
+        }
+        localServer.start()
+
+        try {
+            // 1. Stdin probe-url ("--probe-url -") works cleanly without exposing payload in argv
+            val probeJson = """
+                {
+                  "rawUrl": "$redirectorBase/redir",
+                  "flareSolverr": {
+                    "enabled": true,
+                    "baseUrl": "$finalBase/flaresolverr/v1",
+                    "timeoutMillis": 10000
+                  }
+                }
+            """.trimIndent()
+            val probeB64 = Base64.getEncoder().encodeToString(probeJson.toByteArray(StandardCharsets.UTF_8))
+            val probeProc = ProcessBuilder(
+                "python3", scriptFile.absolutePath, "--dir", tempDir.absolutePath, "--probe-url", "-",
+            ).apply {
+                redirectErrorStream(true)
+            }.start()
+            probeProc.outputStream.bufferedWriter(StandardCharsets.UTF_8).use {
+                it.write(probeB64)
+                it.newLine()
+            }
+            val probeOut = probeProc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertTrue("stdin probe timed out", probeProc.waitFor(15, TimeUnit.SECONDS))
+            assertEquals("stdin probe failed: $probeOut", 0, probeProc.exitValue())
+            assertTrue("Expected IN_STOCK from stdin probe: $probeOut", probeOut.contains("\"stockStatus\":\"IN_STOCK\"") || probeOut.contains("\"stockStatus\": \"IN_STOCK\""))
+
+            // 2. Verify analyze_url caches finalHost ("127.0.0.1") rather than redirector host ("localhost")
+            val pyCheck = """
+                import importlib.util, sys
+                spec = importlib.util.spec_from_file_location("rd", sys.argv[1])
+                rd = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(rd)
+                fs = {"enabled": True, "baseUrl": "$finalBase/flaresolverr/v1", "timeoutMillis": 10000}
+                cache = {}
+                r1 = rd.analyze_url("$redirectorBase/redir", fs_cfg=fs, cf_cache=cache)
+                assert r1["stockStatus"] == "IN_STOCK", r1
+                assert "127.0.0.1" in cache, list(cache.keys())
+                assert "localhost" not in cache, list(cache.keys())
+                print("PHASE1_OK")
+            """.trimIndent()
+            val p1 = ProcessBuilder("python3", "-c", pyCheck, scriptFile.absolutePath)
+                .apply { redirectErrorStream(true) }.start()
+            val out1 = p1.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertTrue(p1.waitFor(15, TimeUnit.SECONDS))
+            assertEquals("Phase 1 failed: $out1", 0, p1.exitValue())
+            assertTrue(out1.contains("PHASE1_OK"))
+
+            // 3. Verify transient FlareSolverr failure evicts the cached host from cf_cache
+            flareFailMode.set(true)
+            val pyEvict = """
+                import importlib.util, sys
+                spec = importlib.util.spec_from_file_location("rd", sys.argv[1])
+                rd = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(rd)
+                fs = {"enabled": True, "baseUrl": "$finalBase/flaresolverr/v1", "timeoutMillis": 10000}
+                cache = {"127.0.0.1": rd.now_millis()}
+                r2 = rd.analyze_url("$finalBase/final-product", fs_cfg=fs, cf_cache=cache)
+                assert r2["stockStatus"] == "CHECK_ERROR", r2
+                assert "127.0.0.1" not in cache, f"Expected CF cache eviction on transient FlareSolverr error, cache={cache}"
+                print("PHASE2_OK")
+            """.trimIndent()
+            val p2 = ProcessBuilder("python3", "-c", pyEvict, scriptFile.absolutePath)
+                .apply { redirectErrorStream(true) }.start()
+            val out2 = p2.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertTrue(p2.waitFor(15, TimeUnit.SECONDS))
+            assertEquals("Phase 2 failed: $out2", 0, p2.exitValue())
+            assertTrue(out2.contains("PHASE2_OK"))
+        } finally {
+            localServer.stop(0)
+        }
     }
 
     private fun respondText(exchange: HttpExchange, code: Int, body: String, contentType: String) {

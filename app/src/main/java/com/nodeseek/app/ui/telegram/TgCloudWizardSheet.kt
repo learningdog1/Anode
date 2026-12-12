@@ -194,6 +194,7 @@ data class TgCloudWizardUiState(
     val isSubmittingDeploy: Boolean = false,
     val isMigrating: Boolean = false,
     val isUninstalling: Boolean = false,
+    val canForceLocalUnbind: Boolean = false,
     val operationError: String? = null,
 ) {
     val selectedServer: SshServerProfile?
@@ -475,11 +476,16 @@ fun TgCloudWizardSheet(
     }
 
     if (showUninstallDialog) {
+        val forceLocal = state.canForceLocalUnbind
         PulseConfirmDialog(
             onDismissRequest = { showUninstallDialog = false },
-            title = "卸载云端守护并清除凭据",
-            message = "将立即停止所选 VPS 上的 Telegram 云端守护进程、移除 systemd/cron 保活项，并彻底删除 ~/.anode/tg_monitor/ 下的脚本与 0600 凭据文件，同时自动恢复本机 WorkManager 轮询兜底。确定继续吗？",
-            confirmText = "确认卸载并清除",
+            title = if (forceLocal) "强制本地解绑云端托管" else "卸载云端守护并清除凭据",
+            message = if (forceLocal) {
+                "远端主机当前无法连接。强制解绑将立即清除本机托管状态并恢复 WorkManager 本机轮询兜底；若旧 VPS 后续恢复联网，请手动停止并清理 ~/.anode/tg_monitor/ 以防重复推送。确定强制解绑吗？"
+            } else {
+                "将立即停止所选 VPS 上的 Telegram 云端守护进程、移除 systemd/cron 保活项，并彻底删除 ~/.anode/tg_monitor/ 下的脚本与 0600 凭据文件，同时自动恢复本机 WorkManager 轮询兜底。确定继续吗？"
+            },
+            confirmText = if (forceLocal) "确认强制本地解绑" else "确认卸载并清除",
             dismissText = "取消",
             tone = PulseDialogTone.DESTRUCTIVE,
             icon = Icons.Rounded.DeleteForever,
@@ -1893,7 +1899,11 @@ private fun TgCloudActionFooterSection(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "卸载云端守护并清除凭据",
+                            text = if (state.canForceLocalUnbind) {
+                                "强制本地解绑（忽略远端不可达）"
+                            } else {
+                                "卸载云端守护并清除凭据"
+                            },
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.error,

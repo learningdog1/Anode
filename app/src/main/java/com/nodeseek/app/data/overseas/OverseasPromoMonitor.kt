@@ -16,6 +16,7 @@ import com.nodeseek.app.data.radar.AppContainerHost
 import com.nodeseek.app.domain.alerts.AlertForwarder
 import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
+import com.nodeseek.app.domain.alerts.TelegramNotificationType
 import com.nodeseek.app.domain.overseas.OverseasIntelRepository
 import com.nodeseek.app.domain.overseas.OverseasOfferQualityFilter
 import com.nodeseek.app.domain.overseas.OverseasPromoMonitorController
@@ -72,6 +73,7 @@ class OverseasPromoMonitorControllerImpl(
     private val isUnmeteredNetwork: () -> Boolean = { true },
     private val startupDelayMillis: Long = DEFAULT_STARTUP_DELAY_MS,
     private val alertForwarder: AlertForwarder = NoOpAlertForwarder,
+    private val isTypeActivelyCloudHosted: (TelegramNotificationType) -> Boolean = { false },
 ) : OverseasPromoMonitorController {
 
     constructor(
@@ -82,6 +84,7 @@ class OverseasPromoMonitorControllerImpl(
         scope: CoroutineScope,
         clockMillis: () -> Long = System::currentTimeMillis,
         alertForwarder: AlertForwarder = NoOpAlertForwarder,
+        isTypeActivelyCloudHosted: (TelegramNotificationType) -> Boolean = { false },
     ) : this(
         repository = repository,
         preferencesStore = preferencesStore,
@@ -91,6 +94,7 @@ class OverseasPromoMonitorControllerImpl(
         isUnmeteredNetwork = { defaultIsUnmeteredNetwork(appContext) },
         startupDelayMillis = DEFAULT_STARTUP_DELAY_MS,
         alertForwarder = alertForwarder,
+        isTypeActivelyCloudHosted = isTypeActivelyCloudHosted,
     )
 
     override val settingsFlow: StateFlow<OverseasPromoMonitorSettings>
@@ -406,6 +410,11 @@ class OverseasPromoMonitorControllerImpl(
                 OverseasPromoPollOutcome.Skipped.SkipReason.DISABLED,
             )
         }
+        if (!manualTrigger && isTypeActivelyCloudHosted(TelegramNotificationType.OVERSEAS_PROMO)) {
+            return OverseasPromoPollOutcome.Skipped(
+                OverseasPromoPollOutcome.Skipped.SkipReason.CLOUD_HOSTED_ACTIVE,
+            )
+        }
         if (!manualTrigger && now < backoffUntilEpochMillis) {
             return OverseasPromoPollOutcome.Skipped(
                 OverseasPromoPollOutcome.Skipped.SkipReason.BACKOFF_ACTIVE,
@@ -617,20 +626,23 @@ class OverseasPromoWorker internal constructor(
         } catch (c: CancellationException) {
             throw c
         } catch (_: UninitializedPropertyAccessException) {
-            return Result.retry()
+            return boundedRetryResult()
         } catch (_: IOException) {
-            return Result.retry()
+            return boundedRetryResult()
         } catch (_: Throwable) {
             return Result.failure()
         }
 
         return when (outcome) {
-            is OverseasPromoPollOutcome.Retry -> Result.retry()
+            is OverseasPromoPollOutcome.Retry -> boundedRetryResult()
             is OverseasPromoPollOutcome.Completed,
             is OverseasPromoPollOutcome.Skipped,
             -> Result.success()
         }
     }
+
+    private fun boundedRetryResult(): Result =
+        if (runAttemptCount < MAX_RETRY_ATTEMPTS) Result.retry() else Result.success()
 
     private fun resolveDefaultRunner(): suspend () -> OverseasPromoPollOutcome {
         val app = applicationContext
@@ -660,6 +672,8 @@ class OverseasPromoWorker internal constructor(
     }
 
     companion object {
+        internal const val MAX_RETRY_ATTEMPTS: Int = 2
+
         @Volatile
         private var registeredControllerProvider: (() -> OverseasPromoMonitorController)? = null
 

@@ -391,4 +391,20 @@ class OverseasApiCryptoAndClientTest {
         val offlineRepost = offlineRepo.getRepostContent("223518", forceRefresh = true).getOrThrow()
         assertTrue(offlineRepost.bodyMarkdown.contains("Frankfurt KVM"))
     }
+
+    @Test
+    fun computeSpkiPinMatchesPrimaryPinAndBuildPinnedHttpClientRegistersBackupPins() {
+        val primaryCert = OverseasApiSecretVault.resolvePinnedCertificate()
+        val expectedPrimaryPin = OverseasApiSecretVault.resolveSpkiPin()
+        assertEquals(expectedPrimaryPin, OverseasApiSecretVault.computeSpkiPin(primaryCert))
+
+        // Passing explicit backup SPKI pins registers both primary & backup pins on the OkHttp CertificatePinner
+        val backupPin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val client = OverseasApiSecretVault.buildPinnedHttpClient(
+            backupSpkiPins = listOf(backupPin),
+        )
+        val registeredPins = client.certificatePinner.pins.map { pin -> "${pin.hashAlgorithm}/${pin.hash.base64()}" }.toSet()
+        assertTrue("Expected primary SPKI pin in pinner", expectedPrimaryPin in registeredPins)
+        assertTrue("Expected backup SPKI pin in pinner", backupPin in registeredPins)
+    }
 }

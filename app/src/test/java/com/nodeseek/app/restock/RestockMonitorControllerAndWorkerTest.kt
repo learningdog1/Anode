@@ -893,4 +893,52 @@ class RestockMonitorControllerAndWorkerTest {
             controller.stop()
         }
     }
+
+    @Test
+    fun `runBackgroundPollPass respects active blockBackoffByWatchId window on CHECK_ERROR`() = runTest {
+        val url = server.url("/cart.php?a=add&pid=403").toString()
+        repository.addOrUpdateWatch(
+            RestockWatchItem(
+                id = "backoff-watch-1",
+                title = "Blocked Watch",
+                rawUrl = url,
+                resolvedOrderUrl = url,
+                pollIntervalMinutes = 5,
+                stockStatus = RestockStockStatus.OUT_OF_STOCK,
+            ),
+        )
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse()
+                    .setResponseCode(403)
+                    .addHeader("cf-mitigated", "challenge")
+                    .setBody("<html><title>Just a moment...</title></html>")
+        }
+
+        val controller = RestockMonitorControllerImpl(
+            repository = repository,
+            analyzer = analyzer,
+            notificationHelper = notificationSpy,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+            isUnmeteredNetwork = { true },
+            jitterProvider = { 0.0 },
+        )
+
+        // Pass 1: hits CF 403 -> arms blockBackoffByWatchId (2x * 5m = 10m backoff)
+        controller.runBackgroundPollPass()
+        assertEquals(1, server.requestCount)
+
+        // Pass 2: 6 minutes later (past 5m pollIntervalMinutes, still inside 10m backoff) -> must skip!
+        fakeClockMillis += 6 * 60_000L
+        val skippedDuringBackoff = controller.runBackgroundPollPass()
+        assertTrue(skippedDuringBackoff is RestockBackgroundPollOutcome.Completed)
+        assertEquals(0, (skippedDuringBackoff as RestockBackgroundPollOutcome.Completed).checkedCount)
+        assertEquals("Backoff window must prevent background re-hammering", 1, server.requestCount)
+
+        // Pass 3: 11 minutes after initial hit -> backoff expired -> polls again
+        fakeClockMillis += 5 * 60_000L
+        controller.runBackgroundPollPass()
+        assertEquals(2, server.requestCount)
+    }
 }

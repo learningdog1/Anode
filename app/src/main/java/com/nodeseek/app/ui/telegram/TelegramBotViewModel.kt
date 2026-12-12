@@ -342,6 +342,7 @@ private data class TgCloudWizardDraft(
     val isSubmittingDeployLocal: Boolean = false,
     val isMigratingLocal: Boolean = false,
     val isUninstallingLocal: Boolean = false,
+    val forceLocalUnbindServerId: String? = null,
     val operationError: String? = null,
 )
 
@@ -940,7 +941,12 @@ class TelegramBotViewModel(
     fun dismissCloudWizard() {
         activeProbeJob?.cancel()
         activeProbeJob = null
-        _cloudWizardDraft.update { it.copy(isProbingServer = false) }
+        _cloudWizardDraft.update {
+            it.copy(
+                isProbingServer = false,
+                forceLocalUnbindServerId = null,
+            )
+        }
         _isCloudWizardOpen.value = false
     }
 
@@ -1178,12 +1184,13 @@ class TelegramBotViewModel(
             }
             try {
                 val result = try {
-                    if (proxyTrimmed != _uiState.value.cloudState.secrets.outboundProxyUrl.trim()) {
-                        tgCloudCoordinator.updateSecrets { existing ->
-                            existing.copy(outboundProxyUrl = proxyTrimmed)
-                        }
-                    }
-                    tgCloudCoordinator.sendRemoteTestPush(serverId = server.id)
+                    // Never persist an untested draft outboundProxyUrl before remote test push;
+                    // pass it strictly as a transient override so broken proxies never pollute the
+                    // live daemon via debounced auto-sync.
+                    tgCloudCoordinator.sendRemoteTestPush(
+                        serverId = server.id,
+                        outboundProxyUrlOverride = proxyTrimmed,
+                    )
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
@@ -1266,12 +1273,14 @@ class TelegramBotViewModel(
                         _cloudWizardDraft.update { draft ->
                             draft.copy(
                                 envProbesByServerId = draft.envProbesByServerId + (serverId to uiProbe),
+                                forceLocalUnbindServerId = null,
                                 operationError = null,
                             )
                         }
                         _isCloudWizardOpen.value = false
+                        val warning = probe.warningSummary?.trim()?.takeIf { it.isNotEmpty() }
                         _events.trySend(
-                            if (state.isAlreadyHosted) {
+                            warning ?: if (state.isAlreadyHosted) {
                                 "已保存并热同步 VPS 7×24 云端守护配置"
                             } else {
                                 "已部署并启用 VPS 7×24 Telegram 云端守护"
@@ -1369,11 +1378,13 @@ class TelegramBotViewModel(
                             draft.copy(
                                 selectedServerId = targetServerId,
                                 envProbesByServerId = draft.envProbesByServerId + (targetServerId to uiProbe),
+                                forceLocalUnbindServerId = null,
                                 operationError = null,
                             )
                         }
                         _isCloudWizardOpen.value = false
-                        _events.trySend("已热迁移至新托管 VPS，旧主机凭据已清理")
+                        val warning = probe.warningSummary?.trim()?.takeIf { it.isNotEmpty() }
+                        _events.trySend(warning ?: "已热迁移至新托管 VPS，旧主机凭据已清理")
                     },
                     onFailure = { error ->
                         val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "热迁移失败"
@@ -1387,9 +1398,12 @@ class TelegramBotViewModel(
         }
     }
 
-    fun uninstallAndDisableCloudHost() {
+    fun uninstallAndDisableCloudHost(forceLocalUnbindOnRemoteError: Boolean = false) {
         val state = currentCloudWizardUiStateSnapshot()
         if (state.isBusy) return
+        val hostedServerId = state.hostedServerId?.trim()?.takeIf { it.isNotEmpty() }
+        val shouldForceLocal = forceLocalUnbindOnRemoteError ||
+            (hostedServerId != null && _cloudWizardDraft.value.forceLocalUnbindServerId == hostedServerId)
         viewModelScope.launch {
             _cloudWizardDraft.update {
                 it.copy(
@@ -1399,7 +1413,9 @@ class TelegramBotViewModel(
             }
             try {
                 val result = try {
-                    tgCloudCoordinator.uninstallAndDisable()
+                    tgCloudCoordinator.uninstallAndDisable(
+                        forceLocalUnbindOnRemoteError = shouldForceLocal,
+                    )
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
@@ -1407,13 +1423,34 @@ class TelegramBotViewModel(
                 }
                 result.fold(
                     onSuccess = {
-                        _cloudWizardDraft.update { it.copy(operationError = null) }
+                        _cloudWizardDraft.update {
+                            it.copy(
+                                forceLocalUnbindServerId = null,
+                                operationError = null,
+                            )
+                        }
                         _isCloudWizardOpen.value = false
-                        _events.trySend("已卸载云端守护并清除远端凭据，已恢复本机轮询兜底")
+                        _events.trySend(
+                            if (shouldForceLocal) {
+                                "已强制在本地解除云端托管绑定，并恢复本机轮询兜底"
+                            } else {
+                                "已卸载云端守护并清除远端凭据，已恢复本机轮询兜底"
+                            },
+                        )
                     },
                     onFailure = { error ->
                         val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "卸载远端守护失败"
-                        _cloudWizardDraft.update { it.copy(operationError = detail) }
+                        val errMsg = if (!shouldForceLocal && hostedServerId != null) {
+                            "远端卸载失败：$detail。若该 VPS 已销毁或永久不可达，可再次点击下方按钮强制在本地解绑。"
+                        } else {
+                            detail
+                        }
+                        _cloudWizardDraft.update {
+                            it.copy(
+                                forceLocalUnbindServerId = hostedServerId,
+                                operationError = errMsg,
+                            )
+                        }
                         _events.trySend("卸载失败：$detail")
                     },
                 )
@@ -1479,6 +1516,9 @@ class TelegramBotViewModel(
             isSubmittingDeploy = draft.isSubmittingDeployLocal || cloud.isDeploying,
             isMigrating = draft.isMigratingLocal || cloud.isMigrating,
             isUninstalling = draft.isUninstallingLocal || cloud.isUninstalling,
+            canForceLocalUnbind = isAlreadyHosted &&
+                !settings.hostedServerId.isNullOrBlank() &&
+                draft.forceLocalUnbindServerId == settings.hostedServerId,
             operationError = draft.operationError,
         )
     }

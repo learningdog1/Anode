@@ -671,4 +671,61 @@ class OverseasPromoMonitorTest {
             ),
         )
     }
+
+    @Test
+    fun `monitor skips automatic poll when OVERSEAS_PROMO is actively cloud-hosted, allows manual check, and worker caps retries`() = runTest {
+        fakeRepository.serverOffers = listOf(sampleOffer(id = "224100", title = "Cloud Dedup Offer $10/yr"))
+        var cloudHosted = true
+        val controller = OverseasPromoMonitorControllerImpl(
+            repository = fakeRepository,
+            preferencesStore = preferencesStore,
+            notificationDispatcher = notificationSpy,
+            scope = this,
+            clockMillis = { fakeClockMillis },
+            startupDelayMillis = 0L,
+            isTypeActivelyCloudHosted = { type ->
+                cloudHosted && type == com.nodeseek.app.domain.alerts.TelegramNotificationType.OVERSEAS_PROMO
+            },
+        )
+
+        // Automatic poll -> skipped cleanly without calling repository.refresh()
+        val autoSkipped = controller.checkNow(manualTrigger = false)
+        assertEquals(
+            OverseasPromoPollOutcome.Skipped(OverseasPromoPollOutcome.Skipped.SkipReason.CLOUD_HOSTED_ACTIVE),
+            autoSkipped,
+        )
+        assertEquals(0, fakeRepository.refreshCallCount)
+
+        // Background poll pass -> also skipped
+        val bgSkipped = controller.runBackgroundPollPass()
+        assertEquals(
+            OverseasPromoPollOutcome.Skipped(OverseasPromoPollOutcome.Skipped.SkipReason.CLOUD_HOSTED_ACTIVE),
+            bgSkipped,
+        )
+        assertEquals(0, fakeRepository.refreshCallCount)
+
+        // Manual check overrides suppression
+        val manualOutcome = controller.checkNow(manualTrigger = true)
+        assertTrue(manualOutcome is OverseasPromoPollOutcome.Completed)
+        assertEquals(1, fakeRepository.refreshCallCount)
+
+        // Worker caps retries when runAttemptCount >= 2
+        val cappedWorker = TestListenableWorkerBuilder<OverseasPromoWorker>(FakeMonitorAppContext())
+            .setRunAttemptCount(2)
+            .setWorkerFactory(
+                object : WorkerFactory() {
+                    override fun createWorker(
+                        appContext: Context,
+                        workerClassName: String,
+                        workerParameters: WorkerParameters,
+                    ): ListenableWorker = OverseasPromoWorker(
+                        appContext = appContext,
+                        workerParams = workerParameters,
+                        backgroundPollRunner = { OverseasPromoPollOutcome.Retry("503 Persistent") },
+                    )
+                },
+            )
+            .build()
+        assertEquals(ListenableWorker.Result.success(), cappedWorker.doWork())
+    }
 }
