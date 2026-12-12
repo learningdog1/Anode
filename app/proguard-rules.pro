@@ -56,3 +56,7 @@
 -keep class * implements androidx.glance.appwidget.action.ActionCallback {
     public <init>();
 }
+
+# Cloud daemon Python scripts packaged as classpath resources under resources/daemons/*.py
+-keepdirectories daemons
+-keep class com.nodeseek.app.data.remote.RemoteDaemonResourceLoader { *; }

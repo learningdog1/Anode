@@ -543,13 +543,14 @@ class TelegramBotCloudHostingViewModelTest {
             assertEquals(0, coordinator.testPushCalls.size)
             assertEquals(false, viewModel.cloudWizardUiState.value.remoteTestPushSuccess)
 
-            // 4. Valid proxy -> remote test push persists proxy and succeeds
+            // 4. Valid proxy -> remote test push passes transient override WITHOUT persisting secrets
             viewModel.onCloudOutboundProxyChange("socks5h://127.0.0.1:1080")
             viewModel.sendCloudRemoteTestPush()
             advanceUntilIdle()
             assertEquals(listOf("vps-1"), coordinator.testPushCalls)
+            assertEquals(listOf("socks5h://127.0.0.1:1080"), coordinator.testPushProxyOverrides)
             assertEquals(true, viewModel.cloudWizardUiState.value.remoteTestPushSuccess)
-            assertEquals("socks5h://127.0.0.1:1080", coordinator.stateFlow.value.secrets.outboundProxyUrl)
+            assertEquals("", coordinator.stateFlow.value.secrets.outboundProxyUrl)
 
             // 5. Deploy blocked until consent is checked
             viewModel.confirmDeployOrSyncCloudHost()
@@ -557,7 +558,7 @@ class TelegramBotCloudHostingViewModelTest {
             assertEquals(0, coordinator.deployCalls.size)
             assertNotNull(viewModel.cloudWizardUiState.value.operationError)
 
-            // 6. Grant consent and deploy
+            // 6. Grant consent and deploy -> NOW secrets including proxy are persisted
             viewModel.setCloudCredentialUploadConsent(true)
             viewModel.confirmDeployOrSyncCloudHost()
             advanceUntilIdle()
@@ -571,6 +572,7 @@ class TelegramBotCloudHostingViewModelTest {
             assertEquals(true, deployCall.credentialUploadConsented)
             assertEquals("smac=token123", coordinator.stateFlow.value.secrets.manualCookieHeader)
             assertEquals("Custom-UA/1.0", coordinator.stateFlow.value.secrets.manualUserAgent)
+            assertEquals("socks5h://127.0.0.1:1080", coordinator.stateFlow.value.secrets.outboundProxyUrl)
             assertFalse(viewModel.isCloudWizardOpen.value)
             assertEquals(TgCloudHealthState.HEALTHY, viewModel.uiState.value.cloudStatusCardModel.healthState)
 
@@ -692,14 +694,15 @@ class TelegramBotCloudHostingViewModelTest {
             viewModel.openCloudWizard()
             advanceUntilIdle()
 
-            // 1. Test push catches updateSecrets exception without crashing viewModelScope
+            // 1. Test push does NOT touch updateSecrets (passes draft proxy as transient override only)
             viewModel.onCloudOutboundProxyChange("socks5h://127.0.0.1:1080")
             viewModel.sendCloudRemoteTestPush()
             advanceUntilIdle()
             assertFalse(viewModel.cloudWizardUiState.value.isSendingRemoteTestPush)
-            assertEquals(false, viewModel.cloudWizardUiState.value.remoteTestPushSuccess)
-            assertEquals("Keystore write failed", viewModel.cloudWizardUiState.value.remoteTestPushFeedback)
-            assertEquals(0, coordinator.testPushCalls.size)
+            assertEquals(true, viewModel.cloudWizardUiState.value.remoteTestPushSuccess)
+            assertEquals(listOf("vps-sec"), coordinator.testPushCalls)
+            assertEquals(listOf("socks5h://127.0.0.1:1080"), coordinator.testPushProxyOverrides)
+            assertEquals("", coordinator.stateFlow.value.secrets.outboundProxyUrl)
 
             // 2. Deploy catches updateSecrets exception without crashing viewModelScope
             viewModel.setCloudCredentialUploadConsent(true)
@@ -709,6 +712,62 @@ class TelegramBotCloudHostingViewModelTest {
             assertFalse(viewModel.cloudWizardUiState.value.isSubmittingDeploy)
             assertEquals("Keystore write failed", viewModel.cloudWizardUiState.value.operationError)
             assertEquals(0, coordinator.deployCalls.size)
+
+            wizardCollector.cancel()
+        }
+
+    @Test
+    fun `uninstallAndDisableCloudHost enables two-step force local unbind when remote host is unreachable`() =
+        runTest(testDispatcher) {
+            val server = directSshServer(id = "vps-dead", alias = "Dead-VPS", host = "9.9.9.9")
+            val forwarder = FakeAlertForwarder(
+                AlertForwardingConfig(
+                    enabled = true,
+                    telegram = TelegramForwardConfig(
+                        enabled = true,
+                        botToken = "123456:Valid_Token",
+                        chatId = "10086",
+                    ),
+                ),
+            )
+            val coordinator = FakeTgCloudCoordinator().apply {
+                updateSettings {
+                    it.copy(
+                        enabled = true,
+                        hostedServerId = "vps-dead",
+                        hostedServerAlias = "Dead-VPS",
+                        healthState = TgCloudHealthState.OFFLINE_FALLBACK,
+                    )
+                }
+                uninstallResult = Result.failure(IllegalStateException("SSH 连接超时"))
+            }
+            val vault = FakeSshVaultRepository(listOf(server))
+            val viewModel = TelegramBotViewModel(
+                alertForwarder = forwarder,
+                tgCloudCoordinator = coordinator,
+                sshVaultRepository = vault,
+            )
+            val wizardCollector = launch { viewModel.cloudWizardUiState.collect {} }
+            advanceUntilIdle()
+
+            viewModel.openCloudWizard()
+            advanceUntilIdle()
+            assertFalse(viewModel.cloudWizardUiState.value.canForceLocalUnbind)
+
+            // First uninstall attempt hits unreachable VPS -> keeps wizard open & enables force local unbind
+            viewModel.uninstallAndDisableCloudHost()
+            advanceUntilIdle()
+            assertEquals(listOf(false), coordinator.uninstallForceFlags)
+            assertTrue(viewModel.isCloudWizardOpen.value)
+            assertTrue(viewModel.cloudWizardUiState.value.canForceLocalUnbind)
+            assertTrue(viewModel.cloudWizardUiState.value.operationError.orEmpty().contains("强制"))
+
+            // Second tap automatically passes forceLocalUnbindOnRemoteError = true and clears local state
+            viewModel.uninstallAndDisableCloudHost()
+            advanceUntilIdle()
+            assertEquals(listOf(false, true), coordinator.uninstallForceFlags)
+            assertFalse(viewModel.isCloudWizardOpen.value)
+            assertEquals(TgCloudHealthState.UNCONFIGURED, viewModel.uiState.value.cloudStatusCardModel.healthState)
 
             wizardCollector.cancel()
         }
@@ -768,6 +827,7 @@ class TelegramBotCloudHostingViewModelTest {
         )
         var testPushResult: Result<Unit> = Result.success(Unit)
         var syncResult: Result<Unit> = Result.success(Unit)
+        var uninstallResult: Result<Unit> = Result.success(Unit)
         var updateSecretsException: Throwable? = null
         var healthCheckResult: Result<TgCloudHealthCheckResult> = Result.success(
             TgCloudHealthCheckResult(
@@ -779,11 +839,13 @@ class TelegramBotCloudHostingViewModelTest {
 
         val probeCalls = mutableListOf<String>()
         val testPushCalls = mutableListOf<String?>()
+        val testPushProxyOverrides = mutableListOf<String?>()
         val deployCalls = mutableListOf<DeployCall>()
         var syncCalls: Int = 0
         val healthCheckCalls = mutableListOf<Boolean>()
         val migrateCalls = mutableListOf<String>()
         var uninstallCalls: Int = 0
+        val uninstallForceFlags = mutableListOf<Boolean>()
         var foregroundCalls: Int = 0
 
         override fun isTypeActivelyCloudHosted(type: TelegramNotificationType): Boolean {
@@ -822,8 +884,12 @@ class TelegramBotCloudHostingViewModelTest {
             return updated
         }
 
-        override suspend fun sendRemoteTestPush(serverId: String?): Result<Unit> {
+        override suspend fun sendRemoteTestPush(
+            serverId: String?,
+            outboundProxyUrlOverride: String?,
+        ): Result<Unit> {
             testPushCalls += serverId
+            testPushProxyOverrides += outboundProxyUrlOverride
             return testPushResult
         }
 
@@ -890,15 +956,21 @@ class TelegramBotCloudHostingViewModelTest {
             }
         }
 
-        override suspend fun uninstallAndDisable(): Result<Unit> {
+        override suspend fun uninstallAndDisable(
+            forceLocalUnbindOnRemoteError: Boolean,
+        ): Result<Unit> {
             uninstallCalls += 1
-            _stateFlow.update { state ->
-                state.copy(
-                    settings = TgCloudHostSettings(),
-                    moduleSnapshots = emptyMap(),
-                )
+            uninstallForceFlags += forceLocalUnbindOnRemoteError
+            if (uninstallResult.isSuccess || forceLocalUnbindOnRemoteError) {
+                _stateFlow.update { state ->
+                    state.copy(
+                        settings = TgCloudHostSettings(),
+                        moduleSnapshots = emptyMap(),
+                    )
+                }
+                return Result.success(Unit)
             }
-            return Result.success(Unit)
+            return uninstallResult
         }
 
         override fun onAppForegrounded() {

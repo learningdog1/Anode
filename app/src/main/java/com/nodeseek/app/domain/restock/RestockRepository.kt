@@ -51,6 +51,7 @@ interface RestockRepository {
     suspend fun mergeRemoteSnapshot(
         watchStatuses: Map<String, RemoteWatchStatusSnapshot>,
         remoteEvents: List<RestockEventRecord> = emptyList(),
+        serverNowEpochMillis: Long = 0L,
     ): RemoteSnapshotMergeResult = RemoteSnapshotMergeResult()
 
     suspend fun markEventRead(eventId: String)

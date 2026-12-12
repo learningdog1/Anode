@@ -19,6 +19,7 @@ import com.nodeseek.app.data.repository.SuppressInAppPopupsElement
 import com.nodeseek.app.domain.alerts.AlertForwarder
 import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
+import com.nodeseek.app.domain.alerts.TelegramNotificationType
 import com.nodeseek.app.domain.model.DirectMessageSummary
 import com.nodeseek.app.domain.model.FeedSort
 import com.nodeseek.app.domain.model.NotificationKind
@@ -218,6 +219,7 @@ class PulseRadarMonitor(
     private val isUnmeteredNetwork: () -> Boolean = { defaultIsUnmeteredNetwork(appContext) },
     private val currentMinuteOfDay: () -> Int = { defaultCurrentMinuteOfDay() },
     private val alertForwarder: AlertForwarder = NoOpAlertForwarder,
+    private val isTypeActivelyCloudHosted: (TelegramNotificationType) -> Boolean = { false },
 ) : RadarMonitorController {
 
     private val _runtimeStatus = MutableStateFlow(RadarRuntimeStatus())
@@ -549,6 +551,7 @@ class PulseRadarMonitor(
                 isBackgroundPass = true,
                 refreshSessionIfMissingForInbox = true,
                 bypassCfBackoff = false,
+                manualTrigger = false,
             )
 
             val transientError = result.transientNetworkError
@@ -603,6 +606,7 @@ class PulseRadarMonitor(
                 isBackgroundPass = !_runtimeStatus.value.isRunningInForeground,
                 refreshSessionIfMissingForInbox = shouldRefreshMissingSession,
                 bypassCfBackoff = manualTrigger,
+                manualTrigger = manualTrigger,
             )
             true
         }
@@ -622,6 +626,7 @@ class PulseRadarMonitor(
         isBackgroundPass: Boolean,
         refreshSessionIfMissingForInbox: Boolean,
         bypassCfBackoff: Boolean = false,
+        manualTrigger: Boolean = false,
     ): PollPassResult {
         val pollSessionUid = sessionRepository.sessionState.value?.uid
         resetInboxBackoffOnUidChange(pollSessionUid)
@@ -634,6 +639,18 @@ class PulseRadarMonitor(
             (bypassCfBackoff || pollStartMs >= htmlCfBackoffUntilEpochMillis) to
                 (bypassCfBackoff || pollStartMs >= inboxCfBackoffUntilEpochMillis)
         }
+
+        val suppressCloudKeywords = !manualTrigger &&
+            isTypeActivelyCloudHosted(TelegramNotificationType.RADAR_KEYWORD_HIT)
+        val suppressCloudTracked = !manualTrigger &&
+            isTypeActivelyCloudHosted(TelegramNotificationType.RADAR_TRACKED_REPLY)
+        val suppressCloudReplies = !manualTrigger &&
+            isTypeActivelyCloudHosted(TelegramNotificationType.FORUM_REPLY)
+        val suppressCloudMentions = !manualTrigger &&
+            isTypeActivelyCloudHosted(TelegramNotificationType.FORUM_MENTION)
+        val suppressCloudDms = !manualTrigger &&
+            isTypeActivelyCloudHosted(TelegramNotificationType.DIRECT_MESSAGE)
+        val suppressCloudInboxAll = suppressCloudReplies && suppressCloudMentions && suppressCloudDms
 
         var cycleError: String? = null
         var transientNetworkError: String? = null
@@ -655,7 +672,7 @@ class PulseRadarMonitor(
             // -----------------------------------------------------------------
             // 1. Keyword Watch Alerts (HTML newest feed with RSS fallback)
             // -----------------------------------------------------------------
-            if (settings.keywordAlertsEnabled && htmlAllowed) {
+            if (settings.keywordAlertsEnabled && htmlAllowed && !suppressCloudKeywords) {
                 ranHtmlPhase = true
                 val outcome = runKeywordScanPhase(
                     preferRss = appSettings.preferRssFallback,
@@ -675,7 +692,7 @@ class PulseRadarMonitor(
             // -----------------------------------------------------------------
             // 2. Tracked Topic Reply Diffs
             // -----------------------------------------------------------------
-            if (settings.replyTrackingEnabled && htmlAllowed && rateLimitRetrySeconds == null) {
+            if (settings.replyTrackingEnabled && htmlAllowed && !suppressCloudTracked && rateLimitRetrySeconds == null) {
                 ranHtmlPhase = true
                 val outcome = runTrackedRepliesPhase(
                     includeBlocked = includeBlocked,
@@ -695,9 +712,11 @@ class PulseRadarMonitor(
             // 3. Signed-in Inbox Replies, @Mentions & Direct Messages
             //    (Isolated from HTML Phase 1/2 Cloudflare document challenges so
             //    `/api/notification/*` JSON endpoints still deliver notifications
-            //    whenever session state/cookies are available.)
+            //    whenever session state/cookies are available. Automatically skipped
+            //    when healthy TG cloud daemon owns all inbox types so the phone and
+            //    VPS never double-poll with the same NodeSeek Cookie.)
             // -----------------------------------------------------------------
-            if (settings.inboxPushEnabled && inboxAllowed && rateLimitRetrySeconds == null) {
+            if (settings.inboxPushEnabled && inboxAllowed && !suppressCloudInboxAll && rateLimitRetrySeconds == null) {
                 var currentSession = sessionRepository.sessionState.value
                 var sessionRefreshFailed = false
                 if (currentSession == null &&
@@ -737,6 +756,9 @@ class PulseRadarMonitor(
                                 viewerUid = currentSession.uid,
                                 quietHoursActive = quietHoursActive,
                                 isBackgroundPass = true,
+                                skipReplies = suppressCloudReplies,
+                                skipMentions = suppressCloudMentions,
+                                skipDms = suppressCloudDms,
                             )
                         }
                     } else {
@@ -744,6 +766,9 @@ class PulseRadarMonitor(
                             viewerUid = currentSession.uid,
                             quietHoursActive = quietHoursActive,
                             isBackgroundPass = false,
+                            skipReplies = suppressCloudReplies,
+                            skipMentions = suppressCloudMentions,
+                            skipDms = suppressCloudDms,
                         )
                     }
                     inboxNotificationsTriggered += outcome.triggeredCount
@@ -1353,6 +1378,9 @@ class PulseRadarMonitor(
         viewerUid: Long,
         quietHoursActive: Boolean,
         isBackgroundPass: Boolean = true,
+        skipReplies: Boolean = false,
+        skipMentions: Boolean = false,
+        skipDms: Boolean = false,
     ): PhaseOutcome {
         var watermarks = ensureInboxWatermarkAccount(viewerUid)
 
@@ -1387,11 +1415,15 @@ class PulseRadarMonitor(
         var totalNotifiedCount = 0
 
         // 1. Reply notifications
-        val repliesResult = inboxRepository.getNotifications(NotificationKind.REPLIES)
-        repliesResult.exceptionOrNull()?.let { err ->
+        val repliesResult = if (skipReplies) {
+            null
+        } else {
+            inboxRepository.getNotifications(NotificationKind.REPLIES)
+        }
+        repliesResult?.exceptionOrNull()?.let { err ->
             classifyInboxFailure(err)?.let { return it.copy(triggeredCount = totalNotifiedCount) }
         }
-        repliesResult.getOrNull()?.let { replyItems ->
+        repliesResult?.getOrNull()?.let { replyItems ->
             if (!isBackgroundPass) {
                 watermarks = watermarkStore.getWatermarks()
             }
@@ -1459,11 +1491,15 @@ class PulseRadarMonitor(
         }
 
         // 2. @Mention notifications (deduplicated by (topicId, floorNumber) against replies)
-        val mentionsResult = inboxRepository.getNotifications(NotificationKind.MENTIONS)
-        mentionsResult.exceptionOrNull()?.let { err ->
+        val mentionsResult = if (skipMentions) {
+            null
+        } else {
+            inboxRepository.getNotifications(NotificationKind.MENTIONS)
+        }
+        mentionsResult?.exceptionOrNull()?.let { err ->
             classifyInboxFailure(err)?.let { return it.copy(triggeredCount = totalNotifiedCount) }
         }
-        mentionsResult.getOrNull()?.let { mentionItems ->
+        mentionsResult?.getOrNull()?.let { mentionItems ->
             if (!isBackgroundPass) {
                 watermarks = watermarkStore.getWatermarks()
             }
@@ -1536,23 +1572,25 @@ class PulseRadarMonitor(
         }
 
         // 3. Direct Messages (PM threads)
-        val dmOutcome = processDirectMessageNotifications(
-            viewerUid = viewerUid,
-            quietHoursActive = quietHoursActive,
-            hasLocalNotifPermission = hasLocalNotifPermission,
-            canAdvanceUnreadWatermark = canAdvanceDmWatermark,
-            reloadWatermarksAfterFetch = !isBackgroundPass,
-            watermarksBeforeFetch = watermarks,
-        )
-        if (dmOutcome.errorMessage != null ||
-            dmOutcome.hitCloudflare ||
-            dmOutcome.rateLimitSeconds != null ||
-            dmOutcome.transientNetworkError != null ||
-            dmOutcome.skippedUnauthenticated
-        ) {
-            return dmOutcome.copy(triggeredCount = totalNotifiedCount + dmOutcome.triggeredCount)
+        if (!skipDms) {
+            val dmOutcome = processDirectMessageNotifications(
+                viewerUid = viewerUid,
+                quietHoursActive = quietHoursActive,
+                hasLocalNotifPermission = hasLocalNotifPermission,
+                canAdvanceUnreadWatermark = canAdvanceDmWatermark,
+                reloadWatermarksAfterFetch = !isBackgroundPass,
+                watermarksBeforeFetch = watermarks,
+            )
+            if (dmOutcome.errorMessage != null ||
+                dmOutcome.hitCloudflare ||
+                dmOutcome.rateLimitSeconds != null ||
+                dmOutcome.transientNetworkError != null ||
+                dmOutcome.skippedUnauthenticated
+            ) {
+                return dmOutcome.copy(triggeredCount = totalNotifiedCount + dmOutcome.triggeredCount)
+            }
+            totalNotifiedCount += dmOutcome.triggeredCount
         }
-        totalNotifiedCount += dmOutcome.triggeredCount
 
         return PhaseOutcome(triggeredCount = totalNotifiedCount)
     }

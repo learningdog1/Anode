@@ -269,6 +269,7 @@ data class TgCloudHostSettings(
     val lastErrorSummary: String? = null,
     val statusCommandConflictDisabled: Boolean = false,
     val credentialUploadConsented: Boolean = false,
+    val pendingRemoteSync: Boolean = false,
 ) {
     val isActivelyHosting: Boolean
         get() = enabled &&
@@ -528,6 +529,7 @@ data class TgCloudEnvProbe(
     val isDaemonRunning: Boolean = false,
     val keepAliveModeLabel: String = "",
     val transportLabel: String = "",
+    val warningSummary: String? = null,
 ) {
     val recommendedKeepAliveModeLabel: String
         get() = when {
@@ -555,6 +557,7 @@ data class TgCloudPulledSnapshot(
     val moduleSnapshots: Map<TgCloudModuleId, TgCloudModuleRuntimeSnapshot> = emptyMap(),
     val watermarks: TgCloudWatermarksSnapshot = TgCloudWatermarksSnapshot(),
     val events: List<TgCloudHitEvent> = emptyList(),
+    val serverNowEpochMillis: Long = 0L,
 )
 
 /**
@@ -604,13 +607,32 @@ interface TgCloudExecutionPort {
         afterEpochMillis: Long = 0L,
     ): Result<TgCloudHealthCheckResult> =
         pullStateAndEvents(serverId = serverId, afterEpochMillis = afterEpochMillis).map { pulled ->
+            val heartbeatAgeMs = if (
+                pulled.daemonRunning &&
+                pulled.serverNowEpochMillis > 0L &&
+                pulled.lastHeartbeatEpochMillis > 0L
+            ) {
+                pulled.serverNowEpochMillis - pulled.lastHeartbeatEpochMillis
+            } else {
+                0L
+            }
+            val heartbeatStale = heartbeatAgeMs > HUNG_DAEMON_HEARTBEAT_STALE_MILLIS
+            val effectiveRunning = pulled.daemonRunning && !heartbeatStale
+            val errorMsg = when {
+                !pulled.daemonRunning -> "远端 Telegram 云托管守护进程未在运行"
+                heartbeatStale -> {
+                    val staleMinutes = (heartbeatAgeMs / 60_000L).coerceAtLeast(1L)
+                    "远端 Telegram 云托管守护进程心跳已停滞约 $staleMinutes 分钟（疑似假死或卡死），建议在云端同步或重启守护"
+                }
+                else -> null
+            }
             TgCloudHealthCheckResult(
                 reachable = true,
-                daemonRunning = pulled.daemonRunning,
+                daemonRunning = effectiveRunning,
                 keepAliveModeLabel = pulled.keepAliveModeLabel,
                 lastHeartbeatEpochMillis = pulled.lastHeartbeatEpochMillis,
                 pulledSnapshot = pulled,
-                errorSummary = if (pulled.daemonRunning) null else "远端 Telegram 云托管守护进程未在运行",
+                errorSummary = errorMsg,
             )
         }
 
@@ -626,6 +648,10 @@ interface TgCloudExecutionPort {
     ): Result<TgCloudEnvProbe>
 
     suspend fun uninstallAndWipe(serverId: String): Result<Unit>
+
+    companion object {
+        const val HUNG_DAEMON_HEARTBEAT_STALE_MILLIS: Long = 10L * 60_000L
+    }
 }
 
 /**
@@ -732,7 +758,10 @@ interface TgCloudCoordinatorContract {
         transform: (TgCloudSecrets) -> TgCloudSecrets,
     ): TgCloudSecrets
 
-    suspend fun sendRemoteTestPush(serverId: String? = null): Result<Unit>
+    suspend fun sendRemoteTestPush(
+        serverId: String? = null,
+        outboundProxyUrlOverride: String? = null,
+    ): Result<Unit>
 
     suspend fun deployAndEnable(
         serverId: String,
@@ -749,7 +778,9 @@ interface TgCloudCoordinatorContract {
 
     suspend fun migrateHost(toServerId: String): Result<TgCloudEnvProbe>
 
-    suspend fun uninstallAndDisable(): Result<Unit>
+    suspend fun uninstallAndDisable(
+        forceLocalUnbindOnRemoteError: Boolean = false,
+    ): Result<Unit>
 
     fun onAppForegrounded()
 }
@@ -776,7 +807,10 @@ object NoOpTgCloudCoordinator : TgCloudCoordinatorContract {
         transform: (TgCloudSecrets) -> TgCloudSecrets,
     ): TgCloudSecrets = transform(TgCloudSecrets()).normalized()
 
-    override suspend fun sendRemoteTestPush(serverId: String?): Result<Unit> = unsupported()
+    override suspend fun sendRemoteTestPush(
+        serverId: String?,
+        outboundProxyUrlOverride: String?,
+    ): Result<Unit> = unsupported()
 
     override suspend fun deployAndEnable(
         serverId: String,
@@ -793,7 +827,9 @@ object NoOpTgCloudCoordinator : TgCloudCoordinatorContract {
 
     override suspend fun migrateHost(toServerId: String): Result<TgCloudEnvProbe> = unsupported()
 
-    override suspend fun uninstallAndDisable(): Result<Unit> = unsupported()
+    override suspend fun uninstallAndDisable(
+        forceLocalUnbindOnRemoteError: Boolean,
+    ): Result<Unit> = unsupported()
 
     override fun onAppForegrounded() = Unit
 }

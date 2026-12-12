@@ -48,10 +48,10 @@ class PulseRadarWorker internal constructor(
         } catch (_: UninitializedPropertyAccessException) {
             // SystemJobService / WorkManager can invoke doWork() during ContentProvider startup
             // before Application.onCreate() finishes initializing AppContainer; retry cleanly later.
-            return Result.retry()
+            return boundedRetryResult()
         } catch (t: Throwable) {
             return if (PulseRadarMonitor.isTransientNetworkFailure(t)) {
-                Result.retry()
+                boundedRetryResult()
             } else {
                 Result.failure()
             }
@@ -64,10 +64,17 @@ class PulseRadarWorker internal constructor(
         }
 
         return when (outcome) {
-            is RadarBackgroundPollOutcome.Retry -> Result.retry()
+            is RadarBackgroundPollOutcome.Retry -> boundedRetryResult()
             is RadarBackgroundPollOutcome.Completed,
             is RadarBackgroundPollOutcome.Skipped,
             -> Result.success()
         }
+    }
+
+    private fun boundedRetryResult(): Result =
+        if (runAttemptCount < MAX_RETRY_ATTEMPTS) Result.retry() else Result.success()
+
+    companion object {
+        internal const val MAX_RETRY_ATTEMPTS: Int = 2
     }
 }

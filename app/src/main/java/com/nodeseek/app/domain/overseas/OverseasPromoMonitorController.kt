@@ -79,6 +79,7 @@ sealed interface OverseasPromoPollOutcome {
             DISABLED,
             BACKOFF_ACTIVE,
             UNMETERED_NETWORK_REQUIRED,
+            CLOUD_HOSTED_ACTIVE,
         }
     }
 }

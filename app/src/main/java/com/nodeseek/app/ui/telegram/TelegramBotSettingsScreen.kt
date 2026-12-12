@@ -473,7 +473,7 @@ fun TelegramBotSettingsScreen(
             onSendRemoteTestPush = activeViewModel::sendCloudRemoteTestPush,
             onConfirmDeployOrSync = activeViewModel::confirmDeployOrSyncCloudHost,
             onMigrateToServer = activeViewModel::migrateCloudHost,
-            onUninstallAndWipe = activeViewModel::uninstallAndDisableCloudHost,
+            onUninstallAndWipe = { activeViewModel.uninstallAndDisableCloudHost() },
         )
     }
 }

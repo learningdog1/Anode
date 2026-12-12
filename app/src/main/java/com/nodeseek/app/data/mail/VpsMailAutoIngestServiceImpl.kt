@@ -235,7 +235,7 @@ class VpsMailAutoIngestServiceImpl(
         summary: SeekMailSummary?,
         parsed: ParsedVpsBillingMail,
         overwriteExistingSshCredentials: Boolean,
-    ): Result<VpsMailIngestOutcome> = runCatching {
+    ): Result<VpsMailIngestOutcome> = try {
         ensureFleetStateLoaded()
 
         withContext(ioDispatcher) {
@@ -410,16 +410,22 @@ class VpsMailAutoIngestServiceImpl(
                     sshPreservedExisting = sshPreservedExisting,
                 )
 
-                VpsMailIngestOutcome(
-                    asset = savedAsset,
-                    assetCreated = assetCreated,
-                    sshProfile = savedSshProfile,
-                    sshCreated = sshCreated,
-                    summaryMessage = summaryMessage,
+                Result.success(
+                    VpsMailIngestOutcome(
+                        asset = savedAsset,
+                        assetCreated = assetCreated,
+                        sshProfile = savedSshProfile,
+                        sshCreated = sshCreated,
+                        summaryMessage = summaryMessage,
+                    ),
                 )
             }
         }
-    }.onFailure { if (it is CancellationException) throw it }
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
 
     // ── Renewal Auto-Update Engine ───────────────────────────────────────────
 

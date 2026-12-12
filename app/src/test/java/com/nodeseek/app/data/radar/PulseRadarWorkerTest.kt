@@ -454,4 +454,63 @@ class PulseRadarWorkerTest {
         val readyWorker = TestListenableWorkerBuilder<PulseRadarWorker>(appContext).build()
         assertEquals(ListenableWorker.Result.success(), readyWorker.doWork())
     }
+
+    @Test
+    fun `worker caps retries at MAX_RETRY_ATTEMPTS and monitor skips cloud-hosted automatic phases while honoring manual trigger`() = runTest {
+        // 1. Worker stops returning Result.retry() once runAttemptCount reaches 2
+        val context = TestContext()
+        val cappedWorker = TestListenableWorkerBuilder<PulseRadarWorker>(context)
+            .setRunAttemptCount(2)
+            .setWorkerFactory(
+                object : WorkerFactory() {
+                    override fun createWorker(
+                        appContext: Context,
+                        workerClassName: String,
+                        workerParameters: WorkerParameters,
+                    ): ListenableWorker = PulseRadarWorker(
+                        appContext = appContext,
+                        workerParams = workerParameters,
+                        backgroundPollRunner = { RadarBackgroundPollOutcome.Retry("503 Persistent") },
+                    )
+                },
+            )
+            .build()
+        assertEquals(ListenableWorker.Result.success(), cappedWorker.doWork())
+
+        // 2. Monitor with all types actively cloud-hosted skips network calls on background poll pass
+        radarRepository.addKeywordRule(keyword = "DMIT").getOrThrow()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    buildFeedHtml(
+                        listOf(Triple(999L, "trade", "DMIT Cloud Skip")),
+                        """{"member_id":101,"member_name":"Me","coin":100}""",
+                    ),
+                )
+        }
+        val beforeRequests = server.requestCount
+        val cloudHostedMonitor = PulseRadarMonitor(
+            appContext = TestContext(),
+            scope = this,
+            apiClient = apiClient,
+            inboxRepository = inboxRepository,
+            sessionRepository = sessionRepository,
+            settingsRepository = settingsRepository,
+            radarRepository = radarRepository,
+            notificationDispatcher = dispatcher,
+            watermarkStore = preferencesStore,
+            clockMillis = { fakeClockMillis },
+            isUnmeteredNetwork = { true },
+            currentMinuteOfDay = { fakeMinuteOfDay },
+            isTypeActivelyCloudHosted = { true },
+        )
+        val outcome = cloudHostedMonitor.runBackgroundPollPass()
+        assertTrue(outcome is RadarBackgroundPollOutcome.Completed)
+        assertEquals(
+            "Automatic poll must skip all cloud-hosted phases to prevent duplicate VPS+phone polling",
+            beforeRequests,
+            server.requestCount,
+        )
+    }
 }

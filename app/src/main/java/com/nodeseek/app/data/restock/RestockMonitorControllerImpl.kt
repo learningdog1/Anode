@@ -406,6 +406,11 @@ class RestockMonitorControllerImpl(
             val fgActive = isForegroundLoopActive()
             val dueItems = enabledItems.filter { item ->
                 if (item.lastCheckedEpochMillis <= 0L) return@filter true
+                val backoff = blockBackoffByWatchId[item.id]
+                    ?.takeIf { it.targetModifiedAtEpochMillis == item.targetModifiedAtEpochMillis }
+                if (backoff != null && now < backoff.nextAllowedEpochMillis) {
+                    return@filter false
+                }
                 if (item.stockStatus == RestockStockStatus.CHECK_ERROR) return@filter true
                 val elapsed = now - item.lastCheckedEpochMillis
                 if (elapsed < 0L) return@filter true

@@ -413,27 +413,41 @@ class RestockRepositoryImpl(
     override suspend fun mergeRemoteSnapshot(
         watchStatuses: Map<String, RemoteWatchStatusSnapshot>,
         remoteEvents: List<RestockEventRecord>,
+        serverNowEpochMillis: Long,
     ): RemoteSnapshotMergeResult = mutex.withLock {
         ensureDiskLoadedLocked()
         val currentItems = _watchItemsFlow.value
         val nowMillis = clockMillis()
+        // Calibrate VPS-to-device clock skew when the remote pull status provides serverNowEpochMillis
+        // so a lagging VPS clock never discards fresh remote check results.
+        val clockOffsetMs = if (serverNowEpochMillis > 0L) {
+            nowMillis - serverNowEpochMillis
+        } else {
+            0L
+        }
         var updatedWatchCount = 0
         val mergedItems = currentItems.map { item ->
             val remote = watchStatuses[item.id] ?: return@map item
             if (remote.lastCheckedEpochMillis <= 0L) return@map item
+            val adjustedRemoteCheckedAt = (remote.lastCheckedEpochMillis + clockOffsetMs).coerceAtLeast(1L)
+            val adjustedRemoteRestockedAt = if (remote.lastRestockedEpochMillis > 0L) {
+                (remote.lastRestockedEpochMillis + clockOffsetMs).coerceAtLeast(1L)
+            } else {
+                0L
+            }
             val effectiveLocalCheckedAt = if (item.lastCheckedEpochMillis > nowMillis + FUTURE_CLOCK_SKEW_TOLERANCE_MS) {
                 nowMillis
             } else {
                 item.lastCheckedEpochMillis
             }
-            if (remote.lastCheckedEpochMillis < effectiveLocalCheckedAt) return@map item
+            if (adjustedRemoteCheckedAt < effectiveLocalCheckedAt) return@map item
             if (item.targetModifiedAtEpochMillis > 0L &&
-                remote.lastCheckedEpochMillis < item.targetModifiedAtEpochMillis
+                adjustedRemoteCheckedAt < item.targetModifiedAtEpochMillis
             ) {
                 return@map item
             }
-            val mergedLastRestocked = if (remote.lastRestockedEpochMillis >= item.targetModifiedAtEpochMillis) {
-                maxOf(item.lastRestockedEpochMillis, remote.lastRestockedEpochMillis)
+            val mergedLastRestocked = if (adjustedRemoteRestockedAt >= item.targetModifiedAtEpochMillis) {
+                maxOf(item.lastRestockedEpochMillis, adjustedRemoteRestockedAt)
             } else {
                 item.lastRestockedEpochMillis
             }
@@ -462,7 +476,7 @@ class RestockRepositoryImpl(
                 panelType = mergedPanel,
                 stockStatus = remote.stockStatus,
                 alertWaveArmed = remote.alertWaveArmed,
-                lastCheckedEpochMillis = remote.lastCheckedEpochMillis,
+                lastCheckedEpochMillis = adjustedRemoteCheckedAt,
                 lastRestockedEpochMillis = mergedLastRestocked,
                 consecutiveErrors = remote.consecutiveErrors.coerceAtLeast(0),
                 lastErrorMessage = mergedErrorMessage,
@@ -483,16 +497,29 @@ class RestockRepositoryImpl(
             if (cleanId.isEmpty()) continue
             if (cleanId in existingEventIds) continue
             if (!seenIncomingIds.add(cleanId)) continue
+            val adjustedDetectedAt = if (event.detectedAtEpochMillis > 0L) {
+                (event.detectedAtEpochMillis + clockOffsetMs).coerceAtLeast(1L)
+            } else {
+                event.detectedAtEpochMillis
+            }
             // Deduplicate the same restock wave when a manual remote check already created a local
             // UUID event shortly before the remote daemon appended its own UUID event to events.jsonl.
             val matchesExistingLocalWave = currentEvents.any { existing ->
                 existing.watchItemId == event.watchItemId &&
                     existing.detectedStatus == event.detectedStatus &&
                     urlsEquivalent(existing.resolvedOrderUrl, event.resolvedOrderUrl) &&
-                    abs(existing.detectedAtEpochMillis - event.detectedAtEpochMillis) <= REMOTE_EVENT_WAVE_DEDUP_WINDOW_MS
+                    abs(existing.detectedAtEpochMillis - adjustedDetectedAt) <= REMOTE_EVENT_WAVE_DEDUP_WINDOW_MS
             }
             if (matchesExistingLocalWave) continue
-            newlyAddedEvents.add(if (cleanId == event.id) event else event.copy(id = cleanId))
+            val normalizedEvent = if (cleanId == event.id && adjustedDetectedAt == event.detectedAtEpochMillis) {
+                event
+            } else {
+                event.copy(
+                    id = cleanId,
+                    detectedAtEpochMillis = adjustedDetectedAt,
+                )
+            }
+            newlyAddedEvents.add(normalizedEvent)
         }
         newlyAddedEvents.sortByDescending { it.detectedAtEpochMillis }
 

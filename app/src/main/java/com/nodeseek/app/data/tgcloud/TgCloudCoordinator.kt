@@ -248,6 +248,9 @@ class TgCloudCoordinator(
             if (storeObserverJob?.isActive != true) {
                 storeObserverJob = scope.launch {
                     val hydrated = settingsStore.ensureLoaded()
+                    if (hydrated.settings.pendingRemoteSync) {
+                        pendingRemoteSync = true
+                    }
                     syncPersistedStateToUi(hydrated)
                     settingsStore.stateFlow.collect { persisted ->
                         syncPersistedStateToUi(persisted)
@@ -350,12 +353,16 @@ class TgCloudCoordinator(
         return updated
     }
 
-    override suspend fun sendRemoteTestPush(serverId: String?): Result<Unit> {
+    override suspend fun sendRemoteTestPush(
+        serverId: String?,
+        outboundProxyUrlOverride: String?,
+    ): Result<Unit> {
         val persisted = settingsStore.ensureLoaded()
         val cleanId = serverId?.trim()?.takeIf { it.isNotEmpty() }
             ?: persisted.settings.hostedServerId?.trim()?.takeIf { it.isNotEmpty() }
             ?: return Result.failure(IllegalArgumentException("请选择托管 VPS 主机"))
-        if (!TgCloudSettingsStore.isValidOutboundProxyUrl(persisted.secrets.outboundProxyUrl)) {
+        val effectiveProxyUrl = (outboundProxyUrlOverride ?: persisted.secrets.outboundProxyUrl).trim()
+        if (!TgCloudSettingsStore.isValidOutboundProxyUrl(effectiveProxyUrl)) {
             return Result.failure(IllegalArgumentException("云端出口代理地址格式无效，请使用 http(s):// 或 socks5(h)://"))
         }
 
@@ -365,7 +372,10 @@ class TgCloudCoordinator(
         }
         return try {
             remoteOpMutex.withLock {
-                sendRemoteTestPushLocked(cleanId)
+                sendRemoteTestPushLocked(
+                    cleanId = cleanId,
+                    effectiveProxyUrl = effectiveProxyUrl,
+                )
             }
         } finally {
             synchronized(loadingFlagLock) {
@@ -376,7 +386,10 @@ class TgCloudCoordinator(
         }
     }
 
-    private suspend fun sendRemoteTestPushLocked(cleanId: String): Result<Unit> {
+    private suspend fun sendRemoteTestPushLocked(
+        cleanId: String,
+        effectiveProxyUrl: String,
+    ): Result<Unit> {
         val persisted = settingsStore.ensureLoaded()
         val currentSettings = persisted.settings
         val resolvedAlias = resolveServerAlias(cleanId, currentSettings.hostedServerAlias)
@@ -392,7 +405,7 @@ class TgCloudCoordinator(
             serverAlias = resolvedAlias,
             pollingTier = currentSettings.pollingTier,
             interactiveStatusCommandEnabled = currentSettings.interactiveStatusCommandEnabled,
-            outboundProxyUrl = persisted.secrets.outboundProxyUrl.trim(),
+            outboundProxyUrl = effectiveProxyUrl,
             pushChannels = pushConfig,
             selectedTelegramTypes = selectedTypes,
         )
@@ -485,39 +498,54 @@ class TgCloudCoordinator(
 
             deployResult.fold(
                 onSuccess = { envProbe ->
-                    val now = clockMillis()
-                    cancelPendingDebouncedSync()
-                    lastSyncedFingerprint = fingerprint
-                    lastSyncedAuthAndProxyFingerprint = fingerprint.authAndProxy
-                    pendingRemoteSync = false
-                    lastHealthCheckAttemptEpochMillis = now
+                    if (!envProbe.isDaemonRunning) {
+                        val reason = "云端守护进程部署后未能保持运行状态（keepAlive=${envProbe.keepAliveModeLabel.ifBlank { "未知" }}），请检查远端日志 ~/.anode/tg_monitor/daemon.log"
+                        val reverted = settingsStore.updateSettings {
+                            previousSettings.copy(lastErrorSummary = reason)
+                        }
+                        syncPersistedStateToUi(settingsStore.stateFlow.value.copy(settings = reverted))
+                        Result.failure(IllegalStateException(reason))
+                    } else {
+                        val now = clockMillis()
+                        cancelPendingDebouncedSync()
+                        lastSyncedFingerprint = fingerprint
+                        lastSyncedAuthAndProxyFingerprint = fingerprint.authAndProxy
+                        pendingRemoteSync = false
+                        lastHealthCheckAttemptEpochMillis = now
 
-                    val resolvedKeepAlive = envProbe.keepAliveModeLabel
-                        .trim()
-                        .ifBlank { envProbe.recommendedKeepAliveModeLabel }
-                        .ifBlank { candidateSettings.keepAliveModeLabel }
+                        val resolvedKeepAlive = envProbe.keepAliveModeLabel
+                            .trim()
+                            .ifBlank { envProbe.recommendedKeepAliveModeLabel }
+                            .ifBlank { candidateSettings.keepAliveModeLabel }
 
-                    val finalPersisted = settingsStore.updateState { current ->
-                        current.copy(
-                            settings = candidateSettings.copy(
-                                keepAliveModeLabel = resolvedKeepAlive,
-                                lastSyncedEpochMillis = now,
-                                lastHeartbeatEpochMillis = now,
-                                healthState = TgCloudHealthState.HEALTHY,
-                                lastErrorSummary = null,
-                                statusCommandConflictDisabled = false,
-                            ),
-                            moduleSnapshots = emptyMap(),
+                        val finalPersisted = settingsStore.updateState { current ->
+                            current.copy(
+                                settings = candidateSettings.copy(
+                                    keepAliveModeLabel = resolvedKeepAlive,
+                                    lastSyncedEpochMillis = now,
+                                    lastHeartbeatEpochMillis = now,
+                                    healthState = TgCloudHealthState.HEALTHY,
+                                    lastErrorSummary = null,
+                                    statusCommandConflictDisabled = false,
+                                    pendingRemoteSync = false,
+                                ),
+                                moduleSnapshots = emptyMap(),
+                            )
+                        }
+                        syncPersistedStateToUi(finalPersisted)
+                        _stateFlow.update {
+                            it.copy(
+                                lastEnvProbe = envProbe,
+                                lastCheckedHealthAtEpochMillis = now,
+                            )
+                        }
+                        checkAndScheduleIfMutatedDuringDeployLocked(
+                            settings = finalPersisted.settings,
+                            secrets = finalPersisted.secrets,
+                            deployedFingerprint = fingerprint,
                         )
+                        Result.success(envProbe)
                     }
-                    syncPersistedStateToUi(finalPersisted)
-                    _stateFlow.update {
-                        it.copy(
-                            lastEnvProbe = envProbe,
-                            lastCheckedHealthAtEpochMillis = now,
-                        )
-                    }
-                    Result.success(envProbe)
                 },
                 onFailure = { error ->
                     val reason = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "远端部署失败"
@@ -558,6 +586,7 @@ class TgCloudCoordinator(
         val now = clockMillis()
         if (!force &&
             !pendingRemoteSync &&
+            !settings.pendingRemoteSync &&
             lastHealthCheckAttemptEpochMillis > 0L &&
             (now - lastHealthCheckAttemptEpochMillis) < healthCheckThrottleMillis
         ) {
@@ -604,53 +633,69 @@ class TgCloudCoordinator(
 
         _stateFlow.update { it.copy(isMigrating = true) }
         return@withLock try {
-            executionPort.migrateHost(
+            val migrateResult = executionPort.migrateHost(
                 fromServerId = fromServerId,
                 toServerId = cleanTargetId,
                 payload = payload,
-            ).onSuccess { envProbe ->
-                val now = clockMillis()
-                cancelPendingDebouncedSync()
-                lastSyncedFingerprint = fingerprint
-                lastSyncedAuthAndProxyFingerprint = fingerprint.authAndProxy
-                pendingRemoteSync = false
-                lastHealthCheckAttemptEpochMillis = now
+            )
+            migrateResult.fold(
+                onSuccess = { envProbe ->
+                    if (!envProbe.isDaemonRunning) {
+                        Result.failure(
+                            IllegalStateException(
+                                "新主机部署后守护进程未能保持运行状态（keepAlive=${envProbe.keepAliveModeLabel.ifBlank { "未知" }}），已保留原托管配置",
+                            ),
+                        )
+                    } else {
+                        val now = clockMillis()
+                        cancelPendingDebouncedSync()
+                        lastSyncedFingerprint = fingerprint
+                        lastSyncedAuthAndProxyFingerprint = fingerprint.authAndProxy
+                        pendingRemoteSync = false
+                        lastHealthCheckAttemptEpochMillis = now
 
-                val resolvedKeepAlive = envProbe.keepAliveModeLabel
-                    .trim()
-                    .ifBlank { envProbe.recommendedKeepAliveModeLabel }
-                    .ifBlank { currentSettings.keepAliveModeLabel }
+                        val resolvedKeepAlive = envProbe.keepAliveModeLabel
+                            .trim()
+                            .ifBlank { envProbe.recommendedKeepAliveModeLabel }
+                            .ifBlank { currentSettings.keepAliveModeLabel }
 
-                val finalPersisted = settingsStore.updateState { current ->
-                    current.copy(
-                        settings = targetSettings.copy(
-                            keepAliveModeLabel = resolvedKeepAlive,
-                            lastSyncedEpochMillis = now,
-                            lastHeartbeatEpochMillis = now,
-                            healthState = TgCloudHealthState.HEALTHY,
-                            lastErrorSummary = null,
-                            statusCommandConflictDisabled = false,
-                        ),
-                        moduleSnapshots = emptyMap(),
-                    )
-                }
-                syncPersistedStateToUi(finalPersisted)
-                _stateFlow.update {
-                    it.copy(
-                        lastEnvProbe = envProbe,
-                        lastCheckedHealthAtEpochMillis = now,
-                    )
-                }
-            }
+                        val finalPersisted = settingsStore.updateState { current ->
+                            current.copy(
+                                settings = targetSettings.copy(
+                                    keepAliveModeLabel = resolvedKeepAlive,
+                                    lastSyncedEpochMillis = now,
+                                    lastHeartbeatEpochMillis = now,
+                                    healthState = TgCloudHealthState.HEALTHY,
+                                    lastErrorSummary = envProbe.warningSummary?.trim()?.takeIf { it.isNotEmpty() },
+                                    statusCommandConflictDisabled = false,
+                                    pendingRemoteSync = false,
+                                ),
+                                moduleSnapshots = emptyMap(),
+                            )
+                        }
+                        syncPersistedStateToUi(finalPersisted)
+                        _stateFlow.update {
+                            it.copy(
+                                lastEnvProbe = envProbe,
+                                lastCheckedHealthAtEpochMillis = now,
+                            )
+                        }
+                        checkAndScheduleIfMutatedDuringDeployLocked(
+                            settings = finalPersisted.settings,
+                            secrets = finalPersisted.secrets,
+                            deployedFingerprint = fingerprint,
+                        )
+                        Result.success(envProbe)
+                    }
+                },
+                onFailure = { Result.failure(it) },
+            )
         } finally {
             _stateFlow.update { it.copy(isMigrating = false) }
         }
     }
 
-    override suspend fun uninstallAndDisable(): Result<Unit> =
-        uninstallAndDisable(forceLocalUnbindOnRemoteError = false)
-
-    suspend fun uninstallAndDisable(
+    override suspend fun uninstallAndDisable(
         forceLocalUnbindOnRemoteError: Boolean,
     ): Result<Unit> = remoteOpMutex.withLock {
         cancelPendingDebouncedSync()
@@ -682,6 +727,7 @@ class TgCloudCoordinator(
                             healthState = TgCloudHealthState.UNCONFIGURED,
                             lastErrorSummary = null,
                             statusCommandConflictDisabled = false,
+                            pendingRemoteSync = false,
                         ),
                         moduleSnapshots = emptyMap(),
                     )
@@ -938,10 +984,12 @@ class TgCloudCoordinator(
                     }
                     return@collect
                 }
-                if (!observed.enabled ||
-                    observed.hostedServerId.isNullOrBlank() ||
-                    observed.healthState == TgCloudHealthState.DEPLOYING
-                ) {
+                if (observed.healthState == TgCloudHealthState.DEPLOYING) {
+                    // Never advance lastObservedFingerprint while DEPLOYING so mutations occurring
+                    // mid-deploy are NOT swallowed once deployment finishes.
+                    return@collect
+                }
+                if (!observed.enabled || observed.hostedServerId.isNullOrBlank()) {
                     lastObservedFingerprint = observed.fingerprint
                     return@collect
                 }
@@ -976,6 +1024,24 @@ class TgCloudCoordinator(
                     syncConfigLocked(resetPausedModulesOnSuccess = resetPausedModulesOnSuccess)
                 }
             }
+        }
+    }
+
+    private suspend fun checkAndScheduleIfMutatedDuringDeployLocked(
+        settings: TgCloudHostSettings,
+        secrets: TgCloudSecrets,
+        deployedFingerprint: SyncFingerprint,
+    ) {
+        val serverId = settings.hostedServerId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val serverAlias = resolveServerAlias(serverId, settings.hostedServerAlias)
+        val (_, latestFingerprint) = buildSyncPayloadLocked(
+            settings = settings,
+            secrets = secrets,
+            serverAlias = serverAlias,
+        )
+        if (latestFingerprint != deployedFingerprint) {
+            val authOrProxyChanged = latestFingerprint.authAndProxy != deployedFingerprint.authAndProxy
+            scheduleDebouncedSync(resetPausedModulesOnSuccess = authOrProxyChanged)
         }
     }
 
@@ -1141,6 +1207,7 @@ class TgCloudCoordinator(
                                 lastSyncedEpochMillis = now,
                                 healthState = nextHealth,
                                 lastErrorSummary = nextError,
+                                pendingRemoteSync = false,
                             ),
                             moduleSnapshots = nextSnapshots,
                         )
@@ -1152,7 +1219,10 @@ class TgCloudCoordinator(
                     pendingRemoteSync = true
                     val reason = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "远端配置同步失败"
                     val updated = settingsStore.updateSettings { current ->
-                        current.copy(lastErrorSummary = reason)
+                        current.copy(
+                            lastErrorSummary = reason,
+                            pendingRemoteSync = true,
+                        )
                     }
                     syncPersistedStateToUi(settingsStore.stateFlow.value.copy(settings = updated))
                     Result.failure(error)
@@ -1180,8 +1250,9 @@ class TgCloudCoordinator(
         }
 
         val now = clockMillis()
+        val hasPendingSync = pendingRemoteSync || settings.pendingRemoteSync
         if (!force &&
-            !pendingRemoteSync &&
+            !hasPendingSync &&
             lastHealthCheckAttemptEpochMillis > 0L &&
             (now - lastHealthCheckAttemptEpochMillis) < healthCheckThrottleMillis
         ) {
@@ -1202,6 +1273,34 @@ class TgCloudCoordinator(
             checkResult.fold(
                 onSuccess = { health ->
                     if (!health.isHealthy) {
+                        // Before switching to local fallback, backfill any pre-crash watermarks and
+                        // hit events returned in pulledSnapshot so local WorkManager does NOT
+                        // re-push notifications the remote daemon already delivered before stopping.
+                        val preCrashPulled = health.pulledSnapshot
+                        if (preCrashPulled != null) {
+                            backfillFromPulledSnapshotLocked(
+                                pulled = preCrashPulled,
+                                boundAccountUid = settings.boundAccountUid,
+                            )
+                            val maxPreCrashEventAt = preCrashPulled.events
+                                .maxOfOrNull { it.occurredAtEpochMillis }
+                                ?: 0L
+                            val remoteHb = maxOf(
+                                health.lastHeartbeatEpochMillis,
+                                preCrashPulled.lastHeartbeatEpochMillis,
+                            )
+                            if (maxPreCrashEventAt > settings.lastPulledEventEpochMillis ||
+                                remoteHb > settings.lastHeartbeatEpochMillis
+                            ) {
+                                settingsStore.updateSettings { cur ->
+                                    cur.copy(
+                                        lastHeartbeatEpochMillis = maxOf(cur.lastHeartbeatEpochMillis, remoteHb),
+                                        lastPulledEventEpochMillis = maxOf(cur.lastPulledEventEpochMillis, maxPreCrashEventAt),
+                                    )
+                                }
+                            }
+                            _stateFlow.update { it.copy(lastPulledSnapshot = preCrashPulled) }
+                        }
                         val reason = health.errorSummary?.trim()?.takeIf { it.isNotEmpty() }
                             ?: if (!health.reachable) {
                                 "托管 VPS 连接失败"
@@ -1239,7 +1338,7 @@ class TgCloudCoordinator(
                             pulled.scriptVersion in 1 until expectedScriptVersion
 
                         var syncError: String? = null
-                        if (pendingRemoteSync || needsScriptUpgrade) {
+                        if (hasPendingSync || needsScriptUpgrade) {
                             val currentAuth = resolveNodeSeekAuth(
                                 settings = settings,
                                 secrets = persisted.secrets,

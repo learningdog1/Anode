@@ -12,6 +12,7 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
@@ -153,9 +154,21 @@ object OverseasApiSecretVault {
     val sharedPinnedHttpClient: OkHttpClient by lazy { buildPinnedHttpClient() }
 
     /**
+     * Computes the OkHttp `sha256/<base64>` SPKI pin for any X.509 certificate so backup leaf or
+     * intermediate rotation certificates passed into [buildPinnedHttpClient] automatically participate
+     * in both TrustManager validation and OkHttp [CertificatePinner] enforcement.
+     */
+    fun computeSpkiPin(cert: X509Certificate): String {
+        val spkiSha256 = MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
+        return "sha256/" + Base64.getEncoder().encodeToString(spkiSha256)
+    }
+
+    /**
      * Builds an [OkHttpClient] exclusively trusting the pinned X.509 v3 server certificate
-     * (plus optional backup certificates/SPKI pins for zero-downtime rotation) with redirects
-     * disabled so signed headers can never leak cross-origin.
+     * (self-signed IP leaf cert `O=NodeSeek-Intel-API`, valid 2026-11-20 through 2036-11-17)
+     * plus optional [backupCertificates] / [backupSpkiPins] / [backupLeafSha256Fingerprints] for
+     * zero-downtime certificate rotation, with redirects disabled so signed headers can never leak
+     * cross-origin.
      */
     fun buildPinnedHttpClient(
         connectTimeoutSec: Long = 10L,
@@ -222,7 +235,8 @@ object OverseasApiSecretVault {
         val targetHost = resolveBaseUrl().toHttpUrl().host
         val pinnerBuilder = CertificatePinner.Builder()
             .add(targetHost, resolveSpkiPin())
-        backupSpkiPins
+        val derivedBackupSpkiPins = backupCertificates.map(::computeSpkiPin)
+        (backupSpkiPins + derivedBackupSpkiPins)
             .map { it.trim() }
             .filter { it.startsWith("sha256/") || it.startsWith("sha1/") }
             .distinct()

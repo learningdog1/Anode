@@ -4,11 +4,13 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1109,6 +1111,329 @@ class TgCloudDaemonPythonIntegrationTest {
             socksThread.join(1000)
             tgServer.stop(0)
             fakeHome.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `pre-seeded local numeric LET and ns_topic watermarks do not spam history and align canonical IDs`() {
+        assumePython3Available()
+        val workDir = Files.createTempDirectory("tgcloud_wm_align_").toFile()
+        val sentTelegram = CopyOnWriteArrayList<String>()
+        val phase = AtomicInteger(1)
+        val futureMs = System.currentTimeMillis() + 86_400_000L
+
+        val server = startMockServer { ex ->
+            when (ex.requestURI.path) {
+                "/let.rss" -> {
+                    val xml = if (phase.get() == 1) {
+                        """
+                        <rss version="2.0"><channel>
+                          <item><title>Old Offer A 2vCPU 2GB RAM $12/yr</title><link>https://lowendtalk.com/discussion/223566/racknerd</link><guid>guid-223566</guid></item>
+                          <item><title>Old Offer B 4vCPU 4GB RAM $25/yr</title><link>https://lowendtalk.com/discussion/223567/cloudcone</link><guid>guid-223567</guid></item>
+                        </channel></rss>
+                        """.trimIndent()
+                    } else {
+                        """
+                        <rss version="2.0"><channel>
+                          <item><title>Old Offer A 2vCPU 2GB RAM $12/yr</title><link>https://lowendtalk.com/discussion/223566/racknerd</link><guid>guid-223566</guid></item>
+                          <item><title>Old Offer B 4vCPU 4GB RAM $25/yr</title><link>https://lowendtalk.com/discussion/223567/cloudcone</link><guid>guid-223567</guid></item>
+                          <item><title>New Offer C 2vCPU 4GB RAM NVMe $15/yr</title><link>https://lowendtalk.com/discussion/223999/fresh-deal</link><guid>guid-223999</guid></item>
+                        </channel></rss>
+                        """.trimIndent()
+                    }
+                    ex.respond(200, xml, contentType = "application/xml")
+                }
+                "/ns.rss" -> {
+                    val xml = if (phase.get() == 1) {
+                        """
+                        <rss version="2.0"><channel>
+                          <item><title>抽奖活动一</title><link>https://www.nodeseek.com/post-700-1</link><description>https://www.nodeseek.com/lucky?post=700&amp;time=$futureMs</description></item>
+                          <item><title>抽奖活动二（旧格式兼容）</title><link>https://www.nodeseek.com/post-701-1</link><description>https://www.nodeseek.com/lucky?post=701&amp;time=$futureMs</description></item>
+                        </channel></rss>
+                        """.trimIndent()
+                    } else {
+                        """
+                        <rss version="2.0"><channel>
+                          <item><title>抽奖活动一</title><link>https://www.nodeseek.com/post-700-1</link><description>https://www.nodeseek.com/lucky?post=700&amp;time=$futureMs</description></item>
+                          <item><title>抽奖活动二（旧格式兼容）</title><link>https://www.nodeseek.com/post-701-1</link><description>https://www.nodeseek.com/lucky?post=701&amp;time=$futureMs</description></item>
+                          <item><title>全新福利抽奖三</title><link>https://www.nodeseek.com/post-702-1</link><description>https://www.nodeseek.com/lucky?post=702&amp;time=$futureMs</description></item>
+                        </channel></rss>
+                        """.trimIndent()
+                    }
+                    ex.respond(200, xml, contentType = "application/xml")
+                }
+                else -> {
+                    if (ex.requestURI.path.endsWith("/sendMessage")) {
+                        sentTelegram.add(ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText())
+                        ex.respond(200, """{"ok":true}""")
+                    } else {
+                        ex.respond(404, "{}")
+                    }
+                }
+            }
+        }
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val scriptFile = writeDaemonScript(workDir)
+            File(workDir, "config.json").writeText(
+                """
+                {
+                  "schemaVersion": 1,
+                  "serverAlias": "AlignVPS",
+                  "interactiveStatusCommandEnabled": false,
+                  "selectedTelegramTypes": ["OVERSEAS_PROMO", "COMMUNITY_ACTIVITY"],
+                  "pushChannels": {
+                    "telegram": { "enabled": true, "botToken": "123:ALIGN", "chatId": "999", "apiBaseUrl": "$base" }
+                  },
+                  "initialWatermarks": {
+                    "seenOverseasOfferIds": ["223566"],
+                    "seenActivityIds": ["ns_topic:700", "ns-701"]
+                  }
+                }
+                """.trimIndent(),
+            )
+            val env = mapOf(
+                "ANODE_TGCLOUD_LET_RSS_URL" to "$base/let.rss",
+                "ANODE_TGCLOUD_NODESEEK_RSS_URL" to "$base/ns.rss",
+            )
+
+            // Pass 1: even though initialWatermarks is non-empty, explicit baseline flags are false -> MUST NOT bomb!
+            assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
+            assertEquals("Pass 1 must seed baseline silently even with non-empty initialWatermarks", 0, sentTelegram.size)
+
+            // Pass 2: only genuine new LET (223999) and new Activity (ns_topic:702) fire
+            phase.set(2)
+            assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
+            assertEquals("Expected exactly 2 new alerts (223999 + ns_topic:702): $sentTelegram", 2, sentTelegram.size)
+            assertTrue(sentTelegram.any { it.contains("New Offer C") })
+            assertTrue(sentTelegram.any { it.contains("全新福利抽奖三") })
+
+            val stateObj = json.parseToJsonElement(File(workDir, "state.json").readText()).jsonObject
+            val wm = stateObj["watermarks"]!!.jsonObject
+            val seenOverseas = wm["seenOverseasOfferIds"]!!.jsonArray.map { it.jsonPrimitive.content }
+            val seenActivities = wm["seenActivityIds"]!!.jsonArray.map { it.jsonPrimitive.content }
+            assertTrue("Expected numeric LET ID 223999 in watermarks: $seenOverseas", "223999" in seenOverseas)
+            assertTrue("Expected canonical ns_topic:702 in watermarks: $seenActivities", "ns_topic:702" in seenActivities)
+            assertFalse("Must not store legacy ns-702 prefix: $seenActivities", "ns-702" in seenActivities)
+        } finally {
+            server.stop(0)
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `status command 409 conflict self-heals after cooldown expires`() {
+        assumePython3Available()
+        val workDir = Files.createTempDirectory("tgcloud_409_heal_").toFile()
+        val return409 = AtomicBoolean(true)
+        val statusReplies = CopyOnWriteArrayList<String>()
+
+        val server = startMockServer { ex ->
+            when {
+                ex.requestURI.path.endsWith("/getUpdates") -> {
+                    if (return409.get()) {
+                        ex.respond(409, """{"ok":false,"description":"Conflict"}""")
+                    } else {
+                        ex.respond(
+                            200,
+                            """{"ok":true,"result":[{"update_id":10,"message":{"chat":{"id":999},"text":"/status"}}]}""",
+                        )
+                    }
+                }
+                ex.requestURI.path.endsWith("/sendMessage") -> {
+                    statusReplies.add(ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText())
+                    ex.respond(200, """{"ok":true}""")
+                }
+                else -> ex.respond(404, "{}")
+            }
+        }
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val scriptFile = writeDaemonScript(workDir)
+            File(workDir, "config.json").writeText(
+                """
+                {
+                  "schemaVersion": 1,
+                  "serverAlias": "HealVPS",
+                  "interactiveStatusCommandEnabled": true,
+                  "selectedTelegramTypes": [],
+                  "pushChannels": {
+                    "telegram": { "enabled": true, "botToken": "123:HEAL", "chatId": "999", "apiBaseUrl": "$base" }
+                  }
+                }
+                """.trimIndent(),
+            )
+            val env = mapOf("ANODE_TGCLOUD_409_COOLDOWN_SEC" to "0.15")
+            // 3 consecutive 409s pause getUpdates
+            repeat(3) {
+                assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
+            }
+            val pausedState = json.parseToJsonElement(File(workDir, "state.json").readText()).jsonObject
+            assertTrue(pausedState["statusCommandConflictDisabled"]!!.jsonPrimitive.boolean)
+
+            // Wait past cooldown, flip mock to 200 -> self-heals and responds to /status
+            Thread.sleep(250L)
+            return409.set(false)
+            assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
+            val healedState = json.parseToJsonElement(File(workDir, "state.json").readText()).jsonObject
+            assertFalse("Expected statusCommandConflictDisabled reset to false", healedState["statusCommandConflictDisabled"]!!.jsonPrimitive.boolean)
+            assertEquals("Expected /status reply after self-heal", 1, statusReplies.size)
+            assertTrue(statusReplies[0].contains("HealVPS"))
+        } finally {
+            server.stop(0)
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `radar tracked skips single-topic 404 and non-CF 403 without tripping circuit breaker while healthy topic alerts`() {
+        assumePython3Available()
+        val workDir = Files.createTempDirectory("tgcloud_tracked_iso_").toFile()
+        val sentTelegram = CopyOnWriteArrayList<String>()
+
+        val healthyPayload = Base64.getEncoder().encodeToString(
+            """
+            {
+              "user": {"uid": 100, "name": "me"},
+              "postData": {
+                "title": "Healthy Tracked Thread",
+                "categoryWord": "技术",
+                "postPageCount": 1,
+                "comments": [
+                  {"floorIndex": 5, "poster": {"uid": 200, "name": "alice"}, "markdown": "New floor reply!"}
+                ]
+              }
+            }
+            """.trimIndent().toByteArray(StandardCharsets.UTF_8),
+        )
+        val server = startMockServer { ex ->
+            when (ex.requestURI.path) {
+                "/post-101-1" -> ex.respond(404, "<html><body>Not Found</body></html>", contentType = "text/html")
+                "/post-102-1" -> ex.respond(403, "<html><body>权限不足，无权查看该内版帖子</body></html>", contentType = "text/html")
+                "/post-103-1" -> ex.respond(
+                    200,
+                    """<html><body><script id="temp-script" type="application/json">$healthyPayload</script></body></html>""",
+                    contentType = "text/html",
+                )
+                else -> {
+                    if (ex.requestURI.path.endsWith("/sendMessage")) {
+                        sentTelegram.add(ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText())
+                        ex.respond(200, """{"ok":true}""")
+                    } else {
+                        ex.respond(404, "{}")
+                    }
+                }
+            }
+        }
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val scriptFile = writeDaemonScript(workDir)
+            File(workDir, "config.json").writeText(
+                """
+                {
+                  "schemaVersion": 1,
+                  "serverAlias": "TrackedVPS",
+                  "interactiveStatusCommandEnabled": false,
+                  "selectedTelegramTypes": ["RADAR_TRACKED_REPLY"],
+                  "nodeSeekAuth": { "cookieHeader": "session=ok_sess", "boundUid": 100, "boundUsername": "me" },
+                  "trackedTopics": [
+                    { "topicId": 101, "title": "Deleted Topic", "lastKnownFloor": 1, "isActive": true },
+                    { "topicId": 102, "title": "Forbidden Topic", "lastKnownFloor": 1, "isActive": true },
+                    { "topicId": 103, "title": "Healthy Topic", "lastKnownFloor": 2, "isActive": true }
+                  ],
+                  "pushChannels": {
+                    "telegram": { "enabled": true, "botToken": "123:TRK", "chatId": "999", "apiBaseUrl": "$base" }
+                  }
+                }
+                """.trimIndent(),
+            )
+            val env = mapOf("ANODE_TGCLOUD_NODESEEK_ORIGIN" to base)
+            assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
+
+            val stateObj = json.parseToJsonElement(File(workDir, "state.json").readText()).jsonObject
+            val modStatus = stateObj["modules"]!!.jsonObject["RADAR_TRACKED"]!!.jsonObject["status"]!!.jsonPrimitive.content
+            assertEquals("Single-topic 404/non-CF-403 must NOT trip circuit breaker", "HEALTHY", modStatus)
+            assertEquals("Healthy topic #103 must still emit notification", 1, sentTelegram.size)
+            assertTrue(sentTelegram[0].contains("Healthy Tracked Thread"))
+        } finally {
+            server.stop(0)
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `telegram push retries 429 and preserves SeekMail OTP watermark when delivery permanently fails`() {
+        assumePython3Available()
+        val workDir = Files.createTempDirectory("tgcloud_push_retry_").toFile()
+        val tgAttempts = AtomicInteger(0)
+        val failAllTelegram = AtomicBoolean(true)
+        val sentTelegram = CopyOnWriteArrayList<String>()
+
+        val server = startMockServer { ex ->
+            when (ex.requestURI.path) {
+                "/seek/openapi/v1/mails/unread" -> ex.respond(
+                    200,
+                    """{"data":[{"id":55,"fromAddress":"auth@svc.com","toAddress":"u@seek.li","subject":"Code","bodyText":"Your verification code is 846219"}]}""",
+                )
+                else -> {
+                    if (ex.requestURI.path.endsWith("/sendMessage")) {
+                        val n = tgAttempts.incrementAndGet()
+                        if (failAllTelegram.get()) {
+                            ex.respond(429, """{"ok":false,"parameters":{"retry_after":1}}""", extraHeaders = mapOf("Retry-After" to listOf("1")))
+                        } else if (n == 4) {
+                            // First attempt on Pass 2 returns 502, second succeeds -> verifies 5xx retry!
+                            ex.respond(502, "Bad Gateway")
+                        } else {
+                            sentTelegram.add(ex.requestBody.bufferedReader(StandardCharsets.UTF_8).readText())
+                            ex.respond(200, """{"ok":true}""")
+                        }
+                    } else {
+                        ex.respond(404, "{}")
+                    }
+                }
+            }
+        }
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val scriptFile = writeDaemonScript(workDir)
+            File(workDir, "config.json").writeText(
+                """
+                {
+                  "schemaVersion": 1,
+                  "serverAlias": "RetryVPS",
+                  "interactiveStatusCommandEnabled": false,
+                  "selectedTelegramTypes": ["SEEK_MAIL_OTP"],
+                  "seekMailOtpConfig": { "enabled": true, "apiKey": "seek_ok", "baseUrl": "$base/seek" },
+                  "initialWatermarks": { "lastSeekMailId": 50 },
+                  "pushChannels": {
+                    "telegram": { "enabled": true, "botToken": "123:RETRY", "chatId": "999", "apiBaseUrl": "$base" }
+                  }
+                }
+                """.trimIndent(),
+            )
+            // Seed baseline state with lastSeekMailId = 50
+            File(workDir, "state.json").writeText("""{"_seekMailBaselineSeeded":true,"watermarks":{"lastSeekMailId":50}}""")
+            val env = mapOf("ANODE_TGCLOUD_PUSH_RETRY_BASE_SEC" to "0")
+
+            // Pass 1: all 3 attempts hit 429 -> watermark MUST stay at 50 (not lost!)
+            assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
+            assertEquals("Expected 1 initial + 2 retries on 429", 3, tgAttempts.get())
+            val stateAfterFail = json.parseToJsonElement(File(workDir, "state.json").readText()).jsonObject
+            assertEquals(50L, stateAfterFail["watermarks"]!!.jsonObject["lastSeekMailId"]!!.jsonPrimitive.long)
+            assertEquals("ERROR_BACKOFF", stateAfterFail["modules"]!!.jsonObject["SEEK_MAIL_OTP"]!!.jsonObject["status"]!!.jsonPrimitive.content)
+
+            // Pass 2: attempt 4 returns 502, attempt 5 succeeds -> OTP delivered and watermark advances to 55!
+            failAllTelegram.set(false)
+            assertEquals(0, runPython(listOf(scriptFile.absolutePath, "--dir", workDir.absolutePath, "--once"), env).first)
+            assertEquals(5, tgAttempts.get())
+            assertEquals(1, sentTelegram.size)
+            assertTrue(sentTelegram[0].contains("846219"))
+            val stateAfterOk = json.parseToJsonElement(File(workDir, "state.json").readText()).jsonObject
+            assertEquals(55L, stateAfterOk["watermarks"]!!.jsonObject["lastSeekMailId"]!!.jsonPrimitive.long)
+            assertEquals("HEALTHY", stateAfterOk["modules"]!!.jsonObject["SEEK_MAIL_OTP"]!!.jsonObject["status"]!!.jsonPrimitive.content)
+        } finally {
+            server.stop(0)
+            workDir.deleteRecursively()
         }
     }
 }

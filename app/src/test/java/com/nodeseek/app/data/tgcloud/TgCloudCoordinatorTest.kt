@@ -83,6 +83,7 @@ import com.nodeseek.app.domain.tgcloud.TgCloudSyncPayload
 import com.nodeseek.app.domain.tgcloud.TgCloudWatermarksSnapshot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -105,6 +106,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -228,7 +230,7 @@ class TgCloudCoordinatorTest {
     fun `AlertForwarderImpl suppresses actively cloud-hosted live events while never suppressing restock ssh test pushes or degraded modules`() =
         runTest {
             val dispatcher = UnconfinedTestDispatcher(testScheduler)
-            val recordedPaths = mutableListOf<String>()
+            val recordedPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
             mockServer.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     recordedPaths += request.path.orEmpty()
@@ -968,6 +970,125 @@ class TgCloudCoordinatorTest {
             coord.stop()
         }
 
+    @Test
+    fun `uninstallAndDisable forceLocalUnbindOnRemoteError unbinds locally when remote fails and sendRemoteTestPush override does not persist proxy`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val harness = TestHarness(tempDir, dispatcher, backgroundScope)
+            harness.enableDefaultTelegramForwarding()
+            val coord = harness.coordinator
+            coord.start()
+            advanceUntilIdle()
+
+            assertTrue(coord.deployAndEnable(serverId = "vps-1", credentialUploadConsented = true).isSuccess)
+            advanceUntilIdle()
+
+            // Test push with transient proxy override MUST NOT mutate persisted secrets
+            val pushRes = coord.sendRemoteTestPush(
+                serverId = "vps-1",
+                outboundProxyUrlOverride = "socks5h://127.0.0.1:1088",
+            )
+            assertTrue(pushRes.isSuccess)
+            assertEquals("socks5h://127.0.0.1:1088", harness.executionPort.testPushPayloads.last().outboundProxyUrl)
+            assertEquals("", coord.stateFlow.value.secrets.outboundProxyUrl)
+
+            // Remote uninstall failure without force keeps enabled; with force=true clears local binding cleanly
+            harness.executionPort.nextUninstallResult = Result.failure(IOException("VPS permanently deleted"))
+            assertTrue(coord.uninstallAndDisable(forceLocalUnbindOnRemoteError = false).isFailure)
+            assertTrue(coord.stateFlow.value.settings.enabled)
+
+            assertTrue(coord.uninstallAndDisable(forceLocalUnbindOnRemoteError = true).isSuccess)
+            assertFalse(coord.stateFlow.value.settings.enabled)
+            assertNull(coord.stateFlow.value.settings.hostedServerId)
+            assertEquals(TgCloudHealthState.UNCONFIGURED, coord.stateFlow.value.settings.healthState)
+
+            coord.stop()
+        }
+
+    @Test
+    fun `checkHealth backfills pre-crash pulledSnapshot watermarks before entering OFFLINE_FALLBACK`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val harness = TestHarness(tempDir, dispatcher, backgroundScope)
+            harness.enableDefaultTelegramForwarding()
+            val coord = harness.coordinator
+            coord.start()
+            advanceUntilIdle()
+
+            assertTrue(coord.deployAndEnable(serverId = "vps-1", credentialUploadConsented = true).isSuccess)
+            advanceUntilIdle()
+
+            val preCrashPulled = TgCloudPulledSnapshot(
+                daemonRunning = false,
+                keepAliveModeLabel = "systemd",
+                scriptVersion = 2,
+                lastHeartbeatEpochMillis = 1_700_000_500_000L,
+                watermarks = TgCloudWatermarksSnapshot(
+                    lastNotifiedReplyId = 888L,
+                    seenOverseasOfferIds = setOf("224001"),
+                    seenActivityIds = setOf("ns_topic:9001"),
+                ),
+            )
+            harness.executionPort.nextHealthResult = Result.success(
+                TgCloudHealthCheckResult(
+                    reachable = true,
+                    daemonRunning = false,
+                    keepAliveModeLabel = "systemd",
+                    lastHeartbeatEpochMillis = 1_700_000_500_000L,
+                    pulledSnapshot = preCrashPulled,
+                    errorSummary = "远端进程已停止",
+                ),
+            )
+            val res = coord.checkHealthNow(force = true)
+            assertTrue(res.isSuccess)
+            assertEquals(TgCloudHealthState.OFFLINE_FALLBACK, coord.stateFlow.value.settings.healthState)
+            assertEquals(888L, harness.radarWatermarkStore.getWatermarks().lastNotifiedReplyId)
+            assertTrue("224001" in harness.overseasPrefsStore.getSeenOfferIds())
+            assertTrue("ns_topic:9001" in harness.activityPrefsStore.getSeenActivityIds())
+
+            coord.stop()
+        }
+
+    @Test
+    fun `config mutation during DEPLOYING is not swallowed and triggers follow-up push after deploy completes`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val harness = TestHarness(tempDir, dispatcher, backgroundScope)
+            harness.enableDefaultTelegramForwarding()
+            val gate = CompletableDeferred<Unit>()
+            harness.executionPort.deployGate = gate
+
+            val coord = harness.coordinator
+            coord.start()
+            advanceUntilIdle()
+
+            val deployDeferred = async {
+                coord.deployAndEnable(serverId = "vps-1", credentialUploadConsented = true)
+            }
+            // Wait until deploy is in-flight in DEPLOYING state
+            advanceTimeBy(100L)
+            assertEquals(TgCloudHealthState.DEPLOYING, coord.stateFlow.value.settings.healthState)
+
+            // Mutate keyword rules while DEPLOYING is held
+            harness.radarRepo.addKeywordRule(keyword = "MidDeployRule")
+            advanceTimeBy(3_000L)
+            assertEquals("Must not push while DEPLOYING", 0, harness.executionPort.pushedPayloads.size)
+
+            // Release deploy gate -> follow-up push must fire with the new rule!
+            gate.complete(Unit)
+            assertTrue(deployDeferred.await().isSuccess)
+            advanceTimeBy(3_500L)
+            advanceUntilIdle()
+
+            assertTrue(
+                "Expected follow-up pushConfigAndReload carrying MidDeployRule, got=${harness.executionPort.pushedPayloads.size}",
+                harness.executionPort.pushedPayloads.any { payload ->
+                    payload.keywordRules.any { it.keyword == "MidDeployRule" }
+                },
+            )
+            coord.stop()
+        }
+
     // ────────────────────────────────────────────────────────────────────────
     // Test Harness & Fakes
     // ────────────────────────────────────────────────────────────────────────
@@ -1082,11 +1203,13 @@ class TgCloudCoordinatorTest {
     private class FakeTgCloudExecutionPort : TgCloudExecutionPort {
         val deployedPayloads = mutableListOf<TgCloudSyncPayload>()
         val pushedPayloads = mutableListOf<TgCloudSyncPayload>()
+        val testPushPayloads = mutableListOf<TgCloudSyncPayload>()
         val migratedHosts = mutableListOf<Pair<String?, String>>()
         var checkHealthCalls: Int = 0
         var lastCheckAfterEpochMillis: Long = -1L
         var deployGate: CompletableDeferred<Unit>? = null
         var nextPushResult: Result<Unit> = Result.success(Unit)
+        var nextUninstallResult: Result<Unit> = Result.success(Unit)
         var nextHealthResult: Result<TgCloudHealthCheckResult> = Result.success(
             TgCloudHealthCheckResult(
                 reachable = true,
@@ -1133,8 +1256,10 @@ class TgCloudCoordinatorTest {
             return nextHealthResult
         }
 
-        override suspend fun sendRemoteTestPush(serverId: String, payload: TgCloudSyncPayload): Result<Unit> =
-            Result.success(Unit)
+        override suspend fun sendRemoteTestPush(serverId: String, payload: TgCloudSyncPayload): Result<Unit> {
+            testPushPayloads += payload
+            return Result.success(Unit)
+        }
 
         override suspend fun migrateHost(
             fromServerId: String?,
@@ -1153,7 +1278,7 @@ class TgCloudCoordinatorTest {
             )
         }
 
-        override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = nextUninstallResult
     }
 
     private class FakeSessionRepo : SessionRepository {

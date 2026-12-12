@@ -1,21 +1,11 @@
 package com.nodeseek.app.data.tgcloud.remote
 
 import androidx.compose.runtime.Immutable
-import com.nodeseek.app.domain.ssh.HostKeyVerificationResult
+import com.nodeseek.app.data.remote.RemoteHostSshExecutor
+import com.nodeseek.app.data.remote.RemoteOperationSession
 import com.nodeseek.app.domain.ssh.SshConnectionMode
-import com.nodeseek.app.domain.ssh.SshConnectionRequest
-import com.nodeseek.app.domain.ssh.SshHostKeyMismatchException
-import com.nodeseek.app.domain.ssh.SshJumpHostConnectionException
-import com.nodeseek.app.domain.ssh.SshJumpHostCycleException
-import com.nodeseek.app.domain.ssh.SshJumpHostResolver
-import com.nodeseek.app.domain.ssh.SshMultiplexedSession
 import com.nodeseek.app.domain.ssh.SshMultiplexedSessionTransport
-import com.nodeseek.app.domain.ssh.SshServerProfile
-import com.nodeseek.app.domain.ssh.SshSftpClient
-import com.nodeseek.app.domain.ssh.SshSftpErrorCode
-import com.nodeseek.app.domain.ssh.SshSftpException
 import com.nodeseek.app.domain.ssh.SshSftpTransport
-import com.nodeseek.app.domain.ssh.SshStreamEvent
 import com.nodeseek.app.domain.ssh.SshTransport
 import com.nodeseek.app.domain.ssh.SshVaultRepository
 import com.nodeseek.app.domain.tgcloud.TgCloudEnvProbe
@@ -27,26 +17,13 @@ import com.nodeseek.app.domain.tgcloud.TgCloudProbePanelPayload
 import com.nodeseek.app.domain.tgcloud.TgCloudRenewalTargetPayload
 import com.nodeseek.app.domain.tgcloud.TgCloudSeekMailOtpPayload
 import com.nodeseek.app.domain.tgcloud.TgCloudWatermarksSnapshot
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.io.EOFException
-import java.io.IOException
-import java.net.ConnectException
-import java.net.NoRouteToHostException
-import java.net.PortUnreachableException
-import java.net.SocketException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 
 @Immutable
 @Serializable
@@ -167,7 +144,7 @@ data class TgCloudRemoteModuleStateDto(
 @Immutable
 @Serializable
 data class TgCloudRemoteStateDto(
-    val scriptVersion: Int = 1,
+    val scriptVersion: Int = TgCloudDaemonScriptBuilder.CURRENT_SCRIPT_VERSION,
     val daemonPid: Long? = null,
     val startedAtEpochMillis: Long = 0L,
     val lastHeartbeatEpochMillis: Long = 0L,
@@ -184,6 +161,7 @@ data class TgCloudPullResult(
     val rawStateJson: String? = null,
     val events: List<TgCloudHitEvent> = emptyList(),
     val installedScriptVersion: Int? = null,
+    val serverNowEpochMillis: Long = 0L,
 )
 
 /**
@@ -225,9 +203,9 @@ interface TgCloudGateway {
 
 /**
  * Production [TgCloudGateway] implementation supporting both Direct SSH (multiplexed session + SFTP)
- * and Nezha v1 / Komari Probe Panel WebSocket Terminal (`PANEL_TERMINAL`) with automatic
- * port-22-blocked fallback to `PANEL_TERMINAL`, single pre-auth handshake retry, TOFU host-key
- * persistence, and atomic `0700`/`0600` GZIP+Base64 SHA-256 staging under `~/.anode/tg_monitor/`.
+ * and Nezha v1 / Komari Probe Panel WebSocket Terminal (`PANEL_TERMINAL`), backed by the shared
+ * [RemoteHostSshExecutor] (shared cross-module per-server lock, strict non-null exit enforcement,
+ * unique per-call temp filenames, secret-redacted diagnostics, and non-silent migration warnings).
  */
 class TgCloudSshManager(
     private val vaultRepository: SshVaultRepository,
@@ -243,6 +221,18 @@ class TgCloudSshManager(
     private val retryDelayMillis: Long = DEFAULT_HANDSHAKE_RETRY_DELAY_MILLIS,
 ) : TgCloudGateway {
 
+    private val executor = RemoteHostSshExecutor(
+        vaultRepository = vaultRepository,
+        sshTransport = sshTransport,
+        sftpTransport = sftpTransport,
+        panelTerminalTransport = panelTerminalTransport,
+        clockMillis = clockMillis,
+        commandTimeoutMillis = commandTimeoutMillis,
+        multiplexedTransport = multiplexedTransport,
+        maxHandshakeRetries = maxHandshakeRetries,
+        retryDelayMillis = retryDelayMillis,
+    )
+
     private val json = Json {
         encodeDefaults = true
         ignoreUnknownKeys = true
@@ -251,29 +241,9 @@ class TgCloudSshManager(
         prettyPrint = false
     }
 
-    private class AttemptHandshakeState {
-        @Volatile
-        var connectedOrExecuted: Boolean = false
-    }
-
-    private class AttemptExecutionException(
-        val causeError: Throwable,
-        val connectedOrExecuted: Boolean,
-    ) : RuntimeException(causeError.message, causeError)
-
-    private interface RemoteOperationSession {
-        val supportsSftp: Boolean
-        val transportLabel: String
-        suspend fun exec(command: String, timeoutMillis: Long): SshExecOutcome
-        suspend fun <T> withSftp(
-            timeoutMillis: Long,
-            block: suspend (SshSftpClient) -> T,
-        ): T
-    }
-
     override suspend fun probeEnvironment(serverId: String): Result<TgCloudEnvProbe> =
-        runGatewayCall {
-            withRemoteSession(serverId = serverId) { session ->
+        executor.runGatewayCall {
+            executor.withRemoteSession(serverId = serverId) { session ->
                 executeEnvironmentProbe(session)
             }
         }
@@ -282,8 +252,14 @@ class TgCloudSshManager(
         serverId: String,
         config: TgCloudRemoteConfigDto,
         initialStateJson: String?,
-    ): Result<TgCloudEnvProbe> = runGatewayCall {
-        withRemoteSession(serverId = serverId) { session ->
+    ): Result<TgCloudEnvProbe> = executor.runGatewayCall {
+        val secretTokens = collectConfigSecrets(config)
+        val opToken = uniqueOpToken()
+        val scriptTmpName = ".${TgCloudDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.$opToken.tmp"
+        val configTmpName = ".${TgCloudDaemonScriptBuilder.REMOTE_CONFIG_NAME}.$opToken.tmp"
+        val stateTmpName = ".${TgCloudDaemonScriptBuilder.REMOTE_STATE_NAME}.$opToken.tmp"
+
+        executor.withRemoteSession(serverId = serverId) { session ->
             val preProbe = executeEnvironmentProbe(session)
             if (!preProbe.python3Available) {
                 val verHint = preProbe.pythonVersion.takeIf { it.isNotBlank() }?.let { "（当前版本 $it）" }.orEmpty()
@@ -318,7 +294,7 @@ class TgCloudSshManager(
                 if (scriptBytes != null) {
                     add(
                         TgCloudDaemonScriptBuilder.StagedRemoteFile(
-                            fileName = ".${TgCloudDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
+                            fileName = scriptTmpName,
                             payloadBytes = scriptBytes,
                             modeOctal = "600",
                         ),
@@ -326,7 +302,7 @@ class TgCloudSshManager(
                 }
                 add(
                     TgCloudDaemonScriptBuilder.StagedRemoteFile(
-                        fileName = ".${TgCloudDaemonScriptBuilder.REMOTE_CONFIG_NAME}.tmp",
+                        fileName = configTmpName,
                         payloadBytes = configBytes,
                         modeOctal = "600",
                     ),
@@ -334,7 +310,7 @@ class TgCloudSshManager(
                 if (stateBytes != null) {
                     add(
                         TgCloudDaemonScriptBuilder.StagedRemoteFile(
-                            fileName = ".${TgCloudDaemonScriptBuilder.REMOTE_STATE_NAME}.tmp",
+                            fileName = stateTmpName,
                             payloadBytes = stateBytes,
                             modeOctal = "600",
                         ),
@@ -342,47 +318,70 @@ class TgCloudSshManager(
                 }
             }
 
+            val installScript = TgCloudDaemonScriptBuilder.buildInstallAndStartDaemonScript(
+                promoteScriptTmp = needsScriptUpload,
+                promoteConfigTmp = true,
+                promoteStateTmp = stateBytes != null,
+                scriptTmpName = scriptTmpName,
+                configTmpName = configTmpName,
+                stateTmpName = stateTmpName,
+            )
+
             val installExec = if (session.supportsSftp) {
-                stageRemoteFiles(session, filesToStage)
-                session.exec(
-                    command = TgCloudDaemonScriptBuilder.buildInstallAndStartDaemonScript(
-                        promoteScriptTmp = needsScriptUpload,
-                        promoteConfigTmp = true,
-                        promoteStateTmp = stateBytes != null,
-                    ),
-                    timeoutMillis = commandTimeoutMillis,
-                )
+                stageRemoteFiles(session, filesToStage, secretTokens)
+                try {
+                    session.exec(
+                        command = installScript,
+                        timeoutMillis = commandTimeoutMillis,
+                    )
+                } finally {
+                    cleanupSftpTempFilesBestEffort(
+                        session = session,
+                        fileNames = filesToStage.map { it.fileName },
+                    )
+                }
             } else {
+                val trapPaths = filesToStage.joinToString(" ") {
+                    """"${'$'}HOME/${TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/${it.fileName}""""
+                }
+                val cleanupTrap = """trap 'rm -f $trapPaths 2>/dev/null || true' EXIT HUP INT TERM"""
                 val stageScript = TgCloudDaemonScriptBuilder.buildStageFilesViaPythonScript(filesToStage)
-                val installScript = TgCloudDaemonScriptBuilder.buildInstallAndStartDaemonScript(
-                    promoteScriptTmp = needsScriptUpload,
-                    promoteConfigTmp = true,
-                    promoteStateTmp = stateBytes != null,
-                )
                 session.exec(
-                    command = "$stageScript\n$installScript",
+                    command = "$cleanupTrap\n$stageScript\n$installScript",
                     timeoutMillis = stageTimeoutMillis,
                 )
             }
 
             if (installExec.exitCode != 0) {
                 throw IllegalStateException(
-                    "部署或启动 Telegram 云端守护进程失败（exit=${installExec.exitCode}）：${installExec.cleanTail}",
+                    "部署或启动 Telegram 云端守护进程失败（exit=${installExec.exitCode}）：${installExec.cleanTailRedacted(secretTokens)}",
                 )
             }
 
-            TgCloudDaemonScriptBuilder.parseEnvironmentProbeOutput(
+            val postProbe = TgCloudDaemonScriptBuilder.parseEnvironmentProbeOutput(
                 rawOutput = installExec.output,
                 transportLabel = session.transportLabel,
             ) ?: executeEnvironmentProbe(session)
+
+            if (!postProbe.isDaemonRunning) {
+                throw IllegalStateException(
+                    "Telegram 云端守护进程部署后未能保持运行状态（keepAlive=${postProbe.keepAliveModeLabel.ifBlank { "未知" }}），请检查远端日志 ~/.anode/tg_monitor/daemon.log",
+                )
+            }
+            postProbe
         }
     }
 
     override suspend fun pushConfigAndReload(
         serverId: String,
         config: TgCloudRemoteConfigDto,
-    ): Result<Unit> = runGatewayCall {
-        withRemoteSession(serverId = serverId) { session ->
+    ): Result<Unit> = executor.runGatewayCall {
+        val secretTokens = collectConfigSecrets(config)
+        val opToken = uniqueOpToken()
+        val scriptTmpName = ".${TgCloudDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.$opToken.tmp"
+        val configTmpName = ".${TgCloudDaemonScriptBuilder.REMOTE_CONFIG_NAME}.$opToken.tmp"
+
+        executor.withRemoteSession(serverId = serverId) { session ->
             val prepResult = session.exec(
                 command = TgCloudDaemonScriptBuilder.buildPrepareDirectoryScript(),
                 timeoutMillis = commandTimeoutMillis,
@@ -394,7 +393,8 @@ class TgCloudSshManager(
             }
 
             val detectedVersion = TgCloudDaemonScriptBuilder.parsePrepareScriptVersion(prepResult.output)
-            val needsScriptUpgrade = detectedVersion != null &&
+            // Missing script (detectedVersion == null) OR outdated version both trigger re-upload.
+            val needsScriptUpgrade =
                 detectedVersion != TgCloudDaemonScriptBuilder.CURRENT_SCRIPT_VERSION
 
             val configBytes = json.encodeToString(config).toByteArray(StandardCharsets.UTF_8)
@@ -407,7 +407,7 @@ class TgCloudSshManager(
                 if (scriptBytes != null) {
                     add(
                         TgCloudDaemonScriptBuilder.StagedRemoteFile(
-                            fileName = ".${TgCloudDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
+                            fileName = scriptTmpName,
                             payloadBytes = scriptBytes,
                             modeOctal = "600",
                         ),
@@ -415,38 +415,50 @@ class TgCloudSshManager(
                 }
                 add(
                     TgCloudDaemonScriptBuilder.StagedRemoteFile(
-                        fileName = ".${TgCloudDaemonScriptBuilder.REMOTE_CONFIG_NAME}.tmp",
+                        fileName = configTmpName,
                         payloadBytes = configBytes,
                         modeOctal = "600",
                     ),
                 )
             }
 
+            val promoteScript = TgCloudDaemonScriptBuilder.buildPromoteConfigAndReloadScript(
+                promoteScriptTmp = needsScriptUpgrade,
+                scriptTmpName = scriptTmpName,
+                configTmpName = configTmpName,
+            )
+
             if (session.supportsSftp) {
-                stageRemoteFiles(session, filesToStage)
-                val reloadResult = session.exec(
-                    command = TgCloudDaemonScriptBuilder.buildPromoteConfigAndReloadScript(
-                        promoteScriptTmp = needsScriptUpgrade,
-                    ),
-                    timeoutMillis = commandTimeoutMillis,
-                )
+                stageRemoteFiles(session, filesToStage, secretTokens)
+                val reloadResult = try {
+                    session.exec(
+                        command = promoteScript,
+                        timeoutMillis = commandTimeoutMillis,
+                    )
+                } finally {
+                    cleanupSftpTempFilesBestEffort(
+                        session = session,
+                        fileNames = filesToStage.map { it.fileName },
+                    )
+                }
                 if (reloadResult.exitCode != 0) {
                     throw IllegalStateException(
-                        "热更远端配置失败（exit=${reloadResult.exitCode}）：${reloadResult.cleanTail}",
+                        "热更远端配置失败（exit=${reloadResult.exitCode}）：${reloadResult.cleanTailRedacted(secretTokens)}",
                     )
                 }
             } else {
+                val trapPaths = filesToStage.joinToString(" ") {
+                    """"${'$'}HOME/${TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/${it.fileName}""""
+                }
+                val cleanupTrap = """trap 'rm -f $trapPaths 2>/dev/null || true' EXIT HUP INT TERM"""
                 val stageScript = TgCloudDaemonScriptBuilder.buildStageFilesViaPythonScript(filesToStage)
-                val promoteScript = TgCloudDaemonScriptBuilder.buildPromoteConfigAndReloadScript(
-                    promoteScriptTmp = needsScriptUpgrade,
-                )
                 val combinedResult = session.exec(
-                    command = "$stageScript\n$promoteScript",
+                    command = "$cleanupTrap\n$stageScript\n$promoteScript",
                     timeoutMillis = stageTimeoutMillis,
                 )
                 if (combinedResult.exitCode != 0) {
                     throw IllegalStateException(
-                        "热更远端配置失败（exit=${combinedResult.exitCode}）：${combinedResult.cleanTail}",
+                        "热更远端配置失败（exit=${combinedResult.exitCode}）：${combinedResult.cleanTailRedacted(secretTokens)}",
                     )
                 }
             }
@@ -456,8 +468,8 @@ class TgCloudSshManager(
     override suspend fun pullStateAndEvents(
         serverId: String,
         afterEpochMillis: Long,
-    ): Result<TgCloudPullResult> = runGatewayCall {
-        withRemoteSession(serverId = serverId) { session ->
+    ): Result<TgCloudPullResult> = executor.runGatewayCall {
+        executor.withRemoteSession(serverId = serverId) { session ->
             val useSftp = session.supportsSftp
             val statusExec = session.exec(
                 command = TgCloudDaemonScriptBuilder.buildPullStatusScript(
@@ -478,14 +490,14 @@ class TgCloudSshManager(
             if (useSftp) {
                 session.withSftp(timeoutMillis = commandTimeoutMillis) { client ->
                     val remoteDir = resolveRemoteTgMonitorDir(client.homeDirectory)
-                    rawStateText = readOptionalRemoteText(
+                    rawStateText = executor.readOptionalRemoteText(
                         client = client,
                         remotePath = "$remoteDir/${TgCloudDaemonScriptBuilder.REMOTE_STATE_NAME}",
                         tailIfLarger = false,
                     )
                     parsedState = decodeOptionalState(rawStateText)
 
-                    val eventsText = readOptionalRemoteText(
+                    val eventsText = executor.readOptionalRemoteText(
                         client = client,
                         remotePath = "$remoteDir/${TgCloudDaemonScriptBuilder.REMOTE_EVENTS_NAME}",
                         tailIfLarger = true,
@@ -515,6 +527,7 @@ class TgCloudSshManager(
                 rawStateJson = rawStateText,
                 events = parsedEvents,
                 installedScriptVersion = pullStatus.installedScriptVersion,
+                serverNowEpochMillis = pullStatus.serverNowEpochMillis,
             )
         }
     }
@@ -522,28 +535,18 @@ class TgCloudSshManager(
     override suspend fun sendRemoteTestPush(
         serverId: String,
         config: TgCloudRemoteConfigDto,
-    ): Result<Unit> = runGatewayCall {
+    ): Result<Unit> = executor.runGatewayCall {
         if (!config.pushChannels.hasAnyConfiguredChannel) {
             throw IllegalArgumentException("请先启用并配置至少一个推送通道（Telegram / Bark / Webhook）")
         }
 
-        val scriptBytes = TgCloudDaemonScriptBuilder.buildPythonDaemonScript()
-            .toByteArray(StandardCharsets.UTF_8)
+        val secretTokens = collectConfigSecrets(config)
+        val opToken = uniqueOpToken()
+        val testScriptTmpName = ".${TgCloudDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.testpush.$opToken.tmp"
+        val testConfigName = ".test_push_config.$opToken.json"
         val testConfigBytes = json.encodeToString(config).toByteArray(StandardCharsets.UTF_8)
-        val filesToStage = listOf(
-            TgCloudDaemonScriptBuilder.StagedRemoteFile(
-                fileName = ".${TgCloudDaemonScriptBuilder.REMOTE_SCRIPT_NAME}.tmp",
-                payloadBytes = scriptBytes,
-                modeOctal = "600",
-            ),
-            TgCloudDaemonScriptBuilder.StagedRemoteFile(
-                fileName = TgCloudDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME,
-                payloadBytes = testConfigBytes,
-                modeOctal = "600",
-            ),
-        )
 
-        withRemoteSession(serverId = serverId) { session ->
+        executor.withRemoteSession(serverId = serverId) { session ->
             val exec = if (session.supportsSftp) {
                 val prepResult = session.exec(
                     command = TgCloudDaemonScriptBuilder.buildPrepareDirectoryScript(),
@@ -554,33 +557,70 @@ class TgCloudSshManager(
                         "初始化远端测试环境失败（exit=${prepResult.exitCode}）：${prepResult.cleanTail}",
                     )
                 }
-                stageRemoteFiles(session, filesToStage)
+                val detectedVersion = TgCloudDaemonScriptBuilder.parsePrepareScriptVersion(prepResult.output)
+                val needsScriptUpload =
+                    detectedVersion != TgCloudDaemonScriptBuilder.CURRENT_SCRIPT_VERSION
+                val filesToStage = buildList {
+                    if (needsScriptUpload) {
+                        add(
+                            TgCloudDaemonScriptBuilder.StagedRemoteFile(
+                                fileName = testScriptTmpName,
+                                payloadBytes = TgCloudDaemonScriptBuilder.buildPythonDaemonScript()
+                                    .toByteArray(StandardCharsets.UTF_8),
+                                modeOctal = "600",
+                            ),
+                        )
+                    }
+                    add(
+                        TgCloudDaemonScriptBuilder.StagedRemoteFile(
+                            fileName = testConfigName,
+                            payloadBytes = testConfigBytes,
+                            modeOctal = "600",
+                        ),
+                    )
+                }
+                stageRemoteFiles(session, filesToStage, secretTokens)
                 try {
                     session.exec(
                         command = TgCloudDaemonScriptBuilder.buildTestPushCommand(
-                            promoteScriptTmp = true,
+                            promoteScriptTmp = needsScriptUpload,
                             useTempConfig = true,
+                            stagedScriptTmpName = testScriptTmpName,
+                            testConfigName = testConfigName,
                         ),
                         timeoutMillis = commandTimeoutMillis,
                     )
                 } finally {
-                    withContext(NonCancellable) {
-                        runCatching {
-                            session.withSftp(timeoutMillis = commandTimeoutMillis) { client ->
-                                val remoteTestPath =
-                                    "${resolveRemoteTgMonitorDir(client.homeDirectory)}/${TgCloudDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME}"
-                                client.delete(remoteTestPath, isDirectory = false)
-                            }
-                        }
-                    }
+                    cleanupSftpTempFilesBestEffort(
+                        session = session,
+                        fileNames = buildList {
+                            add(testConfigName)
+                            if (needsScriptUpload) add(testScriptTmpName)
+                        },
+                    )
                 }
             } else {
+                val filesToStage = listOf(
+                    TgCloudDaemonScriptBuilder.StagedRemoteFile(
+                        fileName = testScriptTmpName,
+                        payloadBytes = TgCloudDaemonScriptBuilder.buildPythonDaemonScript()
+                            .toByteArray(StandardCharsets.UTF_8),
+                        modeOctal = "600",
+                    ),
+                    TgCloudDaemonScriptBuilder.StagedRemoteFile(
+                        fileName = testConfigName,
+                        payloadBytes = testConfigBytes,
+                        modeOctal = "600",
+                    ),
+                )
                 val cleanupTrap =
-                    """trap 'rm -f "${'$'}HOME/${TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/${TgCloudDaemonScriptBuilder.REMOTE_TEST_CONFIG_NAME}" 2>/dev/null || true' EXIT HUP INT TERM"""
+                    """trap 'rm -f "${'$'}HOME/${TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/$testConfigName" "${'$'}HOME/${TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL}/$testScriptTmpName" 2>/dev/null || true' EXIT HUP INT TERM"""
                 val stageScript = TgCloudDaemonScriptBuilder.buildStageFilesViaPythonScript(filesToStage)
                 val testPushScript = TgCloudDaemonScriptBuilder.buildTestPushCommand(
                     promoteScriptTmp = true,
                     useTempConfig = true,
+                    stagedScriptTmpName = testScriptTmpName,
+                    testConfigName = testConfigName,
                 )
                 session.exec(
                     command = "$cleanupTrap\n$stageScript\nset +e\n$testPushScript",
@@ -589,9 +629,11 @@ class TgCloudSshManager(
             }
 
             val parsed = TgCloudDaemonScriptBuilder.parseTestPushOutput(exec.output)
-            if (exec.exitCode != 0 || parsed?.first == false) {
-                val detail = parsed?.second?.takeIf { it.isNotBlank() } ?: exec.cleanTail
-                throw IllegalStateException("远端测试推送失败：$detail")
+            if (exec.exitCode != 0 || parsed == null || !parsed.first) {
+                val rawDetail = parsed?.second?.takeIf { it.isNotBlank() }
+                    ?: exec.cleanTailRedacted(secretTokens).takeIf { it != "无输出" }
+                    ?: "远端未返回测试推送结果标记"
+                throw IllegalStateException("远端测试推送失败：${redactSecrets(rawDetail, config)}")
             }
         }
     }
@@ -627,14 +669,27 @@ class TgCloudSshManager(
             return deployResult
         }
 
+        val deployedProbe = deployResult.getOrThrow()
         if (cleanFromId != null) {
-            uninstallAndWipe(cleanFromId)
+            val wipeResult = uninstallAndWipe(cleanFromId)
+            if (wipeResult.isFailure) {
+                val wipeErr = redactSecrets(
+                    wipeResult.exceptionOrNull()?.message?.trim().orEmpty()
+                        .ifBlank { "无法连接或清理旧托管主机" },
+                    config,
+                )
+                return Result.success(
+                    deployedProbe.copy(
+                        warningSummary = "新主机已部署运行，但旧主机清理失败（请手动停用旧主机守护进程以防双活）：$wipeErr",
+                    ),
+                )
+            }
         }
-        return deployResult
+        return Result.success(deployedProbe)
     }
 
-    override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = runGatewayCall {
-        withRemoteSession(serverId = serverId) { session ->
+    override suspend fun uninstallAndWipe(serverId: String): Result<Unit> = executor.runGatewayCall {
+        executor.withRemoteSession(serverId = serverId) { session ->
             val exec = session.exec(
                 command = TgCloudDaemonScriptBuilder.buildUninstallAndWipeScript(),
                 timeoutMillis = commandTimeoutMillis,
@@ -645,222 +700,6 @@ class TgCloudSshManager(
                 )
             }
         }
-    }
-
-    private suspend fun <T> withRemoteSession(
-        serverId: String,
-        block: suspend (RemoteOperationSession) -> T,
-    ): T {
-        val (profile, primaryRequest) = resolveRemoteTarget(serverId)
-        return try {
-            runWithHandshakeRetry(
-                profile = profile,
-                request = primaryRequest,
-                block = block,
-            )
-        } catch (attemptEx: AttemptExecutionException) {
-            val primaryError = attemptEx.causeError
-            val canFallbackToPanel = primaryRequest.connectionMode == SshConnectionMode.DIRECT_SSH &&
-                !attemptEx.connectedOrExecuted &&
-                profile.canDirectSsh &&
-                profile.supportsPanelTerminalProtocol &&
-                panelTerminalTransport != null &&
-                isDirectSshFallbackEligible(primaryError)
-
-            if (canFallbackToPanel) {
-                val panelRequest = SshJumpHostResolver.buildConnectionRequest(
-                    vaultRepository = vaultRepository,
-                    server = profile,
-                    connectionModeOverride = SshConnectionMode.PANEL_TERMINAL,
-                )
-                try {
-                    return runWithHandshakeRetry(
-                        profile = profile,
-                        request = panelRequest,
-                        block = block,
-                    )
-                } catch (fallbackAttemptEx: AttemptExecutionException) {
-                    val fallbackError = fallbackAttemptEx.causeError
-                    if (fallbackError is CancellationException && fallbackError !is TimeoutCancellationException) {
-                        throw fallbackError
-                    }
-                    if (fallbackError is TimeoutCancellationException) {
-                        currentCoroutineContext().ensureActive()
-                    }
-                    val translatedDirect = translateFriendlySshError(
-                        throwable = primaryError,
-                        connectionMode = SshConnectionMode.DIRECT_SSH,
-                    )
-                    val translatedFallback = translateFriendlySshError(
-                        throwable = fallbackError,
-                        connectionMode = SshConnectionMode.PANEL_TERMINAL,
-                    )
-                    val directMsg = translatedDirect.message?.trim().orEmpty()
-                    val fallbackMsg = translatedFallback.message?.trim().orEmpty()
-                    throw IOException(
-                        "$directMsg；自动切换「探针终端」回退仍失败：$fallbackMsg",
-                        fallbackError,
-                    )
-                }
-            }
-            throw translateFriendlySshError(
-                throwable = primaryError,
-                connectionMode = primaryRequest.connectionMode,
-            )
-        }
-    }
-
-    private suspend fun <T> runWithHandshakeRetry(
-        profile: SshServerProfile,
-        request: SshConnectionRequest,
-        block: suspend (RemoteOperationSession) -> T,
-    ): T {
-        val retries = maxHandshakeRetries.coerceAtLeast(0)
-        var attempt = 0
-        while (true) {
-            val handshakeState = AttemptHandshakeState()
-            try {
-                return executeSingleAttempt(
-                    profile = profile,
-                    request = request,
-                    handshakeState = handshakeState,
-                    block = block,
-                )
-            } catch (t: Throwable) {
-                if (t is CancellationException && t !is TimeoutCancellationException) {
-                    throw t
-                }
-                if (t is TimeoutCancellationException) {
-                    currentCoroutineContext().ensureActive()
-                }
-                val canRetry = !handshakeState.connectedOrExecuted &&
-                    attempt < retries &&
-                    isTransientHandshakeFailure(t)
-                if (canRetry) {
-                    attempt++
-                    if (retryDelayMillis > 0L) {
-                        delay(retryDelayMillis)
-                    }
-                    continue
-                }
-                throw AttemptExecutionException(
-                    causeError = t,
-                    connectedOrExecuted = handshakeState.connectedOrExecuted,
-                )
-            }
-        }
-    }
-
-    private suspend fun <T> executeSingleAttempt(
-        profile: SshServerProfile,
-        request: SshConnectionRequest,
-        handshakeState: AttemptHandshakeState,
-        block: suspend (RemoteOperationSession) -> T,
-    ): T {
-        val isPanelTerminal = request.connectionMode == SshConnectionMode.PANEL_TERMINAL
-        if (isPanelTerminal && panelTerminalTransport == null) {
-            throw IllegalStateException(
-                "当前主机「${profile.displayName}」使用探针终端免密连接，但探针终端传输通道尚未就绪，请检查探针面板配置或为该主机补充直连 SSH 凭据",
-            )
-        }
-
-        val muxTransport = if (!isPanelTerminal) multiplexedTransport else null
-        if (muxTransport != null) {
-            val observedKeys = ArrayList<Pair<HostKeyVerificationResult, String?>>()
-            val session = withTimeout(commandTimeoutMillis) {
-                muxTransport.openMultiplexedSession(request = request) { verification, checkedServerId ->
-                    observedKeys += verification to checkedServerId
-                }
-            }
-            handshakeState.connectedOrExecuted = true
-            try {
-                for ((verification, checkedServerId) in observedKeys) {
-                    persistObservedHostKey(
-                        verification = verification,
-                        serverId = checkedServerId ?: profile.id,
-                    )
-                }
-                vaultRepository.markServerConnected(profile.id, clockMillis())
-                return block(MultiplexedRemoteOperationSession(session))
-            } finally {
-                runCatching { session.close() }
-            }
-        }
-
-        val legacySession = LegacyRemoteOperationSession(
-            profile = profile,
-            request = request,
-            handshakeState = handshakeState,
-        )
-        return block(legacySession)
-    }
-
-    private inner class MultiplexedRemoteOperationSession(
-        private val multiplexedSession: SshMultiplexedSession,
-    ) : RemoteOperationSession {
-
-        override val supportsSftp: Boolean = true
-        override val transportLabel: String = SshConnectionMode.DIRECT_SSH.label
-
-        override suspend fun exec(command: String, timeoutMillis: Long): SshExecOutcome =
-            withTimeout(timeoutMillis) {
-                val out = StringBuilder(2048)
-                var exitCode: Int? = null
-                multiplexedSession.executeCommand(command = command).collect { event ->
-                    when (event) {
-                        is SshStreamEvent.HostKeyObserved,
-                        SshStreamEvent.Connected,
-                        -> Unit
-                        is SshStreamEvent.OutputChunk -> appendTailBounded(out, event.rawText)
-                        is SshStreamEvent.Completed -> exitCode = event.exitCode
-                    }
-                }
-                val resolvedExitCode = exitCode
-                    ?: throw IOException("SSH 复用命令通道意外断开，未收到退出状态")
-                SshExecOutcome(
-                    output = out.toString(),
-                    exitCode = resolvedExitCode,
-                )
-            }
-
-        override suspend fun <T> withSftp(
-            timeoutMillis: Long,
-            block: suspend (SshSftpClient) -> T,
-        ): T = withTimeout(timeoutMillis) {
-            multiplexedSession.withSftpClient(block)
-        }
-    }
-
-    private inner class LegacyRemoteOperationSession(
-        private val profile: SshServerProfile,
-        private val request: SshConnectionRequest,
-        private val handshakeState: AttemptHandshakeState,
-    ) : RemoteOperationSession {
-
-        override val supportsSftp: Boolean =
-            request.connectionMode == SshConnectionMode.DIRECT_SSH && sftpTransport != null
-
-        override val transportLabel: String = request.connectionMode.label
-
-        override suspend fun exec(command: String, timeoutMillis: Long): SshExecOutcome =
-            execCommandLegacy(
-                profile = profile,
-                request = request,
-                command = command,
-                timeoutMillis = timeoutMillis,
-                handshakeState = handshakeState,
-            )
-
-        override suspend fun <T> withSftp(
-            timeoutMillis: Long,
-            block: suspend (SshSftpClient) -> T,
-        ): T = withSftpClientLegacy(
-            profile = profile,
-            request = request,
-            timeoutMillis = timeoutMillis,
-            handshakeState = handshakeState,
-            block = block,
-        )
     }
 
     private suspend fun executeEnvironmentProbe(
@@ -881,34 +720,10 @@ class TgCloudSshManager(
         ) ?: throw IllegalStateException("无法解析远端 VPS 环境探测结果：${exec.cleanTail}")
     }
 
-    private suspend fun resolveRemoteTarget(
-        serverId: String,
-    ): Pair<SshServerProfile, SshConnectionRequest> {
-        val cleanId = serverId.trim()
-        require(cleanId.isNotEmpty()) { "服务器 ID 不能为空" }
-        vaultRepository.ensureLoaded()
-        val profile = vaultRepository.serversFlow.value.firstOrNull { it.id == cleanId }
-            ?: throw IllegalArgumentException("主机保险库中未找到指定的 VPS（ID: $cleanId）")
-        if (!profile.canRemoteExecute) {
-            val detail = if (profile.isProbeSynced) {
-                "主机「${profile.displayName}」的探针协议不支持免密终端，且缺少直连 SSH 地址或密码/私钥凭据，请先在轻量 SSH 保险库中补全"
-            } else {
-                "主机「${profile.displayName}」缺少直连 SSH 地址或密码/私钥凭据，请先在轻量 SSH 保险库中补全"
-            }
-            throw IllegalStateException(detail)
-        }
-        val mode = profile.resolvedRemoteExecutionMode
-        val request = SshJumpHostResolver.buildConnectionRequest(
-            vaultRepository = vaultRepository,
-            server = profile,
-            connectionModeOverride = mode,
-        )
-        return profile to request
-    }
-
     private suspend fun stageRemoteFiles(
         session: RemoteOperationSession,
         files: List<TgCloudDaemonScriptBuilder.StagedRemoteFile>,
+        secretTokens: List<String> = emptyList(),
     ) {
         if (files.isEmpty()) return
         if (session.supportsSftp) {
@@ -930,8 +745,27 @@ class TgCloudSshManager(
             )
             if (stageResult.exitCode != 0) {
                 throw IllegalStateException(
-                    "通过终端安全写入远端文件失败（exit=${stageResult.exitCode}）：${stageResult.cleanTail}",
+                    "通过终端安全写入远端文件失败（exit=${stageResult.exitCode}）：${stageResult.cleanTailRedacted(secretTokens)}",
                 )
+            }
+        }
+    }
+
+    private suspend fun cleanupSftpTempFilesBestEffort(
+        session: RemoteOperationSession,
+        fileNames: List<String>,
+    ) {
+        if (fileNames.isEmpty() || !session.supportsSftp) return
+        withContext(NonCancellable) {
+            runCatching {
+                session.withSftp(timeoutMillis = CLEANUP_SFTP_TIMEOUT_MILLIS) { client ->
+                    val remoteDir = resolveRemoteTgMonitorDir(client.homeDirectory)
+                    fileNames.forEach { name ->
+                        runCatching {
+                            client.delete("$remoteDir/$name", isDirectory = false)
+                        }
+                    }
+                }
             }
         }
     }
@@ -962,385 +796,67 @@ class TgCloudSshManager(
             .toList()
     }
 
-    private suspend fun execCommandLegacy(
-        profile: SshServerProfile,
-        request: SshConnectionRequest,
-        command: String,
-        timeoutMillis: Long,
-        handshakeState: AttemptHandshakeState,
-    ): SshExecOutcome {
-        val isPanelTerminal = request.connectionMode == SshConnectionMode.PANEL_TERMINAL
-        val transport = if (isPanelTerminal) {
-            panelTerminalTransport
-                ?: throw IllegalStateException(
-                    "当前主机「${profile.displayName}」使用探针终端免密连接，但探针终端传输通道尚未就绪",
-                )
-        } else {
-            sshTransport
-        }
-        return withTimeout(timeoutMillis) {
-            val out = StringBuilder(2048)
-            var exitCode: Int? = null
-            var connectedRecorded = false
-
-            transport.execute(request = request, command = command).collect { event ->
-                when (event) {
-                    is SshStreamEvent.HostKeyObserved -> {
-                        if (!isPanelTerminal) {
-                            persistObservedHostKey(
-                                verification = event.verification,
-                                serverId = event.serverId ?: profile.id,
-                            )
-                        }
-                    }
-                    SshStreamEvent.Connected -> {
-                        handshakeState.connectedOrExecuted = true
-                        if (!connectedRecorded) {
-                            connectedRecorded = true
-                            vaultRepository.markServerConnected(profile.id, clockMillis())
-                        }
-                    }
-                    is SshStreamEvent.OutputChunk -> {
-                        handshakeState.connectedOrExecuted = true
-                        appendTailBounded(out, event.rawText)
-                    }
-                    is SshStreamEvent.Completed -> {
-                        handshakeState.connectedOrExecuted = true
-                        exitCode = event.exitCode
-                    }
-                }
-            }
-
-            SshExecOutcome(
-                output = out.toString(),
-                exitCode = exitCode ?: 0,
-            )
-        }
-    }
-
-    private suspend fun <T> withSftpClientLegacy(
-        profile: SshServerProfile,
-        request: SshConnectionRequest,
-        timeoutMillis: Long,
-        handshakeState: AttemptHandshakeState,
-        block: suspend (SshSftpClient) -> T,
-    ): T {
-        val transport = sftpTransport
-            ?: throw IllegalStateException("当前 SSH 传输层不支持 SFTP 文件同步")
-        val observedKeys = ArrayList<Pair<HostKeyVerificationResult, String?>>()
-        val client = withTimeout(timeoutMillis) {
-            transport.openSftpSession(request = request) { verification, checkedServerId ->
-                observedKeys += verification to checkedServerId
-            }
-        }
-        handshakeState.connectedOrExecuted = true
-        try {
-            for ((verification, checkedServerId) in observedKeys) {
-                persistObservedHostKey(
-                    verification = verification,
-                    serverId = checkedServerId ?: profile.id,
-                )
-            }
-            vaultRepository.markServerConnected(profile.id, clockMillis())
-            return withTimeout(timeoutMillis) {
-                block(client)
-            }
-        } finally {
-            runCatching { client.close() }
-        }
-    }
-
-    private suspend fun persistObservedHostKey(
-        verification: HostKeyVerificationResult,
-        serverId: String,
-    ) {
-        when (verification) {
-            is HostKeyVerificationResult.FirstUseTrust,
-            is HostKeyVerificationResult.KeyChangedWarning,
-            -> vaultRepository.updateHostKeyFingerprint(
-                serverId = serverId,
-                fingerprintSha256 = verification.hostKey.fingerprintSha256,
-                algorithm = verification.hostKey.algorithm,
-            )
-            is HostKeyVerificationResult.Trusted -> Unit
-        }
-    }
-
-    private suspend fun readOptionalRemoteText(
-        client: SshSftpClient,
-        remotePath: String,
-        tailIfLarger: Boolean,
-    ): String? {
-        return try {
-            client.readTextPreview(
-                remotePath = remotePath,
-                maxBytes = MAX_REMOTE_STATE_BYTES,
-                tailIfLarger = tailIfLarger,
-            ).text
-        } catch (sftpEx: SshSftpException) {
-            if (sftpEx.code == SshSftpErrorCode.NOT_FOUND) {
-                null
-            } else {
-                throw sftpEx
-            }
-        }
-    }
-
-    private suspend inline fun <T> runGatewayCall(crossinline block: suspend () -> T): Result<T> {
-        return try {
-            Result.success(block())
-        } catch (tce: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Result.failure(translateFriendlySshError(tce))
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
-
-    private data class SshExecOutcome(
-        val output: String,
-        val exitCode: Int,
-    ) {
-        val cleanTail: String
-            get() = TgCloudDaemonScriptBuilder.stripAnsi(output)
-                .replace("\r\n", "\n")
-                .trim()
-                .takeLast(280)
-                .ifBlank { "无输出" }
-    }
+    private fun uniqueOpToken(): String =
+        UUID.randomUUID().toString().replace("-", "").take(12)
 
     companion object {
-        const val DEFAULT_COMMAND_TIMEOUT_MILLIS: Long = 35_000L
+        const val DEFAULT_COMMAND_TIMEOUT_MILLIS: Long = RemoteHostSshExecutor.DEFAULT_COMMAND_TIMEOUT_MILLIS
         const val DEFAULT_STAGE_TIMEOUT_MILLIS: Long = 90_000L
-        const val DEFAULT_MAX_HANDSHAKE_RETRIES: Int = 1
-        const val DEFAULT_HANDSHAKE_RETRY_DELAY_MILLIS: Long = 1_200L
-        private const val MAX_REMOTE_STATE_BYTES: Long = 1024L * 1024L
-        internal const val MAX_CAPTURED_OUTPUT_CHARS: Int = 3 * 1024 * 1024
-        private val CJK_CHAR_REGEX = Regex("""[\u4E00-\u9FFF]""")
+        private const val CLEANUP_SFTP_TIMEOUT_MILLIS: Long = 10_000L
+        const val DEFAULT_MAX_HANDSHAKE_RETRIES: Int = RemoteHostSshExecutor.DEFAULT_MAX_HANDSHAKE_RETRIES
+        const val DEFAULT_HANDSHAKE_RETRY_DELAY_MILLIS: Long = RemoteHostSshExecutor.DEFAULT_HANDSHAKE_RETRY_DELAY_MILLIS
+        internal const val MAX_CAPTURED_OUTPUT_CHARS: Int = RemoteHostSshExecutor.MAX_CAPTURED_OUTPUT_CHARS
 
-        private fun collectCauseChain(root: Throwable): List<Throwable> {
-            val result = ArrayList<Throwable>(4)
-            val seen = HashSet<Throwable>(4)
-            var current: Throwable? = root
-            var depth = 0
-            while (current != null && depth < 8 && seen.add(current)) {
-                result.add(current)
-                current = current.cause
-                depth++
-            }
-            return result
-        }
-
-        private fun isNonRetryableSecurityOrAuthError(throwable: Throwable): Boolean {
-            val chain = collectCauseChain(throwable)
-            if (chain.any {
-                    it is SshHostKeyMismatchException ||
-                        it is SshJumpHostCycleException ||
-                        it is IllegalArgumentException ||
-                        it is UnsupportedOperationException
+        internal fun collectConfigSecrets(config: TgCloudRemoteConfigDto?): List<String> {
+            if (config == null) return emptyList()
+            return buildList {
+                config.pushChannels.telegram.botToken.trim().takeIf { it.length >= 4 }?.let(::add)
+                config.pushChannels.bark.deviceKey.trim().takeIf { it.length >= 4 }?.let(::add)
+                config.pushChannels.webhook.secretValue.trim().takeIf { it.length >= 4 }?.let(::add)
+                config.pushChannels.webhook.customHeaders.values.forEach { v ->
+                    v.trim().takeIf { it.length >= 4 }?.let(::add)
                 }
-            ) {
-                return true
-            }
-            if (throwable is CancellationException && throwable !is TimeoutCancellationException) {
-                return true
-            }
-            val combined = chain.mapNotNull { it.message }.joinToString(" | ")
-            return combined.contains("Auth fail", ignoreCase = true) ||
-                combined.contains("Auth cancel", ignoreCase = true) ||
-                combined.contains("USERAUTH fail", ignoreCase = true) ||
-                combined.contains("authentication fail", ignoreCase = true) ||
-                combined.contains("invalid privatekey", ignoreCase = true) ||
-                combined.contains("SSH 认证失败") ||
-                combined.contains("SSH 登录认证失败")
-        }
-
-        internal fun isTransientHandshakeFailure(throwable: Throwable): Boolean {
-            if (throwable is CancellationException) return false
-            if (isNonRetryableSecurityOrAuthError(throwable)) return false
-            val chain = collectCauseChain(throwable)
-            if (chain.any { it is SocketTimeoutException || it is EOFException }) {
-                return true
-            }
-            val combined = chain.mapNotNull { it.message }.joinToString(" | ")
-            return combined.contains("Read timed out", ignoreCase = true) ||
-                combined.contains("connect timed out", ignoreCase = true) ||
-                combined.contains("connection is closed by foreign host", ignoreCase = true) ||
-                combined.contains("Connection reset", ignoreCase = true) ||
-                combined.contains("ECONNRESET", ignoreCase = true) ||
-                combined.contains("Broken pipe", ignoreCase = true) ||
-                combined.contains("connection abort", ignoreCase = true) ||
-                combined.contains("ECONNABORTED", ignoreCase = true) ||
-                combined.contains("EOFException", ignoreCase = true) ||
-                combined.contains("End of IO Stream Read", ignoreCase = true) ||
-                (combined.contains("Session.connect", ignoreCase = true) &&
-                    (combined.contains("timed out", ignoreCase = true) ||
-                        combined.contains("timeout", ignoreCase = true) ||
-                        combined.contains("closed", ignoreCase = true) ||
-                        combined.contains("reset", ignoreCase = true)))
-        }
-
-        internal fun isDirectSshFallbackEligible(throwable: Throwable): Boolean {
-            if (throwable is CancellationException && throwable !is TimeoutCancellationException) {
-                return false
-            }
-            if (isNonRetryableSecurityOrAuthError(throwable)) return false
-            if (throwable is TimeoutCancellationException) return true
-            if (isTransientHandshakeFailure(throwable)) return true
-
-            val chain = collectCauseChain(throwable)
-            if (chain.any {
-                    it is ConnectException ||
-                        it is NoRouteToHostException ||
-                        it is PortUnreachableException ||
-                        it is SocketException
+                addAll(RemoteHostSshExecutor.extractProxyCredentialTokens(config.outboundProxyUrl))
+                addAll(RemoteHostSshExecutor.extractCookieValueTokens(config.nodeSeekAuth.cookieHeader))
+                config.nodeSeekAuth.cookies.values.forEach { v ->
+                    v.trim().takeIf { it.length >= 4 }?.let(::add)
                 }
-            ) {
-                return true
+                config.seekMailOtpConfig.apiKey.trim().takeIf { it.length >= 4 }?.let(::add)
+                config.probePanels.forEach { panel ->
+                    panel.apiToken.trim().takeIf { it.length >= 4 }?.let(::add)
+                }
             }
-            val combined = chain.mapNotNull { it.message }.joinToString(" | ")
-            return combined.contains("Connection refused", ignoreCase = true) ||
-                combined.contains("ECONNREFUSED", ignoreCase = true) ||
-                combined.contains("No route to host", ignoreCase = true) ||
-                combined.contains("Network is unreachable", ignoreCase = true) ||
-                combined.contains("Host is unreachable", ignoreCase = true) ||
-                combined.contains("ENETUNREACH", ignoreCase = true) ||
-                combined.contains("EHOSTUNREACH", ignoreCase = true)
         }
+
+        internal fun redactSecrets(
+            raw: String,
+            config: TgCloudRemoteConfigDto? = null,
+        ): String = RemoteHostSshExecutor.redactSecrets(
+            raw = raw,
+            extraSecrets = collectConfigSecrets(config),
+        )
+
+        internal fun isTransientHandshakeFailure(throwable: Throwable): Boolean =
+            RemoteHostSshExecutor.isTransientHandshakeFailure(throwable)
+
+        internal fun isDirectSshFallbackEligible(throwable: Throwable): Boolean =
+            RemoteHostSshExecutor.isDirectSshFallbackEligible(throwable)
 
         internal fun translateFriendlySshError(
             throwable: Throwable,
             connectionMode: SshConnectionMode = SshConnectionMode.DIRECT_SSH,
-        ): Throwable {
-            if (throwable is CancellationException && throwable !is TimeoutCancellationException) {
-                return throwable
-            }
-            if (throwable is SshHostKeyMismatchException ||
-                throwable is SshJumpHostConnectionException ||
-                throwable is SshJumpHostCycleException ||
-                throwable is SshSftpException ||
-                throwable is IllegalArgumentException
-            ) {
-                return throwable
-            }
-
-            val topMessage = throwable.message?.trim().orEmpty()
-            val chain = collectCauseChain(throwable)
-            val combined = chain.mapNotNull { it.message?.trim()?.takeIf(String::isNotEmpty) }
-                .joinToString(" | ")
-            val hasRawTransportPrefix = combined.contains("Session.connect", ignoreCase = true) ||
-                combined.contains("JSchException", ignoreCase = true) ||
-                combined.contains("SocketTimeoutException", ignoreCase = true) ||
-                combined.contains("connection is closed by foreign host", ignoreCase = true)
-
-            if (throwable is IllegalStateException &&
-                CJK_CHAR_REGEX.containsMatchIn(topMessage) &&
-                !hasRawTransportPrefix
-            ) {
-                return throwable
-            }
-
-            val briefRaw = topMessage
-                .ifBlank { throwable.javaClass.simpleName }
-                .replace(Regex("""\s+"""), " ")
-                .take(120)
-
-            val isPanel = connectionMode == SshConnectionMode.PANEL_TERMINAL
-            val friendlyPrefix = when {
-                !isPanel && (
-                    combined.contains("Auth fail", ignoreCase = true) ||
-                        combined.contains("Auth cancel", ignoreCase = true) ||
-                        combined.contains("USERAUTH fail", ignoreCase = true) ||
-                        combined.contains("authentication fail", ignoreCase = true)
-                    ) ->
-                    "SSH 登录认证失败，请在轻量 SSH 保险库核对用户名、密码或私钥"
-
-                !isPanel && (
-                    combined.contains("invalid privatekey", ignoreCase = true) ||
-                        combined.contains("failed to decrypt", ignoreCase = true)
-                    ) ->
-                    "SSH 私钥格式无效或私钥口令错误，请在轻量 SSH 保险库核对私钥配置"
-
-                combined.contains("connection is closed by foreign host", ignoreCase = true) ->
-                    if (isPanel) {
-                        "探针终端连接被远端中断，请检查探针面板与节点在线状态后重试"
-                    } else {
-                        "SSH 握手被远端中断（建议将 VPS IP 加入 VPN 直连规则或切换为「探针终端」）"
-                    }
-
-                chain.any { it is SocketTimeoutException } ||
-                    throwable is TimeoutCancellationException ||
-                    combined.contains("Read timed out", ignoreCase = true) ||
-                    combined.contains("connect timed out", ignoreCase = true) ||
-                    combined.contains("SocketTimeoutException", ignoreCase = true) ->
-                    if (isPanel) {
-                        "探针终端连接超时，请检查探针面板与目标节点网络连通性后重试"
-                    } else {
-                        "SSH 连接握手超时（请检查服务器端口连通性或切换为「探针终端」）"
-                    }
-
-                chain.any { it is ConnectException } ||
-                    combined.contains("Connection refused", ignoreCase = true) ||
-                    combined.contains("ECONNREFUSED", ignoreCase = true) ->
-                    if (isPanel) {
-                        "探针面板连接被拒绝，请确认面板服务在线"
-                    } else {
-                        "SSH 连接被拒绝，请确认服务器 SSH 端口是否正确且 sshd 服务在线"
-                    }
-
-                chain.any { it is EOFException } ||
-                    combined.contains("Connection reset", ignoreCase = true) ||
-                    combined.contains("ECONNRESET", ignoreCase = true) ||
-                    combined.contains("Broken pipe", ignoreCase = true) ->
-                    if (isPanel) {
-                        "探针终端连接被重置或中断，请稍后重试"
-                    } else {
-                        "SSH 握手连接被重置或中断（建议将 VPS IP 设为 VPN 直连或切换为「探针终端」）"
-                    }
-
-                chain.any { it is UnknownHostException } ||
-                    combined.contains("UnknownHostException", ignoreCase = true) ||
-                    combined.contains("Unable to resolve host", ignoreCase = true) ->
-                    "无法解析服务器域名，请检查主机地址拼写或 DNS 设置"
-
-                chain.any { it is NoRouteToHostException || it is PortUnreachableException } ||
-                    combined.contains("No route to host", ignoreCase = true) ||
-                    combined.contains("Network is unreachable", ignoreCase = true) ->
-                    "无法连接至目标服务器网络，请检查网络状态或手机 VPN 分流规则"
-
-                else -> null
-            } ?: return throwable
-
-            return IOException("$friendlyPrefix（原始错误：$briefRaw）", throwable)
-        }
+        ): Throwable = RemoteHostSshExecutor.translateFriendlySshError(throwable, connectionMode)
 
         internal fun appendTailBounded(
             buffer: StringBuilder,
             chunk: String,
             maxChars: Int = MAX_CAPTURED_OUTPUT_CHARS,
-        ) {
-            if (chunk.isEmpty() || maxChars <= 0) return
-            if (chunk.length >= maxChars) {
-                buffer.setLength(0)
-                buffer.append(chunk, chunk.length - maxChars, chunk.length)
-                return
-            }
-            val overflow = buffer.length + chunk.length - maxChars
-            if (overflow > 0) {
-                buffer.delete(0, overflow)
-            }
-            buffer.append(chunk)
-        }
+        ) = RemoteHostSshExecutor.appendTailBounded(buffer, chunk, maxChars)
 
-        internal fun resolveRemoteTgMonitorDir(homeDirectory: String): String {
-            val cleanHome = homeDirectory.trim().trimEnd('/')
-            return if (cleanHome.isEmpty()) {
-                "/${TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL}"
-            } else {
-                "$cleanHome/${TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL}"
-            }
-        }
+        internal fun resolveRemoteTgMonitorDir(homeDirectory: String): String =
+            RemoteHostSshExecutor.resolveRemoteBaseDir(
+                homeDirectory = homeDirectory,
+                baseDirRel = TgCloudDaemonScriptBuilder.REMOTE_BASE_DIR_REL,
+            )
     }
 }

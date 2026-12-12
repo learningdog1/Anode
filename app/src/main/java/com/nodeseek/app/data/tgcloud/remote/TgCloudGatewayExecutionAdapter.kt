@@ -72,13 +72,32 @@ class TgCloudGatewayExecutionAdapter(
             serverId = serverId,
             afterEpochMillis = afterEpochMillis,
         ).map { pulled ->
+            val heartbeatAgeMs = if (
+                pulled.daemonRunning &&
+                pulled.serverNowEpochMillis > 0L &&
+                pulled.lastHeartbeatEpochMillis > 0L
+            ) {
+                pulled.serverNowEpochMillis - pulled.lastHeartbeatEpochMillis
+            } else {
+                0L
+            }
+            val heartbeatStale = heartbeatAgeMs > TgCloudExecutionPort.HUNG_DAEMON_HEARTBEAT_STALE_MILLIS
+            val effectiveRunning = pulled.daemonRunning && !heartbeatStale
+            val errorMsg = when {
+                !pulled.daemonRunning -> "远端 Telegram 云托管守护进程未在运行"
+                heartbeatStale -> {
+                    val staleMinutes = (heartbeatAgeMs / 60_000L).coerceAtLeast(1L)
+                    "远端 Telegram 云托管守护进程心跳已停滞约 $staleMinutes 分钟（疑似假死或卡死），建议在云端同步或重启守护"
+                }
+                else -> null
+            }
             TgCloudHealthCheckResult(
                 reachable = true,
-                daemonRunning = pulled.daemonRunning,
+                daemonRunning = effectiveRunning,
                 keepAliveModeLabel = pulled.keepAliveModeLabel,
                 lastHeartbeatEpochMillis = pulled.lastHeartbeatEpochMillis,
                 pulledSnapshot = pulled,
-                errorSummary = if (pulled.daemonRunning) null else "远端 Telegram 云托管守护进程未在运行",
+                errorSummary = errorMsg,
             )
         }
 
@@ -328,6 +347,7 @@ class TgCloudGatewayExecutionAdapter(
                 moduleSnapshots = mappedModules,
                 watermarks = st?.watermarks ?: TgCloudWatermarksSnapshot(),
                 events = events,
+                serverNowEpochMillis = serverNowEpochMillis.coerceAtLeast(0L),
             )
         }
     }
