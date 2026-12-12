@@ -45,7 +45,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -139,17 +138,6 @@ fun ImagePrivacyEditorSheet(
 
     var originalBitmap by remember(sourceBytes) { mutableStateOf<Bitmap?>(null) }
 
-    DisposableEffect(sourceBytes) {
-        onDispose {
-            val disp = displayBitmap
-            val orig = originalBitmap
-            displayBitmap = null
-            originalBitmap = null
-            if (disp != null && !disp.isRecycled) disp.recycle()
-            if (orig != null && orig !== disp && !orig.isRecycled) orig.recycle()
-        }
-    }
-
     LaunchedEffect(sourceBytes) {
         isDecoding = true
         decodeFailed = false
@@ -177,16 +165,10 @@ fun ImagePrivacyEditorSheet(
             imageWidth = dimsAndPx.first
             imageHeight = dimsAndPx.second
             sourcePixels = dimsAndPx.third
-            val previousDisp = displayBitmap
-            val previousOrig = originalBitmap
+            // Preview bitmaps handed to Compose Image(asImageBitmap()) must not be manually recycled
+            // while RenderThread may still draw them (minSdk = 26 reclaims them via NativeAllocationRegistry).
             originalBitmap = initialBmp
             displayBitmap = initialBmp
-            if (previousDisp != null && previousDisp !== initialBmp && !previousDisp.isRecycled) {
-                previousDisp.recycle()
-            }
-            if (previousOrig != null && previousOrig !== previousDisp && previousOrig !== initialBmp && !previousOrig.isRecycled) {
-                previousOrig.recycle()
-            }
             isDecoding = false
         }
     }
@@ -197,11 +179,7 @@ fun ImagePrivacyEditorSheet(
         val baseOrig = originalBitmap
         if (imageWidth <= 0 || imageHeight <= 0) return@LaunchedEffect
         if (editsSnapshot.isEmpty() && baseOrig != null && !baseOrig.isRecycled) {
-            val prev = displayBitmap
             displayBitmap = baseOrig
-            if (prev != null && prev !== baseOrig && !prev.isRecycled) {
-                prev.recycle()
-            }
             return@LaunchedEffect
         }
         val updatedBitmap = withContext(Dispatchers.Default) {
@@ -217,11 +195,7 @@ fun ImagePrivacyEditorSheet(
                 null
             }
         } ?: return@LaunchedEffect
-        val prev = displayBitmap
         displayBitmap = updatedBitmap
-        if (prev != null && prev !== updatedBitmap && prev !== originalBitmap && !prev.isRecycled) {
-            prev.recycle()
-        }
     }
 
     ModalBottomSheet(
@@ -408,8 +382,9 @@ fun ImagePrivacyEditorSheet(
 
                     displayBitmap != null -> {
                         val bmp = displayBitmap!!
+                        val previewImageBitmap = remember(bmp) { bmp.asImageBitmap() }
                         Image(
-                            bitmap = bmp.asImageBitmap(),
+                            bitmap = previewImageBitmap,
                             contentDescription = "隐私打码预览",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),

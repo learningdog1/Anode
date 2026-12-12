@@ -40,6 +40,7 @@ internal class SellerTrustNoteStore(
     }
 
     private val mutex = Mutex()
+    @Volatile
     private var loadedFromDisk = false
     private val notesState = MutableStateFlow<Map<Long, LocalSellerNote>>(emptyMap())
 
@@ -143,7 +144,16 @@ internal class SellerTrustNoteStore(
 
     private fun ensureLoadedLocked() {
         if (loadedFromDisk) return
-        loadedFromDisk = true
+        try {
+            loadFromDiskLocked()
+        } finally {
+            // Publish loadedFromDisk AFTER disk read & StateFlow hydration so lock-free fast-path readers
+            // in ensureLoaded() never observe premature empty state during cold start.
+            loadedFromDisk = true
+        }
+    }
+
+    private fun loadFromDiskLocked() {
         if (!notesFile.exists()) return
         val decoded = runCatching {
             val raw = notesFile.readText(Charsets.UTF_8)

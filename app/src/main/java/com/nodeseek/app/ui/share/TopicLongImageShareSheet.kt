@@ -1,7 +1,12 @@
 package com.nodeseek.app.ui.share
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -57,6 +62,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.nodeseek.app.domain.model.FloorComment
 import com.nodeseek.app.ui.theme.NodePulseThemeTokens
 import com.nodeseek.app.ui.theme.PulseArchitecturalShapes
@@ -65,6 +71,63 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Thread-safe ref-counted wrapper for offscreen [AutoCloseable] assets (e.g. [TopicLongImageAssets])
+ * shared across theme/QR/signature re-renders so disposing the sheet never recycles bitmaps
+ * while an offscreen Canvas render is actively reading from them.
+ */
+internal class RefCountedAutoCloseable<T : AutoCloseable>(
+    private val resource: T,
+) {
+    private val lock = Any()
+    private var activeUsers = 0
+    private var disposed = false
+    private var closed = false
+
+    val isClosed: Boolean
+        get() = synchronized(lock) { closed }
+
+    fun tryAcquire(): T? = synchronized(lock) {
+        if (disposed || closed) {
+            null
+        } else {
+            activeUsers++
+            resource
+        }
+    }
+
+    fun release() {
+        val shouldClose = synchronized(lock) {
+            if (activeUsers > 0) activeUsers--
+            if (disposed && activeUsers == 0 && !closed) {
+                closed = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldClose) {
+            runCatching { resource.close() }
+        }
+    }
+
+    fun dispose() {
+        val shouldClose = synchronized(lock) {
+            disposed = true
+            if (activeUsers == 0 && !closed) {
+                closed = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldClose) {
+            runCatching { resource.close() }
+        }
+    }
+}
 
 internal fun computeLongImagePreviewSampleSize(
     heightPx: Int,
@@ -114,12 +177,113 @@ fun TopicLongImageShareSheet(
     var isSaving by remember { mutableStateOf(false) }
     var renderedPages by remember { mutableStateOf<List<RenderedTopicLongImage>>(emptyList()) }
     var previewBitmaps by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
+    var pendingSavePages by remember { mutableStateOf<List<RenderedTopicLongImage>?>(null) }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            previewBitmaps.forEach { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
+    fun performSaveToGallery(pages: List<RenderedTopicLongImage>) {
+        if (pages.isEmpty() || isSaving) return
+        isSaving = true
+        coroutineScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    TopicLongImageRenderer.saveToGallery(context, pages)
+                }
+                res.fold(
+                    onSuccess = { count ->
+                        onFeedbackMessage("已保存 $count 张长图到相册 Pictures/Anode")
+                    },
+                    onFailure = { err ->
+                        onFeedbackMessage(err.message ?: "保存长图失败")
+                    },
+                )
+            } finally {
+                isSaving = false
             }
+        }
+    }
+
+    val legacyStoragePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val pages = pendingSavePages
+        pendingSavePages = null
+        if (!granted) {
+            onFeedbackMessage("需要存储权限才能保存长图到相册")
+        } else if (!pages.isNullOrEmpty()) {
+            performSaveToGallery(pages)
+        }
+    }
+
+    // Prefetch network/disk assets once per floor content (superset with includeSignature = hasSignature),
+    // so toggling theme, QR code, or signature never re-fetches remote images.
+    val assetPrefetchRequest = remember(
+        topicId,
+        title,
+        categorySlug,
+        categoryName,
+        targetFloor,
+        highlightReply,
+        topicUrl,
+        viewCount,
+        bookmarkCount,
+        hasSignature,
+    ) {
+        TopicLongImageRequest(
+            topicId = topicId,
+            title = title,
+            categorySlug = categorySlug,
+            categoryName = categoryName,
+            targetFloor = targetFloor,
+            highlightReply = highlightReply,
+            topicUrl = topicUrl,
+            viewCount = viewCount,
+            bookmarkCount = bookmarkCount,
+            themeStyle = LongImageThemeStyle.COOL_MIST_LIGHT,
+            includeSignature = hasSignature,
+            includeQrCode = false,
+        )
+    }
+
+    var cachedAssetsHolder by remember(assetPrefetchRequest, coilOkHttpClient) {
+        mutableStateOf<RefCountedAutoCloseable<TopicLongImageAssets>?>(null)
+    }
+    var assetsReady by remember(assetPrefetchRequest, coilOkHttpClient) {
+        mutableStateOf(false)
+    }
+
+    DisposableEffect(assetPrefetchRequest, coilOkHttpClient) {
+        onDispose {
+            cachedAssetsHolder?.dispose()
+            cachedAssetsHolder = null
+        }
+    }
+
+    LaunchedEffect(assetPrefetchRequest, coilOkHttpClient) {
+        assetsReady = false
+        val pendingAssets = AtomicReference<TopicLongImageAssets?>(null)
+        try {
+            val fetched = withContext(Dispatchers.Default) {
+                TopicLongImageAssetFetcher.prefetch(
+                    context = context,
+                    request = assetPrefetchRequest,
+                    coilOkHttpClient = coilOkHttpClient,
+                ).also { pendingAssets.set(it) }
+            }
+            val holder = RefCountedAutoCloseable(fetched)
+            if (pendingAssets.compareAndSet(fetched, null)) {
+                val previous = cachedAssetsHolder
+                cachedAssetsHolder = holder
+                previous?.dispose()
+                assetsReady = true
+            }
+        } catch (ce: CancellationException) {
+            pendingAssets.getAndSet(null)?.close()
+            throw ce
+        } catch (_: Throwable) {
+            pendingAssets.getAndSet(null)?.close()
+            val previous = cachedAssetsHolder
+            cachedAssetsHolder = RefCountedAutoCloseable(TopicLongImageAssets())
+            previous?.dispose()
+            assetsReady = true
         }
     }
 
@@ -153,16 +317,16 @@ fun TopicLongImageShareSheet(
         )
     }
 
-    LaunchedEffect(request) {
+    LaunchedEffect(request, cachedAssetsHolder, assetsReady) {
+        if (!assetsReady) {
+            isRendering = true
+            return@LaunchedEffect
+        }
+        val holder = cachedAssetsHolder ?: return@LaunchedEffect
         isRendering = true
-        var decodedForThisRun: List<Bitmap> = emptyList()
         try {
             val output = withContext(Dispatchers.Default) {
-                val assets = TopicLongImageAssetFetcher.prefetch(
-                    context = context,
-                    request = request,
-                    coilOkHttpClient = coilOkHttpClient,
-                )
+                val assets = holder.tryAcquire() ?: return@withContext null
                 try {
                     val pages = TopicLongImageRenderer.render(request, assets)
                     val decodedPreviews = pages.mapNotNull { page ->
@@ -177,32 +341,18 @@ fun TopicLongImageShareSheet(
                     }
                     pages to decodedPreviews
                 } finally {
-                    assets.close()
+                    holder.release()
                 }
-            }
-            decodedForThisRun = output.second
-            val oldBitmaps = previewBitmaps
+            } ?: return@LaunchedEffect
+            // Preview bitmaps handed to Compose Image(asImageBitmap()) must not be manually recycled
+            // while RenderThread may still draw them (minSdk = 26 reclaims them via NativeAllocationRegistry).
             renderedPages = output.first
             previewBitmaps = output.second
-            decodedForThisRun = emptyList()
-            oldBitmaps.forEach { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
-            }
         } catch (ce: CancellationException) {
-            decodedForThisRun.forEach { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
-            }
             throw ce
         } catch (_: Throwable) {
-            decodedForThisRun.forEach { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
-            }
-            val oldBitmaps = previewBitmaps
             renderedPages = emptyList()
             previewBitmaps = emptyList()
-            oldBitmaps.forEach { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
-            }
         } finally {
             isRendering = false
         }
@@ -350,6 +500,9 @@ fun TopicLongImageShareSheet(
                     }
 
                     else -> {
+                        val previewImageBitmaps = remember(previewBitmaps) {
+                            previewBitmaps.map { it.asImageBitmap() }
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -357,17 +510,17 @@ fun TopicLongImageShareSheet(
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            previewBitmaps.forEachIndexed { idx, bmp ->
-                                if (previewBitmaps.size > 1) {
+                            previewImageBitmaps.forEachIndexed { idx, imageBitmap ->
+                                if (previewImageBitmaps.size > 1) {
                                     Text(
-                                        text = "第 ${idx + 1} / ${previewBitmaps.size} 页",
+                                        text = "第 ${idx + 1} / ${previewImageBitmaps.size} 页",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(horizontal = 4.dp),
                                     )
                                 }
                                 Image(
-                                    bitmap = bmp.asImageBitmap(),
+                                    bitmap = imageBitmap,
                                     contentDescription = "长图预览第 ${idx + 1} 页",
                                     contentScale = ContentScale.FillWidth,
                                     modifier = Modifier
@@ -389,20 +542,16 @@ fun TopicLongImageShareSheet(
                     onClick = {
                         val pages = renderedPages
                         if (pages.isEmpty()) return@OutlinedButton
-                        isSaving = true
-                        coroutineScope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                TopicLongImageRenderer.saveToGallery(context, pages)
-                            }
-                            isSaving = false
-                            res.fold(
-                                onSuccess = { count ->
-                                    onFeedbackMessage("已保存 $count 张长图到相册 Pictures/Anode")
-                                },
-                                onFailure = { err ->
-                                    onFeedbackMessage(err.message ?: "保存长图失败")
-                                },
-                            )
+                        val needsLegacyPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                            ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                            ) != PackageManager.PERMISSION_GRANTED
+                        if (needsLegacyPermission) {
+                            pendingSavePages = pages
+                            legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        } else {
+                            performSaveToGallery(pages)
                         }
                     },
                     enabled = !isRendering && !isSaving && renderedPages.isNotEmpty(),

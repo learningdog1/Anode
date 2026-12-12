@@ -526,18 +526,36 @@ class TopicDetailViewModel(
         return state.optimisticBookmarked ?: baseBookmarked
     }
 
-    private fun buildUiState(
-        state: InternalReaderState = _internalState.value,
-        session: AccountSession? = container.sessionRepository.sessionState.value,
-        settings: AppSettings = container.settingsRepository.settings.value,
-        localBookmarkedIds: Set<Long> = cachedBookmarkedIds.value,
-        trackedTopic: TrackedTopic? = cachedTrackedTopic.value,
-    ): TopicDetailUiState {
-        val derived = deriveTopicSnapshot(state = state, session = session)
-        val pageData = derived.pageData
-        val openingFloor = derived.openingFloor
+    private var cachedDisplayedRepliesPagesRef: Map<Int, TopicDetailPage>? = null
+    private var cachedDisplayedRepliesStartPage: Int = -1
+    private var cachedDisplayedRepliesEndPage: Int = -1
+    private var cachedDisplayedRepliesOpOnly: Boolean = false
+    private var cachedDisplayedRepliesReverseOrder: Boolean = false
+    private var cachedDisplayedRepliesHasPageData: Boolean = false
+    private var cachedDisplayedRepliesAuthorUid: Long? = null
+    private var cachedDisplayedReplies: List<FloorComment> = emptyList()
+    internal var displayedRepliesRecomputeCountForTest: Int = 0
+        private set
+
+    private fun resolveDisplayedReplies(
+        state: InternalReaderState,
+        pageData: TopicDetailPage?,
+    ): List<FloorComment> {
         val windowStart = state.loadedStartPage.coerceAtLeast(1)
         val windowEnd = state.loadedEndPage.coerceAtLeast(windowStart)
+        val hasPageData = pageData != null
+        val authorUid = pageData?.author?.uid
+        if (cachedDisplayedRepliesPagesRef === state.pagesCache &&
+            cachedDisplayedRepliesStartPage == windowStart &&
+            cachedDisplayedRepliesEndPage == windowEnd &&
+            cachedDisplayedRepliesOpOnly == state.opOnly &&
+            cachedDisplayedRepliesReverseOrder == state.reverseOrder &&
+            cachedDisplayedRepliesHasPageData == hasPageData &&
+            cachedDisplayedRepliesAuthorUid == authorUid
+        ) {
+            return cachedDisplayedReplies
+        }
+
         val seenKeys = HashSet<Long>()
         val rawReplies = buildList {
             for (p in windowStart..windowEnd) {
@@ -560,10 +578,34 @@ class TopicDetailViewModel(
         }
 
         val orderedReplies = if (state.reverseOrder) {
-            filteredReplies.sortedByDescending { it.floorNumber }
+            filteredReplies.reversed()
         } else {
             filteredReplies
         }
+
+        cachedDisplayedRepliesPagesRef = state.pagesCache
+        cachedDisplayedRepliesStartPage = windowStart
+        cachedDisplayedRepliesEndPage = windowEnd
+        cachedDisplayedRepliesOpOnly = state.opOnly
+        cachedDisplayedRepliesReverseOrder = state.reverseOrder
+        cachedDisplayedRepliesHasPageData = hasPageData
+        cachedDisplayedRepliesAuthorUid = authorUid
+        cachedDisplayedReplies = orderedReplies
+        displayedRepliesRecomputeCountForTest += 1
+        return orderedReplies
+    }
+
+    private fun buildUiState(
+        state: InternalReaderState = _internalState.value,
+        session: AccountSession? = container.sessionRepository.sessionState.value,
+        settings: AppSettings = container.settingsRepository.settings.value,
+        localBookmarkedIds: Set<Long> = cachedBookmarkedIds.value,
+        trackedTopic: TrackedTopic? = cachedTrackedTopic.value,
+    ): TopicDetailUiState {
+        val derived = deriveTopicSnapshot(state = state, session = session)
+        val pageData = derived.pageData
+        val openingFloor = derived.openingFloor
+        val orderedReplies = resolveDisplayedReplies(state = state, pageData = pageData)
 
         val isBookmarked = resolveIsBookmarked(
             state = state,
@@ -888,6 +930,7 @@ class TopicDetailViewModel(
                 val updatedOpening = cachedPrev.openingFloor ?: s.cachedOpeningFloor
                 s.copy(
                     loadedStartPage = minOf(s.loadedStartPage, prevPage),
+                    currentPage = if (s.reverseOrder) prevPage else s.currentPage,
                     cachedOpeningFloor = updatedOpening,
                 )
             }
@@ -919,6 +962,7 @@ class TopicDetailViewModel(
                             pagesCache = s.pagesCache + (prevPage to mergedDetail),
                             cachedOpeningFloor = updatedOpening,
                             loadedStartPage = minOf(s.loadedStartPage, prevPage),
+                            currentPage = if (s.reverseOrder) prevPage else s.currentPage,
                         )
                     }
                     refreshOfflineSnapshotIfBookmarked(detail)
@@ -941,7 +985,13 @@ class TopicDetailViewModel(
         val state = internalState.value
         val cachedTarget = state.pagesCache[safePage]
         if (safePage in state.loadedStartPage..state.loadedEndPage && cachedTarget != null) {
-            val targetFloor = if (safePage == 1) 0 else cachedTarget.replies.firstOrNull()?.floorNumber
+            val targetFloor = if (safePage == 1) {
+                0
+            } else if (state.reverseOrder) {
+                cachedTarget.replies.lastOrNull()?.floorNumber
+            } else {
+                cachedTarget.replies.firstOrNull()?.floorNumber
+            }
             if (targetFloor != null) {
                 _visibleFloor.value = targetFloor
                 highestVisitedFloorState = maxOf(highestVisitedFloorState, targetFloor)
@@ -1110,8 +1160,14 @@ class TopicDetailViewModel(
                 targetFloor <= 0 -> 0
                 else -> resolveNearestReplyFloor(cached.replies, targetFloor) ?: 0
             }
+            val currentReverseOrder = internalState.value.reverseOrder
+            val defaultReplyFloor = if (currentReverseOrder) {
+                cached.replies.lastOrNull()?.floorNumber
+            } else {
+                cached.replies.firstOrNull()?.floorNumber
+            }
             val nextFloor = resolvedTargetFloor ?: if (safePage > 1) {
-                cached.replies.firstOrNull()?.floorNumber ?: 0
+                defaultReplyFloor ?: 0
             } else {
                 0
             }
@@ -1126,6 +1182,11 @@ class TopicDetailViewModel(
                     } == true
                 val newStart = if (preserveWindowIfContiguous) minOf(state.loadedStartPage, safePage) else safePage
                 val newEnd = if (preserveWindowIfContiguous) maxOf(state.loadedEndPage, safePage) else safePage
+                val effectiveDefaultFloor = if (state.reverseOrder) {
+                    cached.replies.lastOrNull()?.floorNumber
+                } else {
+                    cached.replies.firstOrNull()?.floorNumber
+                }
                 state.copy(
                     currentPage = safePage,
                     loadedStartPage = newStart,
@@ -1141,7 +1202,7 @@ class TopicDetailViewModel(
                     currentVisibleFloor = nextFloor,
                     highestVisitedFloor = maxOf(state.highestVisitedFloor, nextFloor),
                     pendingScrollFloor = resolvedTargetFloor ?: if (safePage > 1) {
-                        cached.replies.firstOrNull()?.floorNumber
+                        effectiveDefaultFloor
                     } else {
                         0
                     },
@@ -1206,11 +1267,16 @@ class TopicDetailViewModel(
                                 !it.author.isTopicAuthor && it.author.uid != mergedDetail.author.uid
                             } == true
 
+                        val defaultReplyFloor = if (state.reverseOrder) {
+                            mergedDetail.replies.lastOrNull()?.floorNumber
+                        } else {
+                            mergedDetail.replies.firstOrNull()?.floorNumber
+                        }
                         val initialVisibleFloor = resolvedTargetFloor
                             ?: if (preserveWindowIfContiguous) {
                                 mergedDetail.replies.lastOrNull()?.floorNumber ?: 0
                             } else {
-                                mergedDetail.replies.firstOrNull()?.floorNumber?.takeIf { safePage > 1 } ?: 0
+                                defaultReplyFloor?.takeIf { safePage > 1 } ?: 0
                             }
 
                         _visibleFloor.value = initialVisibleFloor
@@ -1249,7 +1315,7 @@ class TopicDetailViewModel(
                             pendingScrollFloor = resolvedTargetFloor ?: if (preserveWindowIfContiguous) {
                                 mergedDetail.replies.lastOrNull()?.floorNumber
                             } else if (!isPullRefresh && safePage > 1) {
-                                mergedDetail.replies.firstOrNull()?.floorNumber
+                                defaultReplyFloor
                             } else if (!isPullRefresh && !isInitial) {
                                 0
                             } else {
@@ -1438,7 +1504,20 @@ class TopicDetailViewModel(
     }
 
     fun toggleReverseOrder() {
-        internalState.update { it.copy(reverseOrder = !it.reverseOrder) }
+        val nextReverseOrder = !internalState.value.reverseOrder
+        internalState.update { it.copy(reverseOrder = nextReverseOrder) }
+        if (nextReverseOrder) {
+            val stateAfterToggle = internalState.value
+            val snapshot = deriveTopicSnapshot(stateAfterToggle)
+            val isOffline = snapshot.pageData?.isOfflineSnapshot == true
+            if (!isOffline && snapshot.totalPages > 1 && stateAfterToggle.loadedEndPage < snapshot.totalPages) {
+                loadPage(
+                    page = snapshot.totalPages,
+                    forceNetwork = false,
+                    targetFloor = null,
+                )
+            }
+        }
     }
 
     fun toggleOpExpandedOnSubPage() {

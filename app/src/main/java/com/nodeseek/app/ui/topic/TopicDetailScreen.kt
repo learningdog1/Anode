@@ -132,6 +132,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -464,8 +465,8 @@ fun TopicDetailScreen(
             }
     }
 
-    // Continuous multi-page append when approaching bottom in chronological mode
-    val shouldAppendNextPage by remember {
+    // Continuous multi-page loading when approaching bottom (next page in normal mode, earlier page in reverse mode)
+    val shouldLoadMoreAtBottom by remember {
         derivedStateOf {
             val info = lazyListState.layoutInfo
             val total = info.totalItemsCount
@@ -474,24 +475,27 @@ fun TopicDetailScreen(
         }
     }
     LaunchedEffect(
-        shouldAppendNextPage,
+        shouldLoadMoreAtBottom,
         uiState.reverseOrder,
         uiState.hasMoreNextPages,
+        uiState.hasPreviousUnloadedPages,
         uiState.isAppendingNextPage,
+        uiState.isPrependingPreviousPage,
         uiState.isPageSwitching,
         uiState.isInitialLoading,
     ) {
-        snapshotFlow { shouldAppendNextPage }
+        snapshotFlow { shouldLoadMoreAtBottom }
             .distinctUntilChanged()
             .collect { nearEnd ->
-                if (nearEnd &&
-                    !uiState.reverseOrder &&
-                    uiState.hasMoreNextPages &&
-                    !uiState.isAppendingNextPage &&
-                    !uiState.isPageSwitching &&
-                    !uiState.isInitialLoading
-                ) {
-                    viewModel.appendNextPage()
+                if (!nearEnd || uiState.isPageSwitching || uiState.isInitialLoading) return@collect
+                if (uiState.reverseOrder) {
+                    if (uiState.hasPreviousUnloadedPages && !uiState.isPrependingPreviousPage) {
+                        viewModel.prependPreviousPage()
+                    }
+                } else {
+                    if (uiState.hasMoreNextPages && !uiState.isAppendingNextPage) {
+                        viewModel.appendNextPage()
+                    }
                 }
             }
     }
@@ -501,6 +505,7 @@ fun TopicDetailScreen(
         uiState.pendingScrollFloor,
         uiState.loadedStartPage,
         uiState.loadedEndPage,
+        uiState.reverseOrder,
         uiState.displayedReplies.size,
     ) {
         val targetFloor = uiState.pendingScrollFloor ?: return@LaunchedEffect
@@ -511,11 +516,16 @@ fun TopicDetailScreen(
             viewModel.consumePendingScrollFloor()
         } else {
             val replyIndex = resolveReplyScrollIndex(uiState.displayedReplies, targetFloor)
+            val showTopLoadMoreBar = if (uiState.reverseOrder) {
+                uiState.hasMoreNextPages
+            } else {
+                uiState.hasPreviousUnloadedPages
+            }
             var prefixCount = 1 // article_header
             if (pageData.isOfflineSnapshot) prefixCount += 1
             if (uiState.openingFloor != null || uiState.loadedStartPage > 1) prefixCount += 1
             prefixCount += 1 // replies_section_bar
-            if (uiState.hasPreviousUnloadedPages) prefixCount += 1 // earlier_pages_bar
+            if (showTopLoadMoreBar) prefixCount += 1 // earlier_pages_bar
 
             if (replyIndex >= 0) {
                 val targetListIndex = prefixCount + replyIndex
@@ -870,13 +880,28 @@ fun TopicDetailScreen(
                                 )
                             }
 
-                            if (uiState.hasPreviousUnloadedPages) {
+                            val showTopLoadMoreBar = if (uiState.reverseOrder) {
+                                uiState.hasMoreNextPages
+                            } else {
+                                uiState.hasPreviousUnloadedPages
+                            }
+                            if (showTopLoadMoreBar) {
                                 item(key = "earlier_pages_bar") {
-                                    EarlierPagesLoadBar(
-                                        targetPage = uiState.loadedStartPage - 1,
-                                        isLoading = uiState.isPrependingPreviousPage,
-                                        onLoadEarlier = viewModel::prependPreviousPage,
-                                    )
+                                    if (uiState.reverseOrder) {
+                                        EarlierPagesLoadBar(
+                                            targetPage = uiState.loadedEndPage + 1,
+                                            isLoading = uiState.isAppendingNextPage,
+                                            isNewerDirection = true,
+                                            onLoadEarlier = viewModel::appendNextPage,
+                                        )
+                                    } else {
+                                        EarlierPagesLoadBar(
+                                            targetPage = uiState.loadedStartPage - 1,
+                                            isLoading = uiState.isPrependingPreviousPage,
+                                            isNewerDirection = false,
+                                            onLoadEarlier = viewModel::prependPreviousPage,
+                                        )
+                                    }
                                 }
                             }
 
@@ -887,8 +912,17 @@ fun TopicDetailScreen(
                                         opOnly = uiState.opOnly,
                                         hasMorePages = uiState.totalPages > 1,
                                         onDisableOpOnly = viewModel::toggleOpOnly,
-                                        onNextPage = viewModel::appendNextPage,
-                                        hasNextPage = uiState.hasMoreNextPages,
+                                        onNextPage = if (uiState.reverseOrder) {
+                                            viewModel::prependPreviousPage
+                                        } else {
+                                            viewModel::appendNextPage
+                                        },
+                                        hasNextPage = if (uiState.reverseOrder) {
+                                            uiState.hasPreviousUnloadedPages
+                                        } else {
+                                            uiState.hasMoreNextPages
+                                        },
+                                        actionLabel = if (uiState.reverseOrder) "查看上一页" else "查看下一页",
                                     )
                                 }
                             } else {
@@ -935,14 +969,33 @@ fun TopicDetailScreen(
                             }
 
                             // 5. Continuous Stream Footer
-                            if (uiState.displayedReplies.isNotEmpty() || uiState.isAppendingNextPage || uiState.hasMoreNextPages) {
+                            val footerIsLoading = if (uiState.reverseOrder) {
+                                uiState.isPrependingPreviousPage
+                            } else {
+                                uiState.isAppendingNextPage
+                            }
+                            val footerHasMorePages = if (uiState.reverseOrder) {
+                                uiState.hasPreviousUnloadedPages
+                            } else {
+                                uiState.hasMoreNextPages
+                            }
+                            val footerTargetPage = if (uiState.reverseOrder) {
+                                uiState.loadedStartPage - 1
+                            } else {
+                                uiState.loadedEndPage + 1
+                            }
+                            if (uiState.displayedReplies.isNotEmpty() || footerIsLoading || footerHasMorePages) {
                                 item(key = "stream_footer") {
                                     RepliesStreamFooter(
-                                        isLoading = uiState.isAppendingNextPage,
-                                        hasMorePages = uiState.hasMoreNextPages,
-                                        nextPage = uiState.loadedEndPage + 1,
+                                        isLoading = footerIsLoading,
+                                        hasMorePages = footerHasMorePages,
+                                        nextPage = footerTargetPage,
                                         loadedCount = uiState.displayedReplies.size,
-                                        onLoadNextPage = viewModel::appendNextPage,
+                                        onLoadNextPage = if (uiState.reverseOrder) {
+                                            viewModel::prependPreviousPage
+                                        } else {
+                                            viewModel::appendNextPage
+                                        },
                                     )
                                 }
                             }
@@ -1751,8 +1804,8 @@ private fun TopicReaderTopBar(
                         },
                     )
                     PulseDropdownMenuItem(
-                        text = if (reverseOrder) "切换为正序阅读" else "切换为倒序本页",
-                        subtitle = if (reverseOrder) "当前本页楼层倒序排列" else "从本页最末回复向上浏览",
+                        text = if (reverseOrder) "切换为正序阅读" else "切换为倒序阅读",
+                        subtitle = if (reverseOrder) "当前已按最新回复倒序连续浏览" else "从末页最新回复开始倒序浏览",
                         icon = Icons.Rounded.SwapVert,
                         selected = reverseOrder,
                         badgeText = if (reverseOrder) "倒序中" else null,
@@ -2579,25 +2632,48 @@ private fun ThreadedFloorReplyRow(
     onOpenMoreActions: () -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
-    val cardContainer by animateColorAsState(
-        targetValue = when {
-            isHighlighted -> blendColor(ext.cardSurface, MaterialTheme.colorScheme.primaryContainer, 0.36f)
-            reply.isPinned -> blendColor(ext.cardSurface, MaterialTheme.colorScheme.secondaryContainer, 0.24f)
-            else -> ext.cardSurface
-        },
-        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-        label = "replyCardBg",
-    )
-    val cardBorder by animateColorAsState(
-        targetValue = when {
-            isHighlighted -> MaterialTheme.colorScheme.primary.copy(alpha = 0.58f)
-            reply.isPinned -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.42f)
-            isOpAuthor -> MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
-            else -> ext.cardBorder
-        },
-        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-        label = "replyCardBorder",
-    )
+    val targetContainer = when {
+        isHighlighted -> blendColor(ext.cardSurface, MaterialTheme.colorScheme.primaryContainer, 0.36f)
+        reply.isPinned -> blendColor(ext.cardSurface, MaterialTheme.colorScheme.secondaryContainer, 0.24f)
+        else -> ext.cardSurface
+    }
+    val targetBorder = when {
+        isHighlighted -> MaterialTheme.colorScheme.primary.copy(alpha = 0.58f)
+        reply.isPinned -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.42f)
+        isOpAuthor -> MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
+        else -> ext.cardBorder
+    }
+    // Mount highlight color animators only while a floor is actively highlighted or fading out,
+    // avoiding two permanent animateColorAsState slots per scrolled LazyColumn item.
+    var keepHighlightAnimator by remember { mutableStateOf(isHighlighted) }
+    val latestIsHighlighted by rememberUpdatedState(isHighlighted)
+    if (isHighlighted && !keepHighlightAnimator) {
+        SideEffect { keepHighlightAnimator = true }
+    }
+    val animateHighlight = isHighlighted || keepHighlightAnimator
+    val cardContainer = if (animateHighlight) {
+        animateColorAsState(
+            targetValue = targetContainer,
+            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            label = "replyCardBg",
+            finishedListener = {
+                if (!latestIsHighlighted) {
+                    keepHighlightAnimator = false
+                }
+            },
+        ).value
+    } else {
+        targetContainer
+    }
+    val cardBorder = if (animateHighlight) {
+        animateColorAsState(
+            targetValue = targetBorder,
+            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            label = "replyCardBorder",
+        ).value
+    } else {
+        targetBorder
+    }
 
     Column(
         modifier = Modifier
@@ -3568,6 +3644,7 @@ private fun RightEdgeFloorScrubber(
 private fun EarlierPagesLoadBar(
     targetPage: Int,
     isLoading: Boolean,
+    isNewerDirection: Boolean = false,
     onLoadEarlier: () -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
@@ -3614,7 +3691,11 @@ private fun EarlierPagesLoadBar(
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = "加载第 $targetPage 页（更早楼层）",
+                    text = if (isNewerDirection) {
+                        "加载第 $targetPage 页（更新楼层）"
+                    } else {
+                        "加载第 $targetPage 页（更早楼层）"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary,
@@ -4410,6 +4491,7 @@ private fun EmptyRepliesNotice(
     hasNextPage: Boolean,
     onDisableOpOnly: () -> Unit,
     onNextPage: () -> Unit,
+    actionLabel: String = "查看下一页",
 ) {
     Column(
         modifier = Modifier
@@ -4450,7 +4532,7 @@ private fun EmptyRepliesNotice(
                 }
                 if (hasMorePages && hasNextPage) {
                     FilledTonalButton(onClick = onNextPage, shape = CircleShape) {
-                        Text("查看下一页", maxLines = 1, softWrap = false)
+                        Text(actionLabel, maxLines = 1, softWrap = false)
                     }
                 }
             }

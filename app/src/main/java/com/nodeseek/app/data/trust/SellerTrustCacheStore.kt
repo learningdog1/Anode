@@ -57,6 +57,7 @@ internal class SellerTrustCacheStore(
     }
 
     private val mutex = Mutex()
+    @Volatile
     private var loadedFromDisk = false
 
     // Access-ordered LinkedHashMap: get() promotes accessed key to MRU tail; first entry is LRU head.
@@ -344,7 +345,16 @@ internal class SellerTrustCacheStore(
 
     private fun ensureLoadedLocked(nowMillis: Long) {
         if (loadedFromDisk) return
-        loadedFromDisk = true
+        try {
+            loadFromDiskLocked(nowMillis)
+        } finally {
+            // Publish loadedFromDisk AFTER disk read & StateFlow snapshot hydration so lock-free readers
+            // in ensureLoaded() never observe empty positiveByUidState/positiveByUsernameState during cold start.
+            loadedFromDisk = true
+        }
+    }
+
+    private fun loadFromDiskLocked(nowMillis: Long) {
         if (!cacheFile.isFile) return
         val fileLen = cacheFile.length()
         if (fileLen <= 0L || fileLen > MAX_CACHE_FILE_BYTES) {

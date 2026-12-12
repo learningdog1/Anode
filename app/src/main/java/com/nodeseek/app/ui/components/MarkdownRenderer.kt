@@ -232,36 +232,52 @@ private val LocalMarkdownImageMetaCache = compositionLocalOf<MutableMap<String, 
 private val LocalMarkdownPrefetchJobs = compositionLocalOf<MutableMap<String, Deferred<ImageResult>>?> { null }
 private val LocalMarkdownActiveCardUrls = compositionLocalOf<MutableSet<String>?> { null }
 
+private fun needsLegacyExternalStorageWritePermission(context: Context): Boolean =
+    Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+        ) != PackageManager.PERMISSION_GRANTED
+
+@Composable
+private fun LegacyExternalStoragePermissionRequest(
+    onResult: (Boolean) -> Unit,
+) {
+    val latestOnResult by rememberUpdatedState(onResult)
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        latestOnResult(granted)
+    }
+    LaunchedEffect(permissionLauncher) {
+        permissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+}
+
 @Composable
 private fun rememberMarkdownImageSaveAction(): (String, String) -> Unit {
     val context = LocalContext.current
     var pendingSave by remember { mutableStateOf<Pair<String, String>?>(null) }
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        val queued = pendingSave
-        pendingSave = null
-        if (granted && queued != null) {
-            MarkdownImageSaver.saveImageToGallery(
-                context = context,
-                rawImageUrl = queued.first,
-                altText = queued.second,
-            )
-        } else if (!granted) {
-            Toast.makeText(context, "需要存储权限才能保存图片到相册", Toast.LENGTH_SHORT).show()
+
+    pendingSave?.let { queued ->
+        LegacyExternalStoragePermissionRequest { granted ->
+            pendingSave = null
+            if (granted) {
+                MarkdownImageSaver.saveImageToGallery(
+                    context = context,
+                    rawImageUrl = queued.first,
+                    altText = queued.second,
+                )
+            } else {
+                Toast.makeText(context, "需要存储权限才能保存图片到相册", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
-    return remember(context, permissionLauncher) {
+    return remember(context) {
         { imageUrl, altText ->
-            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-                ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                ) != PackageManager.PERMISSION_GRANTED
-            ) {
+            if (needsLegacyExternalStorageWritePermission(context)) {
                 pendingSave = imageUrl to altText
-                permissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             } else {
                 MarkdownImageSaver.saveImageToGallery(
                     context = context,
@@ -322,13 +338,13 @@ fun MarkdownRenderer(
     }
     var lightboxImageState by remember { mutableStateOf<Pair<String, String>?>(null) }
     var actionSheetImage by remember { mutableStateOf<ImageActionTarget?>(null) }
+    var pendingLegacyImageSave by remember { mutableStateOf<Pair<String, String>?>(null) }
     var inlineVoteModalTarget by remember(nsAppWidgetController) {
         mutableStateOf<NsAppWidgetTarget.Vote?>(null)
     }
     val uriHandler = LocalUriHandler.current
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    val saveImage = rememberMarkdownImageSaveAction()
 
     val effectiveUrlClick: (String) -> Unit = remember(onUrlClick, uriHandler, nsAppWidgetController) {
         { rawUrl ->
@@ -441,7 +457,15 @@ fun MarkdownRenderer(
             onDismiss = { actionSheetImage = null },
             onDownload = {
                 actionSheetImage = null
-                saveImage(target.imageUrl, target.altText)
+                if (needsLegacyExternalStorageWritePermission(context)) {
+                    pendingLegacyImageSave = target.imageUrl to target.altText
+                } else {
+                    MarkdownImageSaver.saveImageToGallery(
+                        context = context,
+                        rawImageUrl = target.imageUrl,
+                        altText = target.altText,
+                    )
+                }
             },
             onViewFullscreen = {
                 actionSheetImage = null
@@ -468,6 +492,21 @@ fun MarkdownRenderer(
                 null
             },
         )
+    }
+
+    pendingLegacyImageSave?.let { queued ->
+        LegacyExternalStoragePermissionRequest { granted ->
+            pendingLegacyImageSave = null
+            if (granted) {
+                MarkdownImageSaver.saveImageToGallery(
+                    context = context,
+                    rawImageUrl = queued.first,
+                    altText = queued.second,
+                )
+            } else {
+                Toast.makeText(context, "需要存储权限才能保存图片到相册", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     inlineVoteModalTarget?.let { voteTarget ->
@@ -2107,6 +2146,22 @@ private class TableGridLayoutMetrics(
 )
 
 /**
+ * Resolves the natural width of a GFM table cell without invoking Compose intrinsic measurement
+ * on cells that mount [PulseZoomableImageCard] (whose root `BoxWithConstraints` is a
+ * `SubcomposeLayout`, where calling `maxIntrinsicWidth` throws `IllegalStateException`).
+ */
+internal fun resolveGfmTableCellIntrinsicWidth(
+    hasStandaloneImageCard: Boolean,
+    imageCellMinPx: Int,
+    cellHorizontalPaddingPx: Int = 0,
+    measureTextIntrinsicWidth: () -> Int,
+): Int = if (hasStandaloneImageCard) {
+    (imageCellMinPx + cellHorizontalPaddingPx * 2).coerceAtLeast(1)
+} else {
+    measureTextIntrinsicWidth()
+}
+
+/**
  * Computes shared column pixel widths across all rows of a GFM pipe table:
  * - Short label/metric columns stay single-line at their natural intrinsic width.
  * - Tables narrower than [viewportWidthPx] expand proportionally to fill the card cleanly.
@@ -2349,6 +2404,7 @@ private fun GfmTableCard(
         val maxColPx = with(density) { (if (isCompactBody) 244.dp else 268.dp).roundToPx() }
         val minWrappableColPx = with(density) { (if (isCompactBody) 124.dp else 140.dp).roundToPx() }
         val imageCellMinPx = with(density) { 164.dp.roundToPx() }
+        val cellHorizPadPx = with(density) { cellHorizPad.roundToPx() }
         val minRowHeightPx = with(density) { (if (isCompactBody) 32.dp else 36.dp).roundToPx() }
         val totalRows = 1 + table.rows.size
 
@@ -2497,11 +2553,14 @@ private fun GfmTableCard(
                         val idx = r * colCount + c
                         if (idx >= measurables.size) break
                         val hasImg = r > 0 && parsedDataCellImages.getOrNull(r - 1)?.getOrNull(c) != null
-                        val naturalW = if (hasImg) {
-                            maxOf(imageCellMinPx, measurables[idx].maxIntrinsicWidth(Constraints.Infinity))
-                        } else {
-                            measurables[idx].maxIntrinsicWidth(Constraints.Infinity)
-                        }
+                        val naturalW = resolveGfmTableCellIntrinsicWidth(
+                            hasStandaloneImageCard = hasImg,
+                            imageCellMinPx = imageCellMinPx,
+                            cellHorizontalPaddingPx = cellHorizPadPx,
+                            measureTextIntrinsicWidth = {
+                                measurables[idx].maxIntrinsicWidth(Constraints.Infinity)
+                            },
+                        )
                         if (naturalW > intrinsicMaxByCol[c]) {
                             intrinsicMaxByCol[c] = naturalW
                         }

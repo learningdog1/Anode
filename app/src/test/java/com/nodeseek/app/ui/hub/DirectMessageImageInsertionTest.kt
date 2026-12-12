@@ -1,5 +1,8 @@
 package com.nodeseek.app.ui.hub
 
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import com.nodeseek.app.data.repository.FakeSettingsRepository
 import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.domain.model.AccountSession
@@ -15,8 +18,11 @@ import com.nodeseek.app.domain.repository.InboxRepository
 import com.nodeseek.app.domain.repository.SessionRepository
 import com.nodeseek.app.domain.repository.SignInStepResult
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -450,5 +456,69 @@ class DirectMessageImageInsertionTest {
             assertTrue(lastSentMarkdown)
             assertTrue(vm.uiState.value.pendingMessages.isEmpty())
             assertEquals(1, vm.uiState.value.messages.size)
+        }
+
+    @Test
+    fun `clearing DirectMessageViewModel before 300ms debounce flushes pending draft and blank deletion`() =
+        runTest(testDispatcher) {
+            val drafts = FakeDmDraftRepository()
+            val container = buildContainer(draftRepository = drafts)
+            val flushScope = CoroutineScope(SupervisorJob() + testDispatcher)
+            try {
+                // 1. Typing and exiting within 100ms (< 300ms debounce) flushes draft on onCleared()
+                val store1 = ViewModelStore()
+                val vm1 = ViewModelProvider(
+                    store1,
+                    object : ViewModelProvider.Factory {
+                        @Suppress("UNCHECKED_CAST")
+                        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                            DirectMessageViewModel(
+                                container = container,
+                                peerUid = 303L,
+                                peerName = "Charlie",
+                                draftFlushScope = flushScope,
+                            ) as T
+                    },
+                )[DirectMessageViewModel::class.java]
+                advanceUntilIdle()
+
+                vm1.onDraftChanged("还没发出去的私信内容")
+                advanceTimeBy(100)
+                assertNull("Draft should not yet be saved before 300ms debounce", drafts.getDraft(alice.uid, "dm_303"))
+
+                store1.clear()
+                advanceUntilIdle()
+                val flushed = drafts.getDraft(alice.uid, "dm_303")
+                assertNotNull("onCleared must flush pending DM draft immediately", flushed)
+                assertEquals("还没发出去的私信内容", flushed!!.markdownContent)
+
+                // 2. Clearing draft text and exiting before 300ms flushes deletion cleanly
+                val store2 = ViewModelStore()
+                val vm2 = ViewModelProvider(
+                    store2,
+                    object : ViewModelProvider.Factory {
+                        @Suppress("UNCHECKED_CAST")
+                        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                            DirectMessageViewModel(
+                                container = container,
+                                peerUid = 303L,
+                                peerName = "Charlie",
+                                draftFlushScope = flushScope,
+                            ) as T
+                    },
+                )[DirectMessageViewModel::class.java]
+                advanceUntilIdle()
+                assertEquals("还没发出去的私信内容", vm2.uiState.value.draftText)
+
+                vm2.onDraftChanged("")
+                advanceTimeBy(100)
+                assertNotNull("Draft deletion not yet flushed before debounce", drafts.getDraft(alice.uid, "dm_303"))
+
+                store2.clear()
+                advanceUntilIdle()
+                assertNull("onCleared must flush blank draft deletion", drafts.getDraft(alice.uid, "dm_303"))
+            } finally {
+                flushScope.cancel()
+            }
         }
 }

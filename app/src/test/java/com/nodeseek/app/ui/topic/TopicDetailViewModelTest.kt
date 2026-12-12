@@ -1352,6 +1352,142 @@ class TopicDetailViewModelTest {
         collectJob.cancel()
     }
 
+    @Test
+    fun `typing reply draft and stardust tip amount reuses memoized displayedReplies without recomputing`() = runTest {
+        val forum = FakeTopicForumRepository { _, p -> Result.success(page(pageNum = p, totalPages = 2)) }
+        val vm = TopicDetailViewModel(
+            container = buildContainer(
+                forum = forum,
+                session = FakeTopicSessionRepository(),
+                bookmarks = FakeTopicBookmarkRepository(),
+                drafts = InMemoryDraftRepository(),
+                users = FakeTopicUserRepository(),
+            ),
+            topicId = 952L,
+        )
+        val collectJob = launch(testDispatcher) { vm.uiState.collect {} }
+        val loaded = vm.uiState.first { it.pageData != null && it.displayedReplies.isNotEmpty() }
+        val initialRepliesRef = loaded.displayedReplies
+        val recomputeCountBeforeTyping = vm.displayedRepliesRecomputeCountForTest
+
+        vm.onReplyDraftChanged("h")
+        vm.onReplyDraftChanged("he")
+        vm.onReplyDraftChanged("hello world")
+        vm.updateStardustTipAmount("1")
+        vm.updateStardustTipAmount("15")
+
+        val afterTyping = vm.uiState.value
+        assertEquals("hello world", afterTyping.replyComposer.draftMarkdown)
+        assertTrue(
+            "displayedReplies must remain referentially identical while typing draft/tip",
+            afterTyping.displayedReplies === initialRepliesRef,
+        )
+        assertEquals(
+            "displayedReplies must not recompute during draft/tip typing",
+            recomputeCountBeforeTyping,
+            vm.displayedRepliesRecomputeCountForTest,
+        )
+
+        // Filter change genuinely recomputes displayedReplies
+        vm.toggleOpOnly()
+        assertEquals(recomputeCountBeforeTyping + 1, vm.displayedRepliesRecomputeCountForTest)
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun `toggleReverseOrder jumps to last page on multi-page topic and prependPreviousPage streams earlier pages descending`() = runTest {
+        val opAuthor = FloorAuthor(uid = 10L, username = "op_user", isTopicAuthor = true)
+        fun multiReplyPage(pageNum: Int): TopicDetailPage {
+            val baseFloor = (pageNum - 1) * 10
+            return TopicDetailPage(
+                topicId = 953L,
+                title = "多页倒序测试帖",
+                categorySlug = "tech",
+                categoryName = "技术",
+                author = opAuthor,
+                currentPage = pageNum,
+                totalPages = 3,
+                openingFloor = if (pageNum == 1) {
+                    FloorComment(
+                        commentId = 1000L,
+                        floorNumber = 0,
+                        author = opAuthor,
+                        createdAtIso = "2026-11-23T00:00:00Z",
+                        markdownBody = "OP",
+                    )
+                } else {
+                    null
+                },
+                replies = listOf(
+                    FloorComment(
+                        commentId = 2000L + baseFloor + 1,
+                        floorNumber = baseFloor + 1,
+                        author = FloorAuthor(uid = 21L, username = "u1"),
+                        createdAtIso = "2026-11-23T00:01:00Z",
+                        markdownBody = "Floor ${baseFloor + 1}",
+                    ),
+                    FloorComment(
+                        commentId = 2000L + baseFloor + 2,
+                        floorNumber = baseFloor + 2,
+                        author = FloorAuthor(uid = 22L, username = "u2"),
+                        createdAtIso = "2026-11-23T00:02:00Z",
+                        markdownBody = "Floor ${baseFloor + 2}",
+                    ),
+                ),
+            )
+        }
+
+        val requestedPages = mutableListOf<Int>()
+        val forum = FakeTopicForumRepository { _, p ->
+            requestedPages += p
+            Result.success(multiReplyPage(p))
+        }
+        val vm = TopicDetailViewModel(
+            container = buildContainer(
+                forum = forum,
+                session = FakeTopicSessionRepository(),
+                bookmarks = FakeTopicBookmarkRepository(),
+                drafts = InMemoryDraftRepository(),
+                users = FakeTopicUserRepository(),
+            ),
+            topicId = 953L,
+        )
+        val collectJob = launch(testDispatcher) { vm.uiState.collect {} }
+        vm.uiState.first { it.pageData != null && it.loadedEndPage == 1 }
+        assertEquals(listOf(1, 2), vm.uiState.value.displayedReplies.map { it.floorNumber })
+
+        // Enable reverse order on page 1 of a 3-page topic -> automatically jumps to page 3 (last page)
+        vm.toggleReverseOrder()
+        val reversedTail = vm.uiState.first { it.reverseOrder && it.loadedEndPage == 3 && !it.isPageSwitching }
+        assertEquals(3, reversedTail.currentPage)
+        assertEquals(3, reversedTail.loadedStartPage)
+        assertEquals(3, reversedTail.loadedEndPage)
+        assertEquals(listOf(22, 21), reversedTail.displayedReplies.map { it.floorNumber })
+        assertEquals(22, reversedTail.currentVisibleFloor)
+        assertEquals(22, reversedTail.pendingScrollFloor)
+        assertTrue(reversedTail.hasPreviousUnloadedPages)
+        assertFalse(reversedTail.hasMoreNextPages)
+
+        // Scrolling down in reverse mode calls prependPreviousPage() -> loads page 2 and appends descending
+        vm.prependPreviousPage()
+        val withPage2 = vm.uiState.first { it.loadedStartPage == 2 && !it.isPrependingPreviousPage }
+        assertEquals(2, withPage2.currentPage)
+        assertEquals(3, withPage2.loadedEndPage)
+        assertEquals(listOf(22, 21, 12, 11), withPage2.displayedReplies.map { it.floorNumber })
+        assertTrue(withPage2.hasPreviousUnloadedPages)
+
+        // Loading page 1 from cache completes full reverse stream
+        vm.prependPreviousPage()
+        val withPage1 = vm.uiState.first { it.loadedStartPage == 1 }
+        assertEquals(1, withPage1.currentPage)
+        assertEquals(listOf(22, 21, 12, 11, 2, 1), withPage1.displayedReplies.map { it.floorNumber })
+        assertFalse(withPage1.hasPreviousUnloadedPages)
+        assertEquals(listOf(1, 3, 2), requestedPages)
+
+        collectJob.cancel()
+    }
+
     private class InMemoryDraftRepository : DraftRepository {
         private val map = linkedMapOf<Pair<Long, String>, EditorDraft>()
         fun saveImmediate(draft: EditorDraft) {

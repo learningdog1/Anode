@@ -23,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -96,7 +97,7 @@ class TradeMarketReferenceRepositoryImpl(
     private val bodyCache = ConcurrentHashMap<Long, CachedTopicBody>()
     private val throttleMutex = Mutex()
     private val singleFlightMutex = Mutex()
-    private val inFlightSearches = LinkedHashMap<String, CompletableDeferred<TradeMarketReferenceState>>()
+    private val inFlightSearches = LinkedHashMap<String, CompletableDeferred<TradeMarketReferenceState?>>()
 
     @Volatile
     private var sharedTradeBoardSnapshot: SharedTradeBoardSnapshot? = null
@@ -212,71 +213,87 @@ class TradeMarketReferenceRepositoryImpl(
         }
 
         val cacheKey = buildQueryKey(cleanQuery)
-        val now = clockMillis()
 
-        // 1. Fresh non-empty remote cache hit -> zero network call.
-        remoteCache[cacheKey]?.takeIf { it.isFresh(now) }?.let { cached ->
-            return analyzeLocal(cleanQuery, includeBuyRequests, excludeTopicId).copy(
-                searchStatus = MarketSearchStatus.SUCCESS,
-                lastRemoteSearchedAtMillis = cached.fetchedAtMillis,
-                hasRemoteResults = true,
-            )
-        }
+        while (true) {
+            val now = clockMillis()
 
-        // 2. Single-flight coalescing across concurrent requests for the same query.
-        var isLeader = false
-        val deferred = singleFlightMutex.withLock {
-            val existing = inFlightSearches[cacheKey]
-            if (existing != null && !existing.isCompleted) {
-                existing
-            } else {
-                isLeader = true
-                CompletableDeferred<TradeMarketReferenceState>().also { created ->
-                    inFlightSearches[cacheKey] = created
+            // 1. Fresh non-empty remote cache hit -> zero network call.
+            remoteCache[cacheKey]?.takeIf { it.isFresh(now) }?.let { cached ->
+                return analyzeLocal(cleanQuery, includeBuyRequests, excludeTopicId).copy(
+                    searchStatus = MarketSearchStatus.SUCCESS,
+                    lastRemoteSearchedAtMillis = cached.fetchedAtMillis,
+                    hasRemoteResults = true,
+                )
+            }
+
+            // 2. Single-flight coalescing across concurrent requests for the same query.
+            var isLeader = false
+            val deferred = singleFlightMutex.withLock {
+                val existing = inFlightSearches[cacheKey]
+                if (existing != null && !existing.isCompleted) {
+                    existing
+                } else {
+                    isLeader = true
+                    CompletableDeferred<TradeMarketReferenceState?>().also { created ->
+                        inFlightSearches[cacheKey] = created
+                    }
                 }
             }
-        }
 
-        if (!isLeader) {
-            val leaderResult = deferred.await()
-            return if (excludeTopicId != null && leaderResult.searchStatus == MarketSearchStatus.SUCCESS) {
-                analyzeLocal(cleanQuery, includeBuyRequests, excludeTopicId).copy(
-                    searchStatus = leaderResult.searchStatus,
-                    cooldownUntilEpochMillis = leaderResult.cooldownUntilEpochMillis,
-                    cooldownRemainingSeconds = leaderResult.cooldownRemainingSeconds,
-                    statusMessage = leaderResult.statusMessage,
-                    lastRemoteSearchedAtMillis = leaderResult.lastRemoteSearchedAtMillis,
-                    hasRemoteResults = leaderResult.hasRemoteResults,
-                )
-            } else {
-                leaderResult
+            if (!isLeader) {
+                // If the previous leader was cancelled, it completes with null so waiters retry cleanly
+                // instead of suffering collateral CancellationException.
+                val leaderResult = deferred.await() ?: continue
+                return if (excludeTopicId != null && leaderResult.searchStatus == MarketSearchStatus.SUCCESS) {
+                    analyzeLocal(cleanQuery, includeBuyRequests, excludeTopicId).copy(
+                        searchStatus = leaderResult.searchStatus,
+                        cooldownUntilEpochMillis = leaderResult.cooldownUntilEpochMillis,
+                        cooldownRemainingSeconds = leaderResult.cooldownRemainingSeconds,
+                        statusMessage = leaderResult.statusMessage,
+                        lastRemoteSearchedAtMillis = leaderResult.lastRemoteSearchedAtMillis,
+                        hasRemoteResults = leaderResult.hasRemoteResults,
+                    )
+                } else {
+                    leaderResult
+                }
             }
-        }
 
-        try {
-            val result = executeRemoteSearchLeader(
-                cleanQuery = cleanQuery,
-                cacheKey = cacheKey,
-                includeBuyRequests = includeBuyRequests,
-                excludeTopicId = excludeTopicId,
-            )
-            deferred.complete(result)
-            return result
-        } catch (c: CancellationException) {
-            deferred.cancel(c)
-            throw c
-        } catch (t: Throwable) {
-            val local = analyzeLocal(cleanQuery, includeBuyRequests, excludeTopicId)
-            val fallback = local.copy(
-                searchStatus = MarketSearchStatus.FAILED,
-                statusMessage = formatFriendlyFailureMessage(t, localSampleCount = local.distribution?.pricedTopicCount ?: 0),
-            )
-            deferred.complete(fallback)
-            return fallback
-        } finally {
-            singleFlightMutex.withLock {
-                if (inFlightSearches[cacheKey] === deferred) {
-                    inFlightSearches.remove(cacheKey)
+            try {
+                val result = executeRemoteSearchLeader(
+                    cleanQuery = cleanQuery,
+                    cacheKey = cacheKey,
+                    includeBuyRequests = includeBuyRequests,
+                    excludeTopicId = excludeTopicId,
+                )
+                deferred.complete(result)
+                return result
+            } catch (c: CancellationException) {
+                // Remove from inFlightSearches under NonCancellable BEFORE waking waiters with null
+                // so any coalesced waiter immediately promotes to a new leader cleanly.
+                withContext(NonCancellable) {
+                    singleFlightMutex.withLock {
+                        if (inFlightSearches[cacheKey] === deferred) {
+                            inFlightSearches.remove(cacheKey)
+                        }
+                    }
+                }
+                deferred.complete(null)
+                throw c
+            } catch (t: Throwable) {
+                val local = analyzeLocal(cleanQuery, includeBuyRequests, excludeTopicId)
+                val fallback = local.copy(
+                    searchStatus = MarketSearchStatus.FAILED,
+                    statusMessage = formatFriendlyFailureMessage(t, localSampleCount = local.distribution?.pricedTopicCount ?: 0),
+                )
+                deferred.complete(fallback)
+                return fallback
+            } finally {
+                withContext(NonCancellable) {
+                    singleFlightMutex.withLock {
+                        if (inFlightSearches[cacheKey] === deferred) {
+                            inFlightSearches.remove(cacheKey)
+                        }
+                    }
                 }
             }
         }
@@ -291,6 +308,8 @@ class TradeMarketReferenceRepositoryImpl(
         // Re-check cache / cooldown / min-interval under throttleMutex without holding lock across IO.
         val cachedHit: RemoteCacheEntry?
         val blockUntil: Long
+        var previousSearchAttemptAtMillis = 0L
+        var recordedAttemptAtMillis = 0L
         throttleMutex.withLock {
             val now = clockMillis()
             val fresh = remoteCache[cacheKey]?.takeIf { it.isFresh(now) }
@@ -304,7 +323,9 @@ class TradeMarketReferenceRepositoryImpl(
                 cachedHit = null
                 blockUntil = lastSearchAttemptAtMillis + searchMinIntervalMillis
             } else {
+                previousSearchAttemptAtMillis = lastSearchAttemptAtMillis
                 lastSearchAttemptAtMillis = now
+                recordedAttemptAtMillis = now
                 cachedHit = null
                 blockUntil = 0L
             }
@@ -328,6 +349,34 @@ class TradeMarketReferenceRepositoryImpl(
                 statusMessage = "搜索冷却中，请在 ${remainSec}s 后重试（已展示本地缓存分析）",
             )
         }
+
+        return try {
+            executeRemoteSearchLeaderUncached(
+                cleanQuery = cleanQuery,
+                cacheKey = cacheKey,
+                includeBuyRequests = includeBuyRequests,
+                excludeTopicId = excludeTopicId,
+            )
+        } catch (c: CancellationException) {
+            if (recordedAttemptAtMillis > 0L) {
+                withContext(NonCancellable) {
+                    throttleMutex.withLock {
+                        if (lastSearchAttemptAtMillis == recordedAttemptAtMillis) {
+                            lastSearchAttemptAtMillis = previousSearchAttemptAtMillis
+                        }
+                    }
+                }
+            }
+            throw c
+        }
+    }
+
+    private suspend fun executeRemoteSearchLeaderUncached(
+        cleanQuery: String,
+        cacheKey: String,
+        includeBuyRequests: Boolean,
+        excludeTopicId: Long?,
+    ): TradeMarketReferenceState {
 
         val fxState = resolveFxState(allowNetworkRefresh = true)
 

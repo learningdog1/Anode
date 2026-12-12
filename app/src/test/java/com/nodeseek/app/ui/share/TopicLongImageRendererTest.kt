@@ -427,4 +427,33 @@ class TopicLongImageRendererTest {
         assertEquals(2, computeLongImagePreviewSampleSize(4500))
         assertEquals(4, computeLongImagePreviewSampleSize(11200))
     }
+
+    @Test
+    fun `RefCountedAutoCloseable defers close while render is active and closes once on final release`() {
+        var closeCalls = 0
+        val resource = AutoCloseable { closeCalls++ }
+        val holder = RefCountedAutoCloseable(resource)
+
+        // Reuse across multiple renders before dispose
+        assertNotNull(holder.tryAcquire())
+        holder.release()
+        assertEquals(0, closeCalls)
+        assertFalse(holder.isClosed)
+
+        // Active render survives dispose() until release()
+        assertNotNull(holder.tryAcquire())
+        holder.dispose()
+        assertEquals("Must not close while an offscreen render is still using assets", 0, closeCalls)
+        assertFalse(holder.isClosed)
+        assertNull("New acquires after dispose must be rejected", holder.tryAcquire())
+
+        holder.release()
+        assertEquals(1, closeCalls)
+        assertTrue(holder.isClosed)
+
+        // Repeated dispose/release never double-closes
+        holder.dispose()
+        holder.release()
+        assertEquals(1, closeCalls)
+    }
 }

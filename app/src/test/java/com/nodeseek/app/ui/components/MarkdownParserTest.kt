@@ -932,4 +932,47 @@ class MarkdownParserTest {
         val fallbackBlocks = parseNodeSeekMarkdownBlocks(malformedTabs)
         assertEquals(listOf(MdBlock.Paragraph("降级正文内容")), fallbackBlocks)
     }
+
+    @Test
+    fun `GFM table mixed text and image cell skips intrinsic measurement to avoid SubcomposeLayout crash`() {
+        val mixedTableMd = """
+            | 项目 | 说明 | 截图 |
+            | --- | --- | --- |
+            | 线路 | 三网回程 | ![bench](https://img.example.com/bench.png) |
+        """.trimIndent()
+        val doc = parseNodeSeekMarkdownDocument(mixedTableMd)
+        val table = doc.blocks.single() as MdBlock.Table
+        assertNull(
+            "Mixed text+image table must stay in GfmTableCard Layout rather than image-only gallery",
+            extractImageTableCardsOrNull(table, doc.referenceLinks),
+        )
+        val cellBlocks = parseNodeSeekMarkdownBlocks(table.rows[0][2])
+        assertTrue(
+            "Image cell must parse as standalone image block (PulseZoomableImageCard branch)",
+            cellBlocks.singleOrNull() is MdBlock.ImageCard,
+        )
+
+        val imageCellWidth = resolveGfmTableCellIntrinsicWidth(
+            hasStandaloneImageCard = true,
+            imageCellMinPx = 320,
+            cellHorizontalPaddingPx = 24,
+            measureTextIntrinsicWidth = {
+                throw AssertionError("maxIntrinsicWidth must NEVER be called for cells containing PulseZoomableImageCard/BoxWithConstraints")
+            },
+        )
+        assertEquals(368, imageCellWidth)
+
+        var textMeasured = false
+        val textCellWidth = resolveGfmTableCellIntrinsicWidth(
+            hasStandaloneImageCard = false,
+            imageCellMinPx = 320,
+            cellHorizontalPaddingPx = 24,
+            measureTextIntrinsicWidth = {
+                textMeasured = true
+                180
+            },
+        )
+        assertTrue(textMeasured)
+        assertEquals(180, textCellWidth)
+    }
 }

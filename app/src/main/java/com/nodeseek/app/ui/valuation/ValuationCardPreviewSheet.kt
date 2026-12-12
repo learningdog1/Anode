@@ -47,7 +47,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -679,15 +678,6 @@ internal fun ValuationCardBitmapPreviewBox(
         null
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            previewBitmap?.let { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
-            }
-            previewBitmap = null
-        }
-    }
-
     if (!isInspection) {
         LaunchedEffect(request) {
             isRendering = true
@@ -700,12 +690,10 @@ internal fun ValuationCardBitmapPreviewBox(
             } catch (_: Throwable) {
                 null
             }
-            val old = previewBitmap
+            // Do not synchronously recycle preview Bitmaps handed to Compose Image(asImageBitmap());
+            // minSdk = 26 safely reclaims them via NativeAllocationRegistry after RenderThread finishes.
             previewBitmap = rendered
             isRendering = false
-            if (old != null && old !== rendered && !old.isRecycled) {
-                old.recycle()
-            }
         }
     }
 
@@ -731,9 +719,10 @@ internal fun ValuationCardBitmapPreviewBox(
             ?.takeIf { !it.isRecycled }
         when {
             activeBitmap != null -> {
+                val activeImageBitmap = remember(activeBitmap) { activeBitmap.asImageBitmap() }
                 Box(modifier = Modifier.fillMaxWidth()) {
                     Image(
-                        bitmap = activeBitmap.asImageBitmap(),
+                        bitmap = activeImageBitmap,
                         contentDescription = "估值参考卡片预览",
                         contentScale = ContentScale.FillWidth,
                         modifier = Modifier.fillMaxWidth(),
