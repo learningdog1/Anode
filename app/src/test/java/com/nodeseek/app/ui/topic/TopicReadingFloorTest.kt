@@ -4,7 +4,9 @@ import com.nodeseek.app.domain.model.FloorAuthor
 import com.nodeseek.app.domain.model.FloorComment
 import com.nodeseek.app.domain.model.TopicDetailPage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TopicReadingFloorTest {
@@ -190,5 +192,32 @@ class TopicReadingFloorTest {
         assertEquals(0, resolveReplyScrollIndex(reversed, 50))
         assertEquals(1, resolveReplyScrollIndex(reversed, 43))
         assertEquals(-1, resolveReplyScrollIndex(emptyList(), 10))
+    }
+
+    @Test
+    fun `formatJumpReturnFloorLabel formats OP and reply floors cleanly`() {
+        assertEquals("返回主楼", formatJumpReturnFloorLabel(0))
+        assertEquals("返回主楼", formatJumpReturnFloorLabel(-2))
+        assertEquals("返回 #1 楼", formatJumpReturnFloorLabel(1))
+        assertEquals("返回 #85 楼", formatJumpReturnFloorLabel(85))
+    }
+
+    @Test
+    fun `shouldExpandOpeningFloor prevents sudden OP expansion when multi-page reverse scroll loads page 1`() {
+        // Normal order: page 1 expands OP; subpages collapse unless user manually expanded
+        assertTrue(shouldExpandOpeningFloor(loadedStartPage = 1, totalPages = 3, reverseOrder = false, isOpExpandedOnSubPage = false))
+        assertFalse(shouldExpandOpeningFloor(loadedStartPage = 2, totalPages = 3, reverseOrder = false, isOpExpandedOnSubPage = false))
+        assertTrue(shouldExpandOpeningFloor(loadedStartPage = 2, totalPages = 3, reverseOrder = false, isOpExpandedOnSubPage = true))
+
+        // Single-page topic in reverse order keeps OP expanded
+        assertTrue(shouldExpandOpeningFloor(loadedStartPage = 1, totalPages = 1, reverseOrder = true, isOpExpandedOnSubPage = false))
+
+        // Multi-page reverse order keeps OP collapsed even when continuous bottom scrolling reaches page 1
+        assertFalse(shouldExpandOpeningFloor(loadedStartPage = 3, totalPages = 3, reverseOrder = true, isOpExpandedOnSubPage = false))
+        assertFalse(shouldExpandOpeningFloor(loadedStartPage = 2, totalPages = 3, reverseOrder = true, isOpExpandedOnSubPage = false))
+        assertFalse(shouldExpandOpeningFloor(loadedStartPage = 1, totalPages = 3, reverseOrder = true, isOpExpandedOnSubPage = false))
+
+        // Explicit user expand (or jumping back to #0) still expands OP in multi-page reverse order
+        assertTrue(shouldExpandOpeningFloor(loadedStartPage = 1, totalPages = 3, reverseOrder = true, isOpExpandedOnSubPage = true))
     }
 }

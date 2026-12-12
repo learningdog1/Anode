@@ -65,6 +65,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
@@ -161,6 +162,9 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.unit.Constraints
@@ -254,6 +258,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private data class TopicTrustInspectTarget(
     val uid: Long,
@@ -483,11 +488,18 @@ fun TopicDetailScreen(
         uiState.isPrependingPreviousPage,
         uiState.isPageSwitching,
         uiState.isInitialLoading,
+        uiState.pendingScrollFloor != null,
     ) {
         snapshotFlow { shouldLoadMoreAtBottom }
             .distinctUntilChanged()
             .collect { nearEnd ->
-                if (!nearEnd || uiState.isPageSwitching || uiState.isInitialLoading) return@collect
+                if (!nearEnd ||
+                    uiState.isPageSwitching ||
+                    uiState.isInitialLoading ||
+                    uiState.pendingScrollFloor != null
+                ) {
+                    return@collect
+                }
                 if (uiState.reverseOrder) {
                     if (uiState.hasPreviousUnloadedPages && !uiState.isPrependingPreviousPage) {
                         viewModel.prependPreviousPage()
@@ -529,12 +541,42 @@ fun TopicDetailScreen(
 
             if (replyIndex >= 0) {
                 val targetListIndex = prefixCount + replyIndex
-                lazyListState.scrollToItem(targetListIndex)
+                val indexDistance = abs(targetListIndex - lazyListState.firstVisibleItemIndex)
+                if (indexDistance <= 20 && !uiState.isInitialLoading && !uiState.isPageSwitching) {
+                    lazyListState.animateScrollToItem(targetListIndex)
+                } else {
+                    lazyListState.scrollToItem(targetListIndex)
+                }
                 viewModel.consumePendingScrollFloor()
             } else if (!uiState.isPageSwitching && !uiState.isInitialLoading) {
                 // No replies available on target page: scroll to replies section instead of jumping back to top
                 lazyListState.scrollToItem((prefixCount - 1).coerceAtLeast(0))
                 viewModel.consumePendingScrollFloor()
+            }
+        }
+    }
+
+    val jumpReturnDismissThresholdPx = with(LocalDensity.current) { 180.dp.toPx() }
+    var manualScrollDistanceSinceJump by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(uiState.jumpReturnToken, uiState.jumpReturnOriginFloor) {
+        manualScrollDistanceSinceJump = 0f
+    }
+    val jumpReturnOriginState = rememberUpdatedState(uiState.jumpReturnOriginFloor)
+    val jumpReturnDismissConnection = remember(jumpReturnDismissThresholdPx, viewModel) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput &&
+                    jumpReturnOriginState.value != null &&
+                    pendingScrollFloorState.value == null &&
+                    available.y != 0f
+                ) {
+                    manualScrollDistanceSinceJump += abs(available.y)
+                    if (manualScrollDistanceSinceJump >= jumpReturnDismissThresholdPx) {
+                        manualScrollDistanceSinceJump = 0f
+                        viewModel.dismissJumpReturnFloor()
+                    }
+                }
+                return Offset.Zero
             }
         }
     }
@@ -545,8 +587,9 @@ fun TopicDetailScreen(
         }
     }
 
-    val handleMarkdownUrlClick: (String) -> Unit = remember(
+    val handleMarkdownUrlClickFrom: (Int?, String) -> Unit = remember(
         topicId,
+        viewModel,
         onNavigateToUser,
         onNavigateToCategory,
         onOpenTopic,
@@ -555,12 +598,17 @@ fun TopicDetailScreen(
         onOpenInbox,
         uriHandler,
     ) {
-        { url ->
+        { sourceFloor, url ->
             openNodeSeekOrExternalUrl(
                 rawUrl = url,
                 uriHandler = uriHandler,
                 currentTopicId = topicId,
-                onJumpFloorInCurrentTopic = viewModel::jumpToFloor,
+                onJumpFloorInCurrentTopic = { targetFloor ->
+                    viewModel.jumpToFloorFromReference(
+                        floorNumber = targetFloor,
+                        sourceFloor = sourceFloor,
+                    )
+                },
                 onOpenTopic = onOpenTopic,
                 onOpenUser = onNavigateToUser,
                 onOpenCategory = onNavigateToCategory,
@@ -573,6 +621,10 @@ fun TopicDetailScreen(
                 },
             )
         }
+    }
+
+    val handleMarkdownUrlClick: (String) -> Unit = remember(handleMarkdownUrlClickFrom) {
+        { url -> handleMarkdownUrlClickFrom(null, url) }
     }
 
     val handleMarkdownUrlLongClick: (String) -> Unit = remember {
@@ -742,7 +794,9 @@ fun TopicDetailScreen(
                     PullToRefreshBox(
                         isRefreshing = uiState.isRefreshing,
                         onRefresh = viewModel::refreshCurrentPage,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .nestedScroll(jumpReturnDismissConnection),
                     ) {
                         LazyColumn(
                             state = lazyListState,
@@ -817,10 +871,16 @@ fun TopicDetailScreen(
                                 )
                             }
 
-                            // 2. Floor 0 Body (Expanded when Page 1 loaded; Collapsible Strip when started on Page > 1)
+                            // 2. Floor 0 Body (Expanded when Page 1 loaded in normal mode; Collapsible Strip on Sub-Page or Multi-Page Reverse Mode)
                             if (uiState.openingFloor != null || uiState.loadedStartPage > 1) {
                                 item(key = "floor_0") {
-                                    if (uiState.loadedStartPage == 1 || uiState.isOpExpandedOnSubPage) {
+                                    val expandOpeningFloor = shouldExpandOpeningFloor(
+                                        loadedStartPage = uiState.loadedStartPage,
+                                        totalPages = uiState.totalPages,
+                                        reverseOrder = uiState.reverseOrder,
+                                        isOpExpandedOnSubPage = uiState.isOpExpandedOnSubPage,
+                                    )
+                                    if (expandOpeningFloor) {
                                         val opening = uiState.openingFloor
                                         if (opening != null) {
                                             val detectedLuckySpec = remember(opening.markdownBody, topicId) {
@@ -831,7 +891,8 @@ fun TopicDetailScreen(
                                             }
                                             OpeningFloorArticleBody(
                                                 openingFloor = opening,
-                                                isSubPageExpanded = uiState.loadedStartPage > 1,
+                                                isSubPageExpanded = uiState.loadedStartPage > 1 ||
+                                                    (uiState.reverseOrder && uiState.totalPages > 1),
                                                 isBusy = uiState.busyCommentIds.contains(opening.commentId),
                                                 canEditTopic = uiState.canEditTopic,
                                                 nsAppWidgetController = viewModel.nsAppWidgetController,
@@ -842,8 +903,13 @@ fun TopicDetailScreen(
                                                 },
                                                 onCollapseSubPageOp = viewModel::toggleOpExpandedOnSubPage,
                                                 onMentionClick = viewModel::resolveAndNavigateToUser,
-                                                onFloorClick = viewModel::jumpToFloor,
-                                                onUrlClick = handleMarkdownUrlClick,
+                                                onFloorClick = { targetFloor ->
+                                                    viewModel.jumpToFloorFromReference(
+                                                        floorNumber = targetFloor,
+                                                        sourceFloor = 0,
+                                                    )
+                                                },
+                                                onUrlClick = { url -> handleMarkdownUrlClickFrom(0, url) },
                                                 onUrlLongClick = handleMarkdownUrlLongClick,
                                                 onUpvote = { viewModel.onUpvoteClicked(opening) },
                                                 onDrumstick = { viewModel.onDrumstickClicked(opening) },
@@ -857,6 +923,7 @@ fun TopicDetailScreen(
                                         CollapsedSubPageOpBar(
                                             currentPage = uiState.loadedStartPage,
                                             hasCachedOp = uiState.openingFloor != null,
+                                            isReverseOrder = uiState.reverseOrder,
                                             onExpandOp = viewModel::toggleOpExpandedOnSubPage,
                                             onGoFirstPage = { viewModel.selectPage(1) },
                                         )
@@ -954,8 +1021,13 @@ fun TopicDetailScreen(
                                             )
                                         },
                                         onMentionClick = viewModel::resolveAndNavigateToUser,
-                                        onFloorClick = viewModel::jumpToFloor,
-                                        onUrlClick = handleMarkdownUrlClick,
+                                        onFloorClick = { targetFloor ->
+                                            viewModel.jumpToFloorFromReference(
+                                                floorNumber = targetFloor,
+                                                sourceFloor = reply.floorNumber,
+                                            )
+                                        },
+                                        onUrlClick = { url -> handleMarkdownUrlClickFrom(reply.floorNumber, url) },
                                         onUrlLongClick = handleMarkdownUrlLongClick,
                                         onUpvote = { viewModel.onUpvoteClicked(reply) },
                                         onDrumstick = { viewModel.onDrumstickClicked(reply) },
@@ -1008,6 +1080,7 @@ fun TopicDetailScreen(
                                 visibleFloorFlow = viewModel.visibleFloor,
                                 totalFloors = uiState.estimatedTotalFloors,
                                 onOpenFloorJumpSheet = { viewModel.setFloorJumpSheetVisible(true) },
+                                onDragStarted = viewModel::dismissJumpReturnFloor,
                                 modifier = Modifier
                                     .align(Alignment.CenterEnd)
                                     .padding(end = 6.dp),
@@ -1016,6 +1089,19 @@ fun TopicDetailScreen(
                     }
                 }
             }
+
+            // Floating return-to-origin capsule above the bottom quick-reply bar after in-thread quote jumps
+            JumpReturnOriginCapsule(
+                originFloor = if (uiState.pageData != null) uiState.jumpReturnOriginFloor else null,
+                onReturnClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.returnToJumpOriginFloor()
+                },
+                onDismissClick = viewModel::dismissJumpReturnFloor,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            )
         }
     }
 
@@ -1102,9 +1188,12 @@ fun TopicDetailScreen(
             },
             onFloorClick = { floor ->
                 selectableSheetComment = null
-                viewModel.jumpToFloor(floor)
+                viewModel.jumpToFloorFromReference(
+                    floorNumber = floor,
+                    sourceFloor = comment.floorNumber,
+                )
             },
-            onUrlClick = handleMarkdownUrlClick,
+            onUrlClick = { url -> handleMarkdownUrlClickFrom(comment.floorNumber, url) },
         )
     }
 
@@ -1155,7 +1244,12 @@ fun TopicDetailScreen(
             onPhotoReadError = viewModel::onReplyPhotoReadError,
             onSubmit = viewModel::submitReply,
             onMentionClickInPreview = viewModel::resolveAndNavigateToUser,
-            onFloorClickInPreview = viewModel::jumpToFloor,
+            onFloorClickInPreview = { targetFloor ->
+                viewModel.jumpToFloorFromReference(
+                    floorNumber = targetFloor,
+                    sourceFloor = null,
+                )
+            },
             onUrlClickInPreview = handleMarkdownUrlClick,
             onOpenFullNetBench = onOpenFullNetBench,
             onOpenFullLiteSsh = onOpenFullLiteSsh,
@@ -1315,7 +1409,10 @@ fun TopicDetailScreen(
                 activeLuckyDrawMode = null
                 activeLuckyDrawSpec = null
                 if (targetPostId == topicId) {
-                    viewModel.jumpToFloor(targetFloor)
+                    viewModel.jumpToFloorFromReference(
+                        floorNumber = targetFloor,
+                        sourceFloor = null,
+                    )
                 } else {
                     onOpenTopic(targetPostId, targetFloor, "")
                 }
@@ -2432,9 +2529,15 @@ private fun OpeningFloorArticleBody(
 private fun CollapsedSubPageOpBar(
     currentPage: Int,
     hasCachedOp: Boolean,
+    isReverseOrder: Boolean = false,
     onExpandOp: () -> Unit,
     onGoFirstPage: () -> Unit,
 ) {
+    val labelText = when {
+        isReverseOrder && currentPage <= 1 -> "倒序浏览中 · 主楼已折叠"
+        isReverseOrder -> "倒序阅读至第 $currentPage 页 · 主楼已折叠"
+        else -> "正在阅读第 $currentPage 页 · 主楼已折叠"
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2450,7 +2553,7 @@ private fun CollapsedSubPageOpBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = "正在阅读第 $currentPage 页 · 主楼已折叠",
+            text = labelText,
             style = MaterialTheme.typography.labelMedium.withTabularNumbers(),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(1f),
@@ -2463,11 +2566,13 @@ private fun CollapsedSubPageOpBar(
                 Text("展开主楼", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
             }
         }
-        TextButton(
-            onClick = onGoFirstPage,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-        ) {
-            Text("回第 1 页", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+        if (currentPage > 1) {
+            TextButton(
+                onClick = onGoFirstPage,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            ) {
+                Text("回第 1 页", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+            }
         }
     }
 }
@@ -3508,6 +3613,124 @@ private fun LiveFloorJumpPill(
     }
 }
 
+@Composable
+private fun JumpReturnOriginCapsule(
+    originFloor: Int?,
+    onReturnClick: () -> Unit,
+    onDismissClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ext = NodePulseThemeTokens.extendedColors
+    val isDark = NodePulseThemeTokens.isDark
+    var lastOriginFloor by remember { mutableIntStateOf(0) }
+    if (originFloor != null) {
+        lastOriginFloor = originFloor
+    }
+    val label = formatJumpReturnFloorLabel(originFloor ?: lastOriginFloor)
+    val capsuleBg = ext.glassSurface.copy(alpha = if (isDark) 0.90f else 0.94f)
+    val capsuleBorder = blendColor(
+        source = ext.glassBorder,
+        target = MaterialTheme.colorScheme.primary,
+        fraction = if (isDark) 0.34f else 0.28f,
+    )
+
+    AnimatedVisibility(
+        visible = originFloor != null,
+        enter = fadeIn(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
+            slideInVertically(
+                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                initialOffsetY = { it / 2 },
+            ),
+        exit = fadeOut(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
+            slideOutVertically(
+                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                targetOffsetY = { it / 2 },
+            ),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier
+                .then(
+                    if (!isDark) {
+                        Modifier.shadow(
+                            elevation = PulseElevation.FloatingBar,
+                            shape = CircleShape,
+                            ambientColor = ext.softShadowColor,
+                            spotColor = ext.softShadowColor,
+                        )
+                    } else {
+                        Modifier
+                    },
+                )
+                .clip(CircleShape)
+                .background(capsuleBg)
+                .border(
+                    width = 0.9.dp,
+                    color = capsuleBorder,
+                    shape = CircleShape,
+                )
+                .padding(start = 4.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .pulseBouncyClickable(
+                        pressedScale = NodePulseMotion.chipPressScale,
+                        role = Role.Button,
+                        onClickLabel = label,
+                        onClick = onReturnClick,
+                    )
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardReturn,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge.withTabularNumbers(),
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .width(0.8.dp)
+                    .height(14.dp)
+                    .background(ext.cardBorder),
+            )
+
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = "关闭返回提示",
+                        onClick = onDismissClick,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "关闭返回提示",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+    }
+}
+
 // ── Right-Edge Draggable Floor Scrubber ───────────────────────────────────────
 
 @Composable
@@ -3516,6 +3739,7 @@ private fun RightEdgeFloorScrubber(
     visibleFloorFlow: StateFlow<Int>,
     totalFloors: Int,
     onOpenFloorJumpSheet: () -> Unit,
+    onDragStarted: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
@@ -3578,6 +3802,7 @@ private fun RightEdgeFloorScrubber(
                     detectVerticalDragGestures(
                         onDragStart = {
                             isDragging = true
+                            onDragStarted()
                             val maxIndex = (lazyListState.layoutInfo.totalItemsCount - 1).coerceAtLeast(1)
                             dragFraction = (lazyListState.firstVisibleItemIndex.toFloat() / maxIndex.toFloat())
                                 .coerceIn(0f, 1f)

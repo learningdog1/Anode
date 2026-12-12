@@ -146,3 +146,28 @@ internal fun resolveReplyScrollIndex(
     val nearestFloor = resolveNearestReplyFloor(displayedReplies, targetFloor) ?: return -1
     return displayedReplies.indexOfFirst { it.floorNumber == nearestFloor }
 }
+
+/**
+ * Formats the floating return-to-origin capsule label shown after an in-thread reference jump.
+ */
+internal fun formatJumpReturnFloorLabel(originFloor: Int): String =
+    if (originFloor <= 0) "返回主楼" else "返回 #$originFloor 楼"
+
+/**
+ * Decides whether the opening post (`floor_0`) should render expanded or stay collapsed as a
+ * compact bar.
+ *
+ * In normal ascending order, page 1 expands the OP as usual. In multi-page reverse order,
+ * keeping the OP collapsed until explicitly expanded prevents a sudden layout shift above the
+ * viewport when scrolling down continuously loads page 1 (`loadedStartPage` reaches 1).
+ */
+internal fun shouldExpandOpeningFloor(
+    loadedStartPage: Int,
+    totalPages: Int,
+    reverseOrder: Boolean,
+    isOpExpandedOnSubPage: Boolean,
+): Boolean {
+    if (isOpExpandedOnSubPage) return true
+    if (loadedStartPage > 1) return false
+    return !(reverseOrder && totalPages > 1)
+}

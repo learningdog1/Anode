@@ -46,8 +46,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -356,8 +359,20 @@ fun PulseTopicCard(
 
     val hasCategoryTag = showCategoryTag &&
         (topic.categorySlug.isNotBlank() || topic.categoryName.isNotBlank())
-    val resumeBadgeText = resumeBadgeTextOverride?.takeIf { it.isNotBlank() }
-        ?: topic.lastReadFloor?.takeIf { it > 0 }?.let { "读至 #$it 楼" }
+    val hasResumeOverride = !resumeBadgeTextOverride.isNullOrBlank()
+    val unreadNewReplies = if (hasResumeOverride) {
+        0
+    } else {
+        computeTopicUnreadNewReplies(
+            lastReadFloor = topic.lastReadFloor,
+            replyCount = topic.replyCount,
+        )
+    }
+    val resumeBadgeText = resolveTopicResumeBadgeText(
+        lastReadFloor = topic.lastReadFloor,
+        replyCount = topic.replyCount,
+        resumeBadgeTextOverride = resumeBadgeTextOverride,
+    )
 
     Box(
         modifier = modifier
@@ -624,6 +639,32 @@ fun PulseTopicCard(
                         ) {
                             if (resumeBadgeText != null) {
                                 val resumeShape = RoundedCornerShape(metrics.footerBadgeCornerRadius)
+                                val hasNewReplies = unreadNewReplies > 0
+                                val primaryTint = MaterialTheme.colorScheme.primary
+                                val badgeAnnotatedText = remember(resumeBadgeText, hasNewReplies, primaryTint) {
+                                    val separator = " · "
+                                    val splitIndex = if (hasNewReplies) resumeBadgeText.indexOf(separator) else -1
+                                    if (splitIndex > 0) {
+                                        buildAnnotatedString {
+                                            withStyle(SpanStyle(color = primaryTint.copy(alpha = 0.86f))) {
+                                                append(resumeBadgeText.substring(0, splitIndex))
+                                            }
+                                            withStyle(SpanStyle(color = primaryTint.copy(alpha = 0.56f))) {
+                                                append(separator)
+                                            }
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = primaryTint,
+                                                    fontWeight = FontWeight.Bold,
+                                                ),
+                                            ) {
+                                                append(resumeBadgeText.substring(splitIndex + separator.length))
+                                            }
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                }
                                 Row(
                                     modifier = Modifier
                                         .align(Alignment.CenterVertically)
@@ -631,12 +672,19 @@ fun PulseTopicCard(
                                         .clip(resumeShape)
                                         .background(
                                             MaterialTheme.colorScheme.primaryContainer.copy(
-                                                alpha = if (isDark) 0.40f else 0.58f,
+                                                alpha = when {
+                                                    hasNewReplies && isDark -> 0.52f
+                                                    hasNewReplies -> 0.72f
+                                                    isDark -> 0.40f
+                                                    else -> 0.58f
+                                                },
                                             ),
                                         )
                                         .border(
                                             width = 0.7.dp,
-                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                                            color = primaryTint.copy(
+                                                alpha = if (hasNewReplies) 0.36f else 0.22f,
+                                            ),
                                             shape = resumeShape,
                                         )
                                         .padding(
@@ -645,15 +693,27 @@ fun PulseTopicCard(
                                         ),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        text = resumeBadgeText,
-                                        style = footerPillTextStyle.withTabularNumbers(),
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    if (badgeAnnotatedText != null) {
+                                        Text(
+                                            text = badgeAnnotatedText,
+                                            style = footerPillTextStyle.withTabularNumbers(),
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = primaryTint,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    } else {
+                                        Text(
+                                            text = resumeBadgeText,
+                                            style = footerPillTextStyle.withTabularNumbers(),
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = primaryTint,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
 
@@ -714,6 +774,45 @@ fun PulseTopicCard(
                 )
             }
         }
+    }
+}
+
+/**
+ * Computes unread new replies since [lastReadFloor] under NodeSeek's floor numbering convention:
+ * `#0` is the opening post (OP) and `#1..#replyCount` are replies, so reading to the last floor
+ * yields `lastReadFloor == replyCount` and strictly `0` new replies (no off-by-1).
+ */
+internal fun computeTopicUnreadNewReplies(
+    lastReadFloor: Int?,
+    replyCount: Int,
+): Int {
+    val readFloor = lastReadFloor?.takeIf { it > 0 } ?: return 0
+    return (replyCount - readFloor).coerceAtLeast(0)
+}
+
+/**
+ * Resolves the resume progress pill label for [PulseTopicCard].
+ *
+ * - Returns [resumeBadgeTextOverride] unchanged when non-blank.
+ * - Returns `null` when [lastReadFloor] is absent or `<= 0`.
+ * - Upgrades `读至 #N 楼` to `读至 #N 楼 · +M 新` when [replyCount] exceeds [lastReadFloor].
+ */
+internal fun resolveTopicResumeBadgeText(
+    lastReadFloor: Int?,
+    replyCount: Int,
+    resumeBadgeTextOverride: String? = null,
+): String? {
+    val overrideText = resumeBadgeTextOverride?.takeIf { it.isNotBlank() }
+    if (overrideText != null) return overrideText
+    val readFloor = lastReadFloor?.takeIf { it > 0 } ?: return null
+    val newReplies = computeTopicUnreadNewReplies(
+        lastReadFloor = readFloor,
+        replyCount = replyCount,
+    )
+    return if (newReplies > 0) {
+        "读至 #$readFloor 楼 · +$newReplies 新"
+    } else {
+        "读至 #$readFloor 楼"
     }
 }
 
