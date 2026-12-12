@@ -26,7 +26,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -36,6 +39,8 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.math.BigDecimal
 import java.time.Clock
 import java.time.LocalDate
@@ -299,11 +304,17 @@ class DomainAssetsViewModel(
                     _snackbarChannel.trySend("已刷新汇率，暂未录入域名资产")
                     return@launch
                 }
-                var updatedCount = 0
-                for (asset in domains) {
-                    val didUpdate = refreshSingleAssetSuspend(asset.id, emitSnackbar = false)
-                    if (didUpdate) updatedCount++
+                val semaphore = Semaphore(BATCH_REFRESH_CONCURRENCY)
+                val outcomes = coroutineScope {
+                    domains.map { asset ->
+                        async {
+                            semaphore.withPermit {
+                                refreshSingleAssetSuspend(asset.id, emitSnackbar = false)
+                            }
+                        }
+                    }.awaitAll()
                 }
+                val updatedCount = outcomes.count { it }
                 _snackbarChannel.trySend(
                     if (updatedCount > 0) {
                         "已刷新 $updatedCount/${domains.size} 个域名的 RDAP 与 TLS 状态"
@@ -387,38 +398,9 @@ class DomainAssetsViewModel(
                     return@launch
                 }
                 res.onSuccess { rdap ->
-                    val registrar = rdap.registrarName?.trim().orEmpty()
-                    val isDifferentDomain = current.domainName.isNotBlank() &&
-                        !current.domainName.trim().equals(rdap.domainName, ignoreCase = true)
-                    val shouldUpdateDraftTlsHost = current.tlsHost.isBlank() ||
-                        current.tlsHost.trim().equals(current.domainName.trim(), ignoreCase = true)
-                    val shouldUpdateNickname = current.nickname.isBlank() ||
-                        (isDifferentDomain && current.nickname.trim().equals(current.domainName.trim(), ignoreCase = true))
-                    val nextRegistrar = when {
-                        registrar.isNotEmpty() -> registrar
-                        isDifferentDomain -> ""
-                        else -> current.registrarName
-                    }
-                    val nextProvider = when {
-                        registrar.isNotEmpty() -> registrar
-                        isDifferentDomain -> ""
-                        else -> current.providerName
-                    }
-                    _assetEditorDraft.value = current.copy(
-                        assetType = FleetAssetType.DOMAIN_CERT,
-                        domainName = rdap.domainName,
-                        nickname = if (shouldUpdateNickname) rdap.domainName else current.nickname,
-                        registrarName = nextRegistrar,
-                        providerName = nextProvider,
-                        expiryDateIso = rdap.expiryDateIso ?: current.expiryDateIso,
-                        domainCreatedIso = rdap.registrationDateIso ?: if (isDifferentDomain) null else current.domainCreatedIso,
-                        rdapSyncedAtEpochMillis = rdap.fetchedAtEpochMillis,
-                        rdapStatusTags = rdap.statuses,
-                        tlsHost = if (shouldUpdateDraftTlsHost) rdap.domainName else current.tlsHost,
-                        rdapSyncRevision = current.rdapSyncRevision + 1,
-                    )
+                    val (updatedDraft, summary) = DomainAssetInspectionHelper.applyRdapToDraft(current, rdap)
+                    _assetEditorDraft.value = updatedDraft
                     _rdapLookupError.value = null
-                    val summary = rdap.toSyncSummary()
                     _rdapSyncSummary.value = summary
                     _snackbarChannel.trySend(summary)
                 }.onFailure { err ->
@@ -457,41 +439,17 @@ class DomainAssetsViewModel(
                     return@launch
                 }
                 res.onSuccess { tls ->
-                    _assetEditorDraft.value = current.copy(
-                        tlsHost = tls.host,
-                        tlsPort = tls.port.toString(),
-                        tlsExpiresAtEpochMillis = tls.notAfterEpochMillis,
-                        tlsIssuer = tls.issuer,
-                        tlsSubject = tls.subject,
-                        tlsCheckedAtEpochMillis = tls.checkedAtEpochMillis,
-                        tlsCheckError = if (tls.isExpired) {
-                            tls.formatExpiredNotice()
-                        } else if (!tls.isTrusted) {
-                            tls.warningMessage ?: "证书未受系统信任"
-                        } else {
-                            null
-                        },
-                        tlsCheckRevision = current.tlsCheckRevision + 1,
-                    )
-                    val summaryMsg = buildString {
-                        if (tls.isExpired) {
-                            append(tls.formatExpiredNotice())
-                        } else {
-                            append("TLS 剩余 ${tls.daysRemaining} 天")
-                        }
-                        if (tls.issuer.isNotBlank()) append(" · ${tls.issuer}")
-                        append(" · 到期 ${tls.expiresDateIso}")
-                        if (!tls.isTrusted && !tls.isExpired) append(" (未受信任)")
-                    }
+                    val (updatedDraft, summaryMsg) = DomainAssetInspectionHelper.applyTlsSuccessToDraft(current, tls)
+                    _assetEditorDraft.value = updatedDraft
                     _tlsCheckResultMessage.value = summaryMsg
                 }.onFailure { err ->
                     val errMsg = err.message ?: "HTTPS 证书检测失败"
-                    _assetEditorDraft.value = current.copy(
-                        tlsHost = cleanHost,
-                        tlsPort = cleanPort.toString(),
-                        tlsCheckedAtEpochMillis = nowMillisProvider(),
-                        tlsCheckError = errMsg,
-                        tlsCheckRevision = current.tlsCheckRevision + 1,
+                    _assetEditorDraft.value = DomainAssetInspectionHelper.applyTlsFailureToDraft(
+                        current = current,
+                        cleanHost = cleanHost,
+                        cleanPort = cleanPort,
+                        errorMessage = errMsg,
+                        checkedAtEpochMillis = nowMillisProvider(),
                     )
                     _tlsCheckResultMessage.value = errMsg
                 }
@@ -529,77 +487,29 @@ class DomainAssetsViewModel(
         val seq = seqCounter.incrementAndGet()
         _refreshingDomainAssetIds.value = _refreshingDomainAssetIds.value + assetId
         return try {
-            var rdapResult: DomainRdapResult? = null
-            var tlsResult: TlsCertificateInspectionResult? = null
-            var tlsFailureMessage: String? = null
-            var rdapOk = false
-            var tlsOk = false
-            if (domain != null) {
-                effectiveRdapClient.lookupDomain(domain).onSuccess { rdap ->
-                    rdapOk = true
-                    rdapResult = rdap
-                }
-            }
-            if (tlsTarget != null) {
-                effectiveTlsInspector.inspect(tlsTarget.first, tlsTarget.second).onSuccess { tls ->
-                    tlsOk = true
-                    tlsResult = tls
-                }.onFailure { err ->
-                    tlsFailureMessage = err.message ?: "HTTPS 证书检测失败"
-                }
-            }
+            val outcome = DomainAssetInspectionHelper.inspectDomainAndTlsParallel(
+                domain = domain,
+                tlsTarget = tlsTarget,
+                rdapClient = effectiveRdapClient,
+                tlsInspector = effectiveTlsInspector,
+            )
             if (seqCounter.get() != seq) {
                 return false
             }
             val latestAsset = fleetRepository.assetsFlow.value.firstOrNull { it.id == assetId }
                 ?: return false
-            var updated = latestAsset
-            rdapResult?.let { rdap ->
-                val registrar = rdap.registrarName?.trim().orEmpty()
-                updated = updated.copy(
-                    domainName = rdap.domainName,
-                    registrarName = registrar.ifBlank { updated.registrarName },
-                    providerName = registrar.ifBlank { updated.providerName },
-                    expiryDateIso = rdap.expiryDateIso ?: updated.expiryDateIso,
-                    domainCreatedIso = rdap.registrationDateIso ?: updated.domainCreatedIso,
-                    rdapSyncedAtEpochMillis = rdap.fetchedAtEpochMillis,
-                    rdapStatusTags = rdap.statuses,
-                )
-            }
-            val tls = tlsResult
-            if (tls != null) {
-                updated = updated.copy(
-                    tlsHost = tls.host,
-                    tlsPort = tls.port,
-                    tlsExpiresAtEpochMillis = tls.notAfterEpochMillis,
-                    tlsIssuer = tls.issuer,
-                    tlsSubject = tls.subject,
-                    tlsCheckedAtEpochMillis = tls.checkedAtEpochMillis,
-                    tlsCheckError = if (tls.isExpired) {
-                        tls.formatExpiredNotice()
-                    } else if (!tls.isTrusted) {
-                        tls.warningMessage ?: "证书未受系统信任"
-                    } else {
-                        null
-                    },
-                )
-            } else if (tlsFailureMessage != null) {
-                updated = updated.copy(
-                    tlsCheckedAtEpochMillis = nowMillisProvider(),
-                    tlsCheckError = tlsFailureMessage,
-                )
-            }
+            val updated = DomainAssetInspectionHelper.applyInspectionOutcomeToAsset(
+                latestAsset = latestAsset,
+                outcome = outcome,
+                nowMillis = nowMillisProvider(),
+            )
             fleetRepository.upsertAsset(updated)
             if (emitSnackbar) {
-                val msg = when {
-                    rdapOk && tlsOk -> "已刷新「${updated.nickname}」RDAP 与 TLS 证书状态"
-                    rdapOk -> "已刷新「${updated.nickname}」RDAP 信息"
-                    tlsOk -> "已更新「${updated.nickname}」TLS 证书剩余天数"
-                    else -> "未能拉取「${updated.nickname}」的 RDAP/TLS 更新"
-                }
-                _snackbarChannel.trySend(msg)
+                _snackbarChannel.trySend(
+                    DomainAssetInspectionHelper.formatSingleAssetRefreshMessage(updated, outcome),
+                )
             }
-            rdapOk || tlsOk
+            outcome.rdapOk || outcome.tlsOk
         } finally {
             if (seqCounter.get() == seq) {
                 _refreshingDomainAssetIds.value = _refreshingDomainAssetIds.value - assetId
@@ -721,6 +631,7 @@ class DomainAssetsViewModel(
 
     companion object {
         const val TLS_WARNING_DAYS_THRESHOLD = 14L
+        internal const val BATCH_REFRESH_CONCURRENCY = 4
 
         fun factory(
             fleetRepository: FleetRepository,

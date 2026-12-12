@@ -627,6 +627,7 @@ data class FleetAlertTrackerState(
     val activeOutageNotifiedKeys: Set<String> = emptySet(),
     val notifiedRenewalKeys: Set<String> = emptySet(),
     val notifiedTrafficCycleKeys: Set<String> = emptySet(),
+    val notifiedTlsExpiryKeys: Set<String> = emptySet(),
 )
 
 /**
@@ -664,6 +665,16 @@ sealed interface FleetAlertTransition {
         val predictedExhaustionDateIso: String? = null,
         val exhaustionForecastText: String? = null,
     ) : FleetAlertTransition
+
+    data class TlsCertificateExpiring(
+        val asset: VpsAssetRecord,
+        val host: String,
+        val port: Int,
+        val expiresAtEpochMillis: Long,
+        val expiresDateIso: String,
+        val daysRemaining: Long,
+        val issuer: String = "",
+    ) : FleetAlertTransition
 }
 
 /**
@@ -680,6 +691,7 @@ data class FleetMonitorCheckReport(
     val trafficAlerts: List<FleetAlertTransition.TrafficThresholdReached> = emptyList(),
     val checkedAtEpochMillis: Long = 0L,
     val autoRolledRenewals: List<AssetRenewalResult> = emptyList(),
+    val tlsExpiryAlerts: List<FleetAlertTransition.TlsCertificateExpiring> = emptyList(),
 )
 
 /**

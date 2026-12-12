@@ -11,10 +11,12 @@ import androidx.annotation.RequiresApi
 import com.nodeseek.app.domain.netbench.DirectBindFailureReason
 import com.nodeseek.app.domain.netbench.IpFamily
 import com.nodeseek.app.domain.netbench.NetBenchNetworkSelector
+import kotlinx.coroutines.CancellationException
 import java.io.FileDescriptor
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class TracerouteProbeProtocol(val label: String) {
     ICMP("ICMP"),
@@ -118,6 +120,30 @@ interface TracerouteKernelOps {
             closeQuietly(fd)
         }
     }
+
+    @Throws(Exception::class)
+    fun probeHopCancellable(
+        targetAddress: InetAddress,
+        ipFamily: IpFamily,
+        ttl: Int,
+        identifier: Int,
+        sequence: Int,
+        timeoutMs: Int,
+        channel: NetBenchSocketChannel?,
+        protocol: TracerouteProbeProtocol = TracerouteProbeProtocol.ICMP,
+        targetPort: Int = DEFAULT_TCP_PROBE_PORT,
+        cancelFlag: AtomicBoolean? = null,
+    ): TracerouteProbeReply = probeHop(
+        targetAddress = targetAddress,
+        ipFamily = ipFamily,
+        ttl = ttl,
+        identifier = identifier,
+        sequence = sequence,
+        timeoutMs = timeoutMs,
+        channel = channel,
+        protocol = protocol,
+        targetPort = targetPort,
+    )
 
     fun closeQuietly(fd: FileDescriptor)
 
@@ -587,33 +613,69 @@ class AndroidOsTracerouteKernelOps internal constructor(
         channel: NetBenchSocketChannel?,
         protocol: TracerouteProbeProtocol,
         targetPort: Int,
-    ): TracerouteProbeReply = when (protocol) {
-        TracerouteProbeProtocol.ICMP -> probeHopIcmp(
-            targetAddress = targetAddress,
-            ipFamily = ipFamily,
-            ttl = ttl,
-            identifier = identifier,
-            sequence = sequence,
-            timeoutMs = timeoutMs,
-            channel = channel,
-        )
-        TracerouteProbeProtocol.UDP -> probeHopUdp(
-            targetAddress = targetAddress,
-            ipFamily = ipFamily,
-            ttl = ttl,
-            sequence = sequence,
-            timeoutMs = timeoutMs,
-            channel = channel,
-        )
-        TracerouteProbeProtocol.TCP -> probeHopTcp(
-            targetAddress = targetAddress,
-            ipFamily = ipFamily,
-            ttl = ttl,
-            sequence = sequence,
-            timeoutMs = timeoutMs,
-            channel = channel,
-            targetPort = targetPort,
-        )
+    ): TracerouteProbeReply = probeHopCancellable(
+        targetAddress = targetAddress,
+        ipFamily = ipFamily,
+        ttl = ttl,
+        identifier = identifier,
+        sequence = sequence,
+        timeoutMs = timeoutMs,
+        channel = channel,
+        protocol = protocol,
+        targetPort = targetPort,
+        cancelFlag = null,
+    )
+
+    override fun probeHopCancellable(
+        targetAddress: InetAddress,
+        ipFamily: IpFamily,
+        ttl: Int,
+        identifier: Int,
+        sequence: Int,
+        timeoutMs: Int,
+        channel: NetBenchSocketChannel?,
+        protocol: TracerouteProbeProtocol,
+        targetPort: Int,
+        cancelFlag: AtomicBoolean?,
+    ): TracerouteProbeReply {
+        throwIfCancelled(cancelFlag)
+        return when (protocol) {
+            TracerouteProbeProtocol.ICMP -> probeHopIcmp(
+                targetAddress = targetAddress,
+                ipFamily = ipFamily,
+                ttl = ttl,
+                identifier = identifier,
+                sequence = sequence,
+                timeoutMs = timeoutMs,
+                channel = channel,
+                cancelFlag = cancelFlag,
+            )
+            TracerouteProbeProtocol.UDP -> probeHopUdp(
+                targetAddress = targetAddress,
+                ipFamily = ipFamily,
+                ttl = ttl,
+                sequence = sequence,
+                timeoutMs = timeoutMs,
+                channel = channel,
+                cancelFlag = cancelFlag,
+            )
+            TracerouteProbeProtocol.TCP -> probeHopTcp(
+                targetAddress = targetAddress,
+                ipFamily = ipFamily,
+                ttl = ttl,
+                sequence = sequence,
+                timeoutMs = timeoutMs,
+                channel = channel,
+                targetPort = targetPort,
+                cancelFlag = cancelFlag,
+            )
+        }
+    }
+
+    private fun throwIfCancelled(cancelFlag: AtomicBoolean?) {
+        if (cancelFlag?.get() == true || Thread.currentThread().isInterrupted) {
+            throw CancellationException("Traceroute 探测已取消")
+        }
     }
 
     private fun probeHopIcmp(
@@ -624,7 +686,9 @@ class AndroidOsTracerouteKernelOps internal constructor(
         sequence: Int,
         timeoutMs: Int,
         channel: NetBenchSocketChannel?,
+        cancelFlag: AtomicBoolean?,
     ): TracerouteProbeReply {
+        throwIfCancelled(cancelFlag)
         val fd = openBoundSocket(ipFamily, channel)
         try {
             syscalls.setTtl(fd, ipFamily, ttl)
@@ -644,6 +708,7 @@ class AndroidOsTracerouteKernelOps internal constructor(
                 expectedSequence = sequence,
                 startNanos = sendNanos,
                 timeoutMs = timeoutMs,
+                cancelFlag = cancelFlag,
             )
         } finally {
             syscalls.closeQuietly(fd)
@@ -657,6 +722,7 @@ class AndroidOsTracerouteKernelOps internal constructor(
         expectedSequence: Int,
         startNanos: Long,
         timeoutMs: Int,
+        cancelFlag: AtomicBoolean? = null,
     ): TracerouteProbeReply {
         val deadlineNanos = startNanos + timeoutMs.coerceAtLeast(50) * 1_000_000L
         val recvBuffer = ByteArray(512)
@@ -664,6 +730,7 @@ class AndroidOsTracerouteKernelOps internal constructor(
         val pollInMask = OsConstants.POLLIN.takeIf { it != 0 } ?: LINUX_POLLIN
 
         while (true) {
+            throwIfCancelled(cancelFlag)
             val remainingMs = ((deadlineNanos - nanoClock()) / 1_000_000L).toInt()
             if (remainingMs <= 0) {
                 return TracerouteProbeReply(
@@ -675,6 +742,7 @@ class AndroidOsTracerouteKernelOps internal constructor(
                 )
             }
             val revents = syscalls.pollEvents(fd, remainingMs.coerceAtMost(50))
+            throwIfCancelled(cancelFlag)
             if (revents == 0) continue
 
             if ((revents and pollErrMask) != 0) {
@@ -736,7 +804,9 @@ class AndroidOsTracerouteKernelOps internal constructor(
         sequence: Int,
         timeoutMs: Int,
         channel: NetBenchSocketChannel?,
+        cancelFlag: AtomicBoolean?,
     ): TracerouteProbeReply {
+        throwIfCancelled(cancelFlag)
         val fd = syscalls.openNonBlockingUdpSocket(ipFamily)
         try {
             if (channel != null && channel.supportsFileDescriptorBind) {
@@ -759,6 +829,7 @@ class AndroidOsTracerouteKernelOps internal constructor(
             val recvBuf = ByteArray(128)
 
             while (true) {
+                throwIfCancelled(cancelFlag)
                 val remainingMs = ((deadlineNanos - nanoClock()) / 1_000_000L).toInt()
                 if (remainingMs <= 0) {
                     return TracerouteProbeReply(
@@ -770,6 +841,7 @@ class AndroidOsTracerouteKernelOps internal constructor(
                     )
                 }
                 val revents = syscalls.pollEvents(fd, remainingMs.coerceAtMost(50))
+                throwIfCancelled(cancelFlag)
                 if (revents == 0) continue
 
                 if ((revents and pollErrMask) != 0) {
@@ -844,7 +916,9 @@ class AndroidOsTracerouteKernelOps internal constructor(
         timeoutMs: Int,
         channel: NetBenchSocketChannel?,
         targetPort: Int,
+        cancelFlag: AtomicBoolean?,
     ): TracerouteProbeReply {
+        throwIfCancelled(cancelFlag)
         val fd = syscalls.openNonBlockingTcpSocket(ipFamily)
         try {
             if (channel != null && channel.supportsFileDescriptorBind) {
@@ -889,6 +963,7 @@ class AndroidOsTracerouteKernelOps internal constructor(
             val econnrefused = OsConstants.ECONNREFUSED.takeIf { it != 0 } ?: PosixErrnoTable.LINUX_ECONNREFUSED
 
             while (true) {
+                throwIfCancelled(cancelFlag)
                 val remainingMs = ((deadlineNanos - nanoClock()) / 1_000_000L).toInt()
                 if (remainingMs <= 0) {
                     return TracerouteProbeReply(
@@ -904,6 +979,7 @@ class AndroidOsTracerouteKernelOps internal constructor(
                     eventsMask = pollOutMask or pollErrMask,
                     timeoutMs = remainingMs.coerceAtMost(50),
                 )
+                throwIfCancelled(cancelFlag)
                 if (revents == 0) continue
 
                 val hasErrOrHup = (revents and (pollErrMask or pollHupMask)) != 0
@@ -988,9 +1064,9 @@ class AndroidOsTracerouteKernelOps internal constructor(
     }
 
     private fun drainPendingErrors(fd: FileDescriptor, ipFamily: IpFamily) {
-        repeat(8) {
-            val drained = runCatching { syscalls.recvErrQueue(fd, ipFamily) }.getOrNull() ?: return@repeat
-            if (drained.offenderIp == null && drained.origin == 0) return@repeat
+        for (i in 0 until 8) {
+            val drained = runCatching { syscalls.recvErrQueue(fd, ipFamily) }.getOrNull() ?: break
+            if (drained.offenderIp == null && drained.origin == 0) break
         }
         runCatching { syscalls.getSocketError(fd) }
     }

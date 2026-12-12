@@ -265,6 +265,11 @@ class MyServersViewModel(
 
     private val probeRefreshMutex = Mutex()
     private val manualRefreshRequested = AtomicBoolean(false)
+    private data class PanelPollBackoffState(
+        val consecutiveFailures: Int = 0,
+        val nextEligibleAtMillis: Long = 0L,
+    )
+    private val panelPollBackoffByPanelId = ConcurrentHashMap<String, PanelPollBackoffState>()
     private val panelTestSeq = AtomicLong(0L)
     private var panelTestJob: Job? = null
     private val rdapLookupSeq = AtomicLong(0L)
@@ -686,6 +691,7 @@ class MyServersViewModel(
         viewModelScope.launch {
             try {
                 val saved = fleetRepository.upsertPanel(config)
+                panelPollBackoffByPanelId.remove(saved.id)
                 _panelSaveError.value = null
                 _panelSaveSuccessVersion.value += 1L
                 syncBackgroundSchedule()
@@ -707,6 +713,7 @@ class MyServersViewModel(
         viewModelScope.launch {
             try {
                 fleetRepository.deletePanel(panelId)
+                panelPollBackoffByPanelId.remove(panelId)
                 syncBackgroundSchedule()
                 _snackbarChannel.trySend("已移除探针面板")
             } catch (c: CancellationException) {
@@ -721,6 +728,7 @@ class MyServersViewModel(
         viewModelScope.launch {
             try {
                 fleetRepository.upsertPanel(panel.copy(notifyOnOffline = notifyOnOffline))
+                panelPollBackoffByPanelId.remove(panel.id)
                 syncBackgroundSchedule()
             } catch (c: CancellationException) {
                 throw c
@@ -746,6 +754,7 @@ class MyServersViewModel(
 
     fun refreshAllProbes() {
         if (!manualRefreshRequested.compareAndSet(false, true)) return
+        panelPollBackoffByPanelId.clear()
         viewModelScope.launch {
             try {
                 val summary = probeRefreshMutex.withLock {
@@ -772,19 +781,65 @@ class MyServersViewModel(
 
     suspend fun refreshProbesSilently() {
         if (!fleetRepository.isPersistedStateLoadedFlow.value) return
-        if (!fleetRepository.panelsFlow.value.any { it.enabled }) return
+        val enabledPanels = fleetRepository.panelsFlow.value.filter { it.enabled }
+        if (enabledPanels.isEmpty()) {
+            panelPollBackoffByPanelId.clear()
+            return
+        }
+        val enabledPanelIds = enabledPanels.mapTo(HashSet()) { it.id }
+        panelPollBackoffByPanelId.keys.retainAll(enabledPanelIds)
+
+        val nowBefore = nowMillisProvider()
+        val eligiblePanelIds = enabledPanels
+            .filter { panel ->
+                val state = panelPollBackoffByPanelId[panel.id]
+                state == null || nowBefore >= state.nextEligibleAtMillis
+            }
+            .mapTo(LinkedHashSet()) { it.id }
+        if (eligiblePanelIds.isEmpty()) return
+
         if (manualRefreshRequested.get()) return
         if (!probeRefreshMutex.tryLock()) return
         try {
-            fleetRepository.refreshAllPanels(silent = true)
+            val summary = if (eligiblePanelIds.size == enabledPanelIds.size) {
+                fleetRepository.refreshAllPanels(silent = true)
+            } else {
+                fleetRepository.refreshPanelsSilently(eligiblePanelIds)
+            }
+            val nowAfter = nowMillisProvider()
+            for (panelId in eligiblePanelIds) {
+                if (panelId in summary.failedPanelErrors) {
+                    val prevFailures = panelPollBackoffByPanelId[panelId]?.consecutiveFailures ?: 0
+                    val nextFailures = prevFailures + 1
+                    val delayMs = silentFailureBackoffMillis(nextFailures)
+                    panelPollBackoffByPanelId[panelId] = PanelPollBackoffState(
+                        consecutiveFailures = nextFailures,
+                        nextEligibleAtMillis = nowAfter + delayMs,
+                    )
+                } else {
+                    panelPollBackoffByPanelId.remove(panelId)
+                }
+            }
         } catch (c: CancellationException) {
             throw c
         } catch (_: Throwable) {
-            // Silent background/foreground tick keeps previous snapshots and panelErrorsFlow intact.
+            // Repository-level exception: apply backoff to all attempted eligible panels.
+            val nowAfter = nowMillisProvider()
+            for (panelId in eligiblePanelIds) {
+                val prevFailures = panelPollBackoffByPanelId[panelId]?.consecutiveFailures ?: 0
+                val nextFailures = prevFailures + 1
+                panelPollBackoffByPanelId[panelId] = PanelPollBackoffState(
+                    consecutiveFailures = nextFailures,
+                    nextEligibleAtMillis = nowAfter + silentFailureBackoffMillis(nextFailures),
+                )
+            }
         } finally {
             probeRefreshMutex.unlock()
         }
     }
+
+    internal fun currentPanelBackoffConsecutiveFailuresForTest(panelId: String): Int =
+        panelPollBackoffByPanelId[panelId]?.consecutiveFailures ?: 0
 
     /**
      * Runs a silent live telemetry refresh loop (default every 2 s) while `MyServersScreen` is
@@ -1002,36 +1057,10 @@ class MyServersViewModel(
                     return@launch
                 }
                 res.onSuccess { rdap ->
-                    val registrar = rdap.registrarName?.trim().orEmpty()
-                    val isDifferentDomain = current.domainName.isNotBlank() &&
-                        !current.domainName.trim().equals(rdap.domainName, ignoreCase = true)
-                    val shouldUpdateDraftTlsHost = current.tlsHost.isBlank() ||
-                        current.tlsHost.trim().equals(current.domainName.trim(), ignoreCase = true)
-                    val nextRegistrar = when {
-                        registrar.isNotEmpty() -> registrar
-                        isDifferentDomain -> ""
-                        else -> current.registrarName
-                    }
-                    val nextProvider = when {
-                        registrar.isNotEmpty() -> registrar
-                        isDifferentDomain -> ""
-                        else -> current.providerName
-                    }
-                    _assetEditorDraft.value = current.copy(
-                        assetType = FleetAssetType.DOMAIN_CERT,
-                        domainName = rdap.domainName,
-                        nickname = current.nickname.ifBlank { rdap.domainName },
-                        registrarName = nextRegistrar,
-                        providerName = nextProvider,
-                        expiryDateIso = rdap.expiryDateIso ?: current.expiryDateIso,
-                        domainCreatedIso = rdap.registrationDateIso ?: if (isDifferentDomain) null else current.domainCreatedIso,
-                        rdapSyncedAtEpochMillis = rdap.fetchedAtEpochMillis,
-                        rdapStatusTags = rdap.statuses,
-                        tlsHost = if (shouldUpdateDraftTlsHost) rdap.domainName else current.tlsHost,
-                        rdapSyncRevision = current.rdapSyncRevision + 1,
-                    )
+                    val (updatedDraft, summary) = DomainAssetInspectionHelper.applyRdapToDraft(current, rdap)
+                    _assetEditorDraft.value = updatedDraft
                     _rdapLookupError.value = null
-                    _snackbarChannel.trySend(rdap.toSyncSummary())
+                    _snackbarChannel.trySend(summary)
                 }.onFailure { err ->
                     _rdapLookupError.value = err.message ?: "RDAP 查询失败"
                 }
@@ -1067,41 +1096,17 @@ class MyServersViewModel(
                     return@launch
                 }
                 res.onSuccess { tls ->
-                    _assetEditorDraft.value = current.copy(
-                        tlsHost = tls.host,
-                        tlsPort = tls.port.toString(),
-                        tlsExpiresAtEpochMillis = tls.notAfterEpochMillis,
-                        tlsIssuer = tls.issuer,
-                        tlsSubject = tls.subject,
-                        tlsCheckedAtEpochMillis = tls.checkedAtEpochMillis,
-                        tlsCheckError = if (tls.isExpired) {
-                            tls.formatExpiredNotice()
-                        } else if (!tls.isTrusted) {
-                            tls.warningMessage ?: "证书未受系统信任"
-                        } else {
-                            null
-                        },
-                        tlsCheckRevision = current.tlsCheckRevision + 1,
-                    )
-                    val summaryMsg = buildString {
-                        if (tls.isExpired) {
-                            append(tls.formatExpiredNotice())
-                        } else {
-                            append("TLS 剩余 ${tls.daysRemaining} 天")
-                        }
-                        if (tls.issuer.isNotBlank()) append(" · ${tls.issuer}")
-                        append(" · 到期 ${tls.expiresDateIso}")
-                        if (!tls.isTrusted && !tls.isExpired) append(" (未受信任)")
-                    }
+                    val (updatedDraft, summaryMsg) = DomainAssetInspectionHelper.applyTlsSuccessToDraft(current, tls)
+                    _assetEditorDraft.value = updatedDraft
                     _tlsCheckResultMessage.value = summaryMsg
                 }.onFailure { err ->
                     val errMsg = err.message ?: "HTTPS 证书检测失败"
-                    _assetEditorDraft.value = current.copy(
-                        tlsHost = cleanHost,
-                        tlsPort = cleanPort.toString(),
-                        tlsCheckedAtEpochMillis = nowMillisProvider(),
-                        tlsCheckError = errMsg,
-                        tlsCheckRevision = current.tlsCheckRevision + 1,
+                    _assetEditorDraft.value = DomainAssetInspectionHelper.applyTlsFailureToDraft(
+                        current = current,
+                        cleanHost = cleanHost,
+                        cleanPort = cleanPort,
+                        errorMessage = errMsg,
+                        checkedAtEpochMillis = nowMillisProvider(),
                     )
                     _tlsCheckResultMessage.value = errMsg
                 }
@@ -1131,74 +1136,26 @@ class MyServersViewModel(
         _refreshingDomainAssetIds.value = _refreshingDomainAssetIds.value + assetId
         assetRefreshJobs[assetId] = viewModelScope.launch {
             try {
-                var rdapResult: com.nodeseek.app.domain.fleet.DomainRdapResult? = null
-                var tlsResult: com.nodeseek.app.domain.fleet.TlsCertificateInspectionResult? = null
-                var tlsFailureMessage: String? = null
-                var rdapOk = false
-                var tlsOk = false
-                if (domain != null) {
-                    effectiveRdapClient.lookupDomain(domain).onSuccess { rdap ->
-                        rdapOk = true
-                        rdapResult = rdap
-                    }
-                }
-                if (tlsTarget != null) {
-                    effectiveTlsInspector.inspect(tlsTarget.first, tlsTarget.second).onSuccess { tls ->
-                        tlsOk = true
-                        tlsResult = tls
-                    }.onFailure { err ->
-                        tlsFailureMessage = err.message ?: "HTTPS 证书检测失败"
-                    }
-                }
+                val outcome = DomainAssetInspectionHelper.inspectDomainAndTlsParallel(
+                    domain = domain,
+                    tlsTarget = tlsTarget,
+                    rdapClient = effectiveRdapClient,
+                    tlsInspector = effectiveTlsInspector,
+                )
                 if (seqCounter.get() != seq) {
                     return@launch
                 }
                 val latestAsset = fleetRepository.assetsFlow.value.firstOrNull { it.id == assetId }
                     ?: return@launch
-                var updated = latestAsset
-                rdapResult?.let { rdap ->
-                    val registrar = rdap.registrarName?.trim().orEmpty()
-                    updated = updated.copy(
-                        domainName = rdap.domainName,
-                        registrarName = registrar.ifBlank { updated.registrarName },
-                        providerName = registrar.ifBlank { updated.providerName },
-                        expiryDateIso = rdap.expiryDateIso ?: updated.expiryDateIso,
-                        domainCreatedIso = rdap.registrationDateIso ?: updated.domainCreatedIso,
-                        rdapSyncedAtEpochMillis = rdap.fetchedAtEpochMillis,
-                        rdapStatusTags = rdap.statuses,
-                    )
-                }
-                val tls = tlsResult
-                if (tls != null) {
-                    updated = updated.copy(
-                        tlsHost = tls.host,
-                        tlsPort = tls.port,
-                        tlsExpiresAtEpochMillis = tls.notAfterEpochMillis,
-                        tlsIssuer = tls.issuer,
-                        tlsSubject = tls.subject,
-                        tlsCheckedAtEpochMillis = tls.checkedAtEpochMillis,
-                        tlsCheckError = if (tls.isExpired) {
-                            tls.formatExpiredNotice()
-                        } else if (!tls.isTrusted) {
-                            tls.warningMessage ?: "证书未受系统信任"
-                        } else {
-                            null
-                        },
-                    )
-                } else if (tlsFailureMessage != null) {
-                    updated = updated.copy(
-                        tlsCheckedAtEpochMillis = nowMillisProvider(),
-                        tlsCheckError = tlsFailureMessage,
-                    )
-                }
+                val updated = DomainAssetInspectionHelper.applyInspectionOutcomeToAsset(
+                    latestAsset = latestAsset,
+                    outcome = outcome,
+                    nowMillis = nowMillisProvider(),
+                )
                 fleetRepository.upsertAsset(updated)
-                val msg = when {
-                    rdapOk && tlsOk -> "已刷新「${updated.nickname}」RDAP 与 TLS 证书状态"
-                    rdapOk -> "已刷新「${updated.nickname}」RDAP 信息"
-                    tlsOk -> "已更新「${updated.nickname}」TLS 证书剩余天数"
-                    else -> "未能拉取「${updated.nickname}」的 RDAP/TLS 更新"
-                }
-                _snackbarChannel.trySend(msg)
+                _snackbarChannel.trySend(
+                    DomainAssetInspectionHelper.formatSingleAssetRefreshMessage(updated, outcome),
+                )
             } finally {
                 if (seqCounter.get() == seq) {
                     _refreshingDomainAssetIds.value = _refreshingDomainAssetIds.value - assetId
@@ -1438,6 +1395,13 @@ class MyServersViewModel(
         const val DEFAULT_FOREGROUND_POLL_INTERVAL_MS = 2_000L
         private const val MIN_FOREGROUND_POLL_INTERVAL_MS = 2_000L
         private const val MIN_POST_POLL_GAP_MS = 500L
+        internal val SILENT_FAILURE_BACKOFF_STEPS_MS: LongArray = longArrayOf(6_000L, 15_000L, 30_000L)
+
+        internal fun silentFailureBackoffMillis(consecutiveFailures: Int): Long {
+            if (consecutiveFailures <= 0) return 0L
+            val idx = (consecutiveFailures - 1).coerceAtMost(SILENT_FAILURE_BACKOFF_STEPS_MS.lastIndex)
+            return SILENT_FAILURE_BACKOFF_STEPS_MS[idx]
+        }
 
         fun factory(
             fleetRepository: FleetRepository,

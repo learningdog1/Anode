@@ -153,7 +153,9 @@ class LiteSshSessionManager(
     private var executionJob: Job? = null
     private var iperf3ServiceJob: Job? = null
     private var iperf3ServiceGeneration: Long = 0L
-    private enum class SftpOpKind { NONE, CONNECT, LIST_DIR, OPERATING }
+    private var baselineCompareJob: Job? = null
+    private var baselineCompareGeneration: Long = 0L
+    private enum class SftpOpKind { NONE, CONNECT, LIST_DIR, READ_FILE, WRITING }
 
     @Volatile
     private var sftpOpJob: Job? = null
@@ -182,18 +184,12 @@ class LiteSshSessionManager(
     private var activePtyResizer: SshPtyResizer? = null
     @Volatile
     private var activePtyResizerGeneration: Long = 0L
-    @Volatile
-    private var activeStdinWriter: SshStdinWriter? = null
-    @Volatile
+    private val stdinQueueLock = Any()
     private var activeStdinWriterGeneration: Long = 0L
-    private val stdinWriteChannel = Channel<Pair<SshStdinWriter, String>>(Channel.UNLIMITED)
+    private var activeStdinChannel: Channel<String>? = null
+    private var activeStdinConsumerJob: Job? = null
 
     init {
-        externalScope.launch(Dispatchers.IO) {
-            for ((writer, payload) in stdinWriteChannel) {
-                runCatching { writer.write(payload) }
-            }
-        }
         externalScope.launch {
             vaultRepository.serversFlow.collect { servers ->
                 _uiState.update { state ->
@@ -257,29 +253,34 @@ class LiteSshSessionManager(
             baselinesObserveJob = externalScope.launch {
                 runCatching { repository.ensureLoaded() }
                 repository.baselinesFlow.collect { baselines ->
-                    _uiState.update { state ->
-                        val updatedDiff = if (state.showBaselineCompareSheet) {
-                            val selected = baselines.firstOrNull { it.id == state.selectedBaselineIdForCompare }
-                                ?: state.matchingBaselines.firstOrNull()
-                                ?: baselines.firstOrNull()
-                            val runs = state.exportableRuns
-                            if (selected != null && runs.isNotEmpty()) {
-                                val currentSnap = BaselineSnapshotExtractor.fromSshRuns(
-                                    runs = runs,
-                                    id = "current_ssh",
-                                    label = "当前实测",
-                                    capturedAtEpochMillis = clock(),
-                                )
-                                BaselineDiffEngine.compare(selected, currentSnap)
-                            } else {
-                                state.activeBaselineDiff
-                            }
+                    val currentState = _uiState.value
+                    val computedDiff = if (currentState.showBaselineCompareSheet) {
+                        val selected = baselines.firstOrNull { it.id == currentState.selectedBaselineIdForCompare }
+                            ?: currentState.matchingBaselines.firstOrNull()
+                            ?: baselines.firstOrNull()
+                        val runs = currentState.exportableRuns
+                        if (selected != null && runs.isNotEmpty()) {
+                            val currentSnap = BaselineSnapshotExtractor.fromSshRuns(
+                                runs = runs,
+                                id = "current_ssh",
+                                label = "当前实测",
+                                capturedAtEpochMillis = clock(),
+                            )
+                            BaselineDiffEngine.compare(selected, currentSnap)
                         } else {
-                            state.activeBaselineDiff
+                            null
                         }
+                    } else {
+                        null
+                    }
+                    _uiState.update { state ->
                         state.copy(
                             savedBaselines = baselines,
-                            activeBaselineDiff = updatedDiff,
+                            activeBaselineDiff = if (state.showBaselineCompareSheet && computedDiff != null) {
+                                computedDiff
+                            } else {
+                                state.activeBaselineDiff
+                            },
                         )
                     }
                 }
@@ -550,13 +551,53 @@ class LiteSshSessionManager(
 
     /**
      * Sends raw text or control sequences (`Ctrl+C`, `Tab`, `Esc`, arrows) to the active PTY stdin
-     * through a strictly serialized FIFO channel to preserve keystroke ordering.
+     * through a per-session serialized FIFO IO queue so keystrokes remain ordered and a stalled
+     * previous SSH socket can never block a newly started session.
      */
     fun sendTerminalInput(text: String, appendNewline: Boolean = false) {
-        val writer = activeStdinWriter ?: return
         val payload = if (appendNewline) "$text\r" else text
         if (payload.isEmpty()) return
-        stdinWriteChannel.trySend(writer to payload)
+        synchronized(stdinQueueLock) {
+            activeStdinChannel?.trySend(payload)
+        }
+    }
+
+    private fun attachSessionStdinQueue(generation: Long, writer: SshStdinWriter) {
+        val prevChannel: Channel<String>?
+        val prevJob: Job?
+        synchronized(stdinQueueLock) {
+            if (generation < activeStdinWriterGeneration || runGenerationCounter != generation) {
+                return
+            }
+            activeStdinWriterGeneration = generation
+            prevChannel = activeStdinChannel
+            prevJob = activeStdinConsumerJob
+            val sessionChannel = Channel<String>(Channel.UNLIMITED)
+            activeStdinChannel = sessionChannel
+            activeStdinConsumerJob = externalScope.launch(Dispatchers.IO) {
+                for (chunk in sessionChannel) {
+                    runCatching { writer.write(chunk) }
+                }
+            }
+        }
+        prevChannel?.close()
+        prevJob?.cancel()
+    }
+
+    private fun detachSessionStdinQueue(expectedGeneration: Long? = null) {
+        val prevChannel: Channel<String>?
+        val prevJob: Job?
+        synchronized(stdinQueueLock) {
+            if (expectedGeneration != null && activeStdinWriterGeneration != expectedGeneration) {
+                return
+            }
+            prevChannel = activeStdinChannel
+            prevJob = activeStdinConsumerJob
+            activeStdinChannel = null
+            activeStdinConsumerJob = null
+        }
+        prevChannel?.close()
+        prevJob?.cancel()
     }
 
     fun openServerQuickPickerSheet() {
@@ -897,47 +938,65 @@ class LiteSshSessionManager(
     fun cancelExecution() {
         val activeJob = executionJob ?: return
         val state = _uiState.value
-        ++runGenerationCounter
+        val cancelledGeneration = ++runGenerationCounter
         executionJob = null
         activePtyResizer = null
-        activeStdinWriter = null
+        detachSessionStdinQueue()
         elapsedTickerJob?.cancel()
         elapsedTickerJob = null
         activeJob.cancel()
         foregroundServiceController.onSessionFinished()
 
-        val partialOutput = state.resolvedLiveAnsiOutput
+        val streamSnapshot = _consoleStreamState.value.bufferSnapshot
+        val fallbackLiveOutput = state.liveAnsiOutput
+        val hasAnyPartial = !streamSnapshot.isEmpty || fallbackLiveOutput.isNotBlank()
         _uiState.update {
             it.copy(
                 isRunning = false,
                 isInteractiveSession = false,
                 connectionPhase = SshConnectionPhase.CANCELLED,
-                liveAnsiOutput = partialOutput,
-                hasLiveOutputFlag = partialOutput.isNotBlank(),
+                hasLiveOutputFlag = hasAnyPartial,
                 statusMessage = "已断开终端会话",
             )
         }
         syncGlobalBarState()
 
-        if (partialOutput.isNotBlank() && !state.isInteractiveSession) {
-            val server = state.selectedServer
-            val cancelledRecord = SshExecutionRecord(
-                id = idGenerator(),
-                serverId = state.activeServerId ?: server?.id.orEmpty(),
-                serverAlias = state.activeServerAlias ?: server?.displayName ?: "VPS",
-                serverHost = state.activeServerHost ?: server?.host.orEmpty(),
-                presetId = state.activePresetId ?: state.selectedPreset.id,
-                presetName = state.activePresetName ?: state.selectedPreset.name,
-                tabTitle = state.activeTabTitle ?: state.selectedPreset.tabTitle,
-                command = state.activeCommand,
-                sanitizedAnsiOutput = partialOutput,
-                exitCode = null,
-                status = SshRunStatus.CANCELLED,
-                startedAtEpochMillis = state.startedAtEpochMillis.takeIf { it > 0L }
-                    ?: (clock() - state.elapsedMillis).coerceAtLeast(0L),
-                durationMillis = state.elapsedMillis,
-            )
-            appendCompletedSessionRun(cancelledRecord, autoSelect = false)
+        if (hasAnyPartial) {
+            externalScope.launch {
+                val partialOutput = if (!streamSnapshot.isEmpty) {
+                    streamSnapshot.fullAnsiText
+                } else {
+                    fallbackLiveOutput
+                }
+                if (runGenerationCounter == cancelledGeneration) {
+                    _uiState.update {
+                        it.copy(
+                            liveAnsiOutput = partialOutput,
+                            hasLiveOutputFlag = partialOutput.isNotBlank(),
+                        )
+                    }
+                }
+                if (partialOutput.isNotBlank() && !state.isInteractiveSession) {
+                    val server = state.selectedServer
+                    val cancelledRecord = SshExecutionRecord(
+                        id = idGenerator(),
+                        serverId = state.activeServerId ?: server?.id.orEmpty(),
+                        serverAlias = state.activeServerAlias ?: server?.displayName ?: "VPS",
+                        serverHost = state.activeServerHost ?: server?.host.orEmpty(),
+                        presetId = state.activePresetId ?: state.selectedPreset.id,
+                        presetName = state.activePresetName ?: state.selectedPreset.name,
+                        tabTitle = state.activeTabTitle ?: state.selectedPreset.tabTitle,
+                        command = state.activeCommand,
+                        sanitizedAnsiOutput = partialOutput,
+                        exitCode = null,
+                        status = SshRunStatus.CANCELLED,
+                        startedAtEpochMillis = state.startedAtEpochMillis.takeIf { it > 0L }
+                            ?: (clock() - state.elapsedMillis).coerceAtLeast(0L),
+                        durationMillis = state.elapsedMillis,
+                    )
+                    appendCompletedSessionRun(cancelledRecord, autoSelect = false)
+                }
+            }
         }
     }
 
@@ -1070,12 +1129,14 @@ class LiteSshSessionManager(
     fun toggleCandidateRunForExport(record: SshExecutionRecord) {
         _uiState.update { state ->
             val inSession = state.sessionRuns.any { it.id == record.id }
-            val nextSession = if (inSession) state.sessionRuns else state.sessionRuns + record
-            val nextSelected = if (record.id in state.selectedRunIdsForExport) {
+            val merged = if (inSession) state.sessionRuns else state.sessionRuns + record
+            val nextSession = trimSessionRuns(merged, viewingRunId = state.viewingRunId)
+            val keptIds = nextSession.mapTo(HashSet()) { it.id }
+            val nextSelected = (if (record.id in state.selectedRunIdsForExport) {
                 state.selectedRunIdsForExport - record.id
             } else {
                 state.selectedRunIdsForExport + record.id
-            }
+            }).filterTo(LinkedHashSet()) { it in keptIds }
             state.copy(
                 sessionRuns = nextSession,
                 selectedRunIdsForExport = nextSelected,
@@ -1089,8 +1150,9 @@ class LiteSshSessionManager(
             val chronologicalNew = records
                 .filter { it.hasOutput && it.id !in existingIds }
                 .sortedBy { it.startedAtEpochMillis }
-            val nextSession = state.sessionRuns + chronologicalNew
-            val nextSelected = records.filter { it.hasOutput }.map { it.id }.toSet()
+            val nextSession = trimSessionRuns(state.sessionRuns + chronologicalNew, viewingRunId = state.viewingRunId)
+            val keptIds = nextSession.mapTo(HashSet()) { it.id }
+            val nextSelected = records.filter { it.hasOutput && it.id in keptIds }.map { it.id }.toSet()
             state.copy(
                 sessionRuns = nextSession,
                 selectedRunIdsForExport = nextSelected,
@@ -1115,6 +1177,7 @@ class LiteSshSessionManager(
         if (!stillRunning) {
             _consoleStreamState.value = SshConsoleStreamState()
         }
+        SshTerminalConsoleBuffer.clearStaticCache()
         _uiState.update {
             it.copy(
                 sessionRuns = emptyList(),
@@ -1132,10 +1195,12 @@ class LiteSshSessionManager(
     fun addHistoryRunToSession(record: SshExecutionRecord) {
         _uiState.update { state ->
             val alreadyInSession = state.sessionRuns.any { it.id == record.id }
-            val nextSession = if (alreadyInSession) state.sessionRuns else state.sessionRuns + record
+            val merged = if (alreadyInSession) state.sessionRuns else state.sessionRuns + record
+            val nextSession = trimSessionRuns(merged, viewingRunId = record.id)
+            val keptIds = nextSession.mapTo(HashSet()) { it.id }
             state.copy(
                 sessionRuns = nextSession,
-                selectedRunIdsForExport = state.selectedRunIdsForExport + record.id,
+                selectedRunIdsForExport = (state.selectedRunIdsForExport + record.id).filterTo(LinkedHashSet()) { it in keptIds },
                 viewingRunId = record.id,
                 showHistorySheet = false,
                 statusMessage = "已载入历史记录「${record.presetName}」",
@@ -1149,13 +1214,15 @@ class LiteSshSessionManager(
             val existingIds = state.sessionRuns.map { it.id }.toSet()
             val chronological = records.sortedBy { it.startedAtEpochMillis }
             val newEntries = chronological.filterNot { it.id in existingIds }
-            val nextSession = state.sessionRuns + newEntries
+            val viewingTarget = chronological.last().id
+            val nextSession = trimSessionRuns(state.sessionRuns + newEntries, viewingRunId = viewingTarget)
+            val keptIds = nextSession.mapTo(HashSet()) { it.id }
             val addedIds = chronological.map { it.id }.toSet()
             val serverLabel = records.first().serverAlias.ifBlank { "主机" }
             state.copy(
                 sessionRuns = nextSession,
-                selectedRunIdsForExport = state.selectedRunIdsForExport + addedIds,
-                viewingRunId = chronological.last().id,
+                selectedRunIdsForExport = (state.selectedRunIdsForExport + addedIds).filterTo(LinkedHashSet()) { it in keptIds },
+                viewingRunId = viewingTarget,
                 showHistorySheet = false,
                 statusMessage = "已载入「$serverLabel」的 ${records.size} 条测试记录",
             )
@@ -1685,7 +1752,8 @@ class LiteSshSessionManager(
         fleetPanelsObserveJob?.cancel()
         probeSyncJob?.cancel()
         baselinesObserveJob?.cancel()
-        stdinWriteChannel.close()
+        baselineCompareJob?.cancel()
+        detachSessionStdinQueue()
         externalScope.cancel()
     }
 
@@ -1710,14 +1778,18 @@ class LiteSshSessionManager(
         val repo = attachedBaselineRepository ?: return
         val runs = _uiState.value.exportableRuns
         if (runs.isEmpty()) return
-        val snapshot = BaselineSnapshotExtractor.fromSshRuns(
-            runs = runs,
-            id = idGenerator(),
-            label = label.trim().ifBlank { null },
-            capturedAtEpochMillis = clock(),
-        ).copy(notes = notes.trim())
+        val trimmedLabel = label.trim().ifBlank { null }
+        val trimmedNotes = notes.trim()
+        val capturedAt = clock()
+        val newId = idGenerator()
         _uiState.update { it.copy(showSaveBaselineDialog = false) }
         externalScope.launch {
+            val snapshot = BaselineSnapshotExtractor.fromSshRuns(
+                runs = runs,
+                id = newId,
+                label = trimmedLabel,
+                capturedAtEpochMillis = capturedAt,
+            ).copy(notes = trimmedNotes)
             val saved = repo.saveBaseline(snapshot)
             _uiState.update { it.copy(statusMessage = "已保存购入基线「${saved.label}」") }
         }
@@ -1739,24 +1811,39 @@ class LiteSshSessionManager(
             _uiState.update { it.copy(statusMessage = "暂无已保存的购入基线") }
             return
         }
-        val currentSnap = BaselineSnapshotExtractor.fromSshRuns(
-            runs = runs,
-            id = "current_ssh",
-            label = "当前实测",
-            capturedAtEpochMillis = clock(),
-        )
-        val diff = BaselineDiffEngine.compare(chosen, currentSnap)
+        baselineCompareJob?.cancel()
+        val generation = ++baselineCompareGeneration
         _uiState.update {
             it.copy(
                 savedBaselines = all,
                 selectedBaselineIdForCompare = chosen.id,
-                activeBaselineDiff = diff,
                 showBaselineCompareSheet = true,
             )
+        }
+        baselineCompareJob = externalScope.launch {
+            val currentSnap = BaselineSnapshotExtractor.fromSshRuns(
+                runs = runs,
+                id = "current_ssh",
+                label = "当前实测",
+                capturedAtEpochMillis = clock(),
+            )
+            val diff = BaselineDiffEngine.compare(chosen, currentSnap)
+            if (baselineCompareGeneration != generation) return@launch
+            _uiState.update {
+                it.copy(
+                    savedBaselines = all,
+                    selectedBaselineIdForCompare = chosen.id,
+                    activeBaselineDiff = diff,
+                    showBaselineCompareSheet = true,
+                )
+            }
         }
     }
 
     fun dismissBaselineCompareSheet() {
+        baselineCompareJob?.cancel()
+        baselineCompareJob = null
+        ++baselineCompareGeneration
         _uiState.update { it.copy(showBaselineCompareSheet = false) }
     }
 
@@ -1765,18 +1852,24 @@ class LiteSshSessionManager(
         val chosen = state.savedBaselines.firstOrNull { it.id == baselineId } ?: return
         val runs = state.exportableRuns
         if (runs.isEmpty()) return
-        val currentSnap = BaselineSnapshotExtractor.fromSshRuns(
-            runs = runs,
-            id = "current_ssh",
-            label = "当前实测",
-            capturedAtEpochMillis = clock(),
-        )
-        val diff = BaselineDiffEngine.compare(chosen, currentSnap)
-        _uiState.update {
-            it.copy(
-                selectedBaselineIdForCompare = chosen.id,
-                activeBaselineDiff = diff,
+        baselineCompareJob?.cancel()
+        val generation = ++baselineCompareGeneration
+        _uiState.update { it.copy(selectedBaselineIdForCompare = chosen.id) }
+        baselineCompareJob = externalScope.launch {
+            val currentSnap = BaselineSnapshotExtractor.fromSshRuns(
+                runs = runs,
+                id = "current_ssh",
+                label = "当前实测",
+                capturedAtEpochMillis = clock(),
             )
+            val diff = BaselineDiffEngine.compare(chosen, currentSnap)
+            if (baselineCompareGeneration != generation) return@launch
+            _uiState.update {
+                it.copy(
+                    selectedBaselineIdForCompare = chosen.id,
+                    activeBaselineDiff = diff,
+                )
+            }
         }
     }
 
@@ -1847,7 +1940,8 @@ class LiteSshSessionManager(
 
             suspend fun collectExecution(): SshOneShotCommandResult {
                 var exitCode: Int? = null
-                var latestOutput = ""
+                var latestSnapshot: SanitizedBufferSnapshot? = null
+                var completedOutput: String? = null
                 selectedExecutor.runCommand(
                     request = request,
                     command = command,
@@ -1871,17 +1965,20 @@ class LiteSshSessionManager(
                             vaultRepository.markServerConnected(profile.id, clock())
                         }
                         is LiteSshExecutionEvent.OutputUpdated -> {
-                            latestOutput = event.sanitizedAnsiOutput
+                            // Keep only the lazy snapshot reference per 64ms tick to avoid O(N²) concatenation.
+                            latestSnapshot = event.bufferSnapshot
                         }
                         is LiteSshExecutionEvent.Completed -> {
                             exitCode = event.exitCode
-                            latestOutput = event.sanitizedAnsiOutput
+                            completedOutput = event.sanitizedAnsiOutput
+                            latestSnapshot = event.bufferSnapshot
                         }
                         LiteSshExecutionEvent.Connecting,
                         is LiteSshExecutionEvent.AutoResponded,
                         -> Unit
                     }
                 }
+                val latestOutput = completedOutput ?: latestSnapshot?.fullAnsiText.orEmpty()
                 val duration = (clock() - startedAt).coerceAtLeast(0L)
                 val plain = NodeQualityReportFormatter.stripAnsiSgrFast(latestOutput)
                     .replace(ANSI_ESCAPE_REGEX, "")
@@ -2225,6 +2322,26 @@ class LiteSshSessionManager(
         }
     }
 
+    private fun isSftpWriteInFlight(): Boolean =
+        sftpActiveOpKind == SftpOpKind.WRITING && sftpOpJob?.isActive == true
+
+    private fun rejectIfSftpWriteInFlight(
+        unusedStreamToClose: InputStream? = null,
+    ): Boolean {
+        if (!isSftpWriteInFlight()) return false
+        if (unusedStreamToClose != null) {
+            runCatching { unusedStreamToClose.close() }
+        }
+        _uiState.update {
+            it.copy(
+                sftpDrawer = it.sftpDrawer.copy(
+                    errorMessage = "当前正在写入/上传文件，请等待完成后再操作",
+                ),
+            )
+        }
+        return true
+    }
+
     fun sftpListDir(path: String) {
         val handle = activeSftpHandle
         if (handle == null || !handle.client.isConnected) {
@@ -2238,6 +2355,7 @@ class LiteSshSessionManager(
             }
             return
         }
+        if (rejectIfSftpWriteInFlight()) return
         sftpOpJob?.cancel()
         val generation = ++sftpGeneration
         sftpActiveOpKind = SftpOpKind.LIST_DIR
@@ -2343,9 +2461,10 @@ class LiteSshSessionManager(
             }
             return
         }
+        if (rejectIfSftpWriteInFlight()) return
         sftpOpJob?.cancel()
         val generation = ++sftpGeneration
-        sftpActiveOpKind = SftpOpKind.OPERATING
+        sftpActiveOpKind = SftpOpKind.READ_FILE
         _uiState.update {
             it.copy(
                 sftpDrawer = it.sftpDrawer.copy(
@@ -2470,9 +2589,10 @@ class LiteSshSessionManager(
             }
             return
         }
+        if (rejectIfSftpWriteInFlight()) return
         sftpOpJob?.cancel()
         val generation = ++sftpGeneration
-        sftpActiveOpKind = SftpOpKind.OPERATING
+        sftpActiveOpKind = SftpOpKind.WRITING
         sftpActiveSaveGeneration = generation
         _uiState.update {
             it.copy(
@@ -2541,6 +2661,9 @@ class LiteSshSessionManager(
                 }
                 completedNormally = true
             } finally {
+                if (sftpGeneration == generation) {
+                    sftpActiveOpKind = SftpOpKind.NONE
+                }
                 if (!completedNormally) {
                     _uiState.update { state ->
                         val currentOpenFile = state.sftpDrawer.openFile
@@ -2553,7 +2676,7 @@ class LiteSshSessionManager(
                             null
                         }
                         val shouldResetOperating = state.sftpDrawer.isOperating &&
-                            (sftpGeneration == generation || sftpActiveOpKind != SftpOpKind.OPERATING)
+                            (sftpGeneration == generation || sftpActiveOpKind != SftpOpKind.WRITING)
                         if (resetOpenFile == null && !shouldResetOperating) {
                             state
                         } else {
@@ -2605,9 +2728,10 @@ class LiteSshSessionManager(
         }
         val currentDir = _uiState.value.sftpDrawer.currentPath.ifBlank { handle.client.homeDirectory }
         val targetPath = JschSftpClient.joinRemotePath(currentDir, cleanName)
+        if (rejectIfSftpWriteInFlight(unusedStreamToClose = inputStream)) return
         sftpOpJob?.cancel()
         val generation = ++sftpGeneration
-        sftpActiveOpKind = SftpOpKind.OPERATING
+        sftpActiveOpKind = SftpOpKind.WRITING
         _uiState.update {
             it.copy(
                 sftpDrawer = it.sftpDrawer.copy(
@@ -2658,6 +2782,9 @@ class LiteSshSessionManager(
                 }
                 completedNormally = true
             } finally {
+                if (sftpGeneration == generation) {
+                    sftpActiveOpKind = SftpOpKind.NONE
+                }
                 if (!completedNormally && sftpGeneration == generation) {
                     _uiState.update { state ->
                         if (state.sftpDrawer.isOperating) {
@@ -2701,9 +2828,10 @@ class LiteSshSessionManager(
         }
         val currentDir = _uiState.value.sftpDrawer.currentPath.ifBlank { handle.client.homeDirectory }
         val targetPath = JschSftpClient.joinRemotePath(currentDir, cleanName)
+        if (rejectIfSftpWriteInFlight()) return
         sftpOpJob?.cancel()
         val generation = ++sftpGeneration
-        sftpActiveOpKind = SftpOpKind.OPERATING
+        sftpActiveOpKind = SftpOpKind.WRITING
         _uiState.update {
             it.copy(
                 sftpDrawer = it.sftpDrawer.copy(
@@ -2746,6 +2874,9 @@ class LiteSshSessionManager(
                 }
                 completedNormally = true
             } finally {
+                if (sftpGeneration == generation) {
+                    sftpActiveOpKind = SftpOpKind.NONE
+                }
                 if (!completedNormally && sftpGeneration == generation) {
                     _uiState.update { state ->
                         if (state.sftpDrawer.isOperating) {
@@ -2776,9 +2907,10 @@ class LiteSshSessionManager(
             return
         }
         val currentDir = _uiState.value.sftpDrawer.currentPath.ifBlank { handle.client.homeDirectory }
+        if (rejectIfSftpWriteInFlight()) return
         sftpOpJob?.cancel()
         val generation = ++sftpGeneration
-        sftpActiveOpKind = SftpOpKind.OPERATING
+        sftpActiveOpKind = SftpOpKind.WRITING
         _uiState.update {
             it.copy(
                 sftpDrawer = it.sftpDrawer.copy(
@@ -2822,6 +2954,9 @@ class LiteSshSessionManager(
                 }
                 completedNormally = true
             } finally {
+                if (sftpGeneration == generation) {
+                    sftpActiveOpKind = SftpOpKind.NONE
+                }
                 if (!completedNormally && sftpGeneration == generation) {
                     _uiState.update { state ->
                         if (state.sftpDrawer.isOperating) {
@@ -2885,6 +3020,7 @@ class LiteSshSessionManager(
     ) {
         val currentRunGeneration = ++runGenerationCounter
         executionJob?.cancel()
+        detachSessionStdinQueue()
         elapsedTickerJob?.cancel()
 
         val effectiveMode = connectionModeOverride ?: server.effectiveConnectionMode
@@ -3018,10 +3154,7 @@ class LiteSshSessionManager(
                             desiredPtySize?.let(resizer::resize)
                         }
                     } + SshStdinCallbackContext { writer ->
-                        if (activeStdinWriterGeneration <= currentRunGeneration) {
-                            activeStdinWriterGeneration = currentRunGeneration
-                            activeStdinWriter = writer
-                        }
+                        attachSessionStdinQueue(generation = currentRunGeneration, writer = writer)
                     },
                 ).collect { event ->
                     when (event) {
@@ -3265,9 +3398,7 @@ class LiteSshSessionManager(
                 if (activePtyResizerGeneration == currentRunGeneration) {
                     activePtyResizer = null
                 }
-                if (activeStdinWriterGeneration == currentRunGeneration) {
-                    activeStdinWriter = null
-                }
+                detachSessionStdinQueue(expectedGeneration = currentRunGeneration)
                 if (runGenerationCounter == currentRunGeneration) {
                     elapsedTickerJob?.cancel()
                     elapsedTickerJob = null
@@ -3375,18 +3506,32 @@ class LiteSshSessionManager(
         autoSelect: Boolean,
     ) {
         _uiState.update { state ->
-            val updatedRuns = state.sessionRuns + record
-            val updatedSelection = if (autoSelect) {
+            val updatedRuns = trimSessionRuns(state.sessionRuns + record, viewingRunId = record.id)
+            val keptIds = updatedRuns.mapTo(HashSet()) { it.id }
+            val updatedSelection = (if (autoSelect) {
                 state.selectedRunIdsForExport + record.id
             } else {
                 state.selectedRunIdsForExport
-            }
+            }).filterTo(LinkedHashSet()) { it in keptIds }
             state.copy(
                 sessionRuns = updatedRuns,
                 selectedRunIdsForExport = updatedSelection,
                 viewingRunId = record.id,
             )
         }
+    }
+
+    private fun trimSessionRuns(
+        runs: List<SshExecutionRecord>,
+        viewingRunId: String?,
+    ): List<SshExecutionRecord> {
+        if (runs.size <= MAX_SESSION_RUNS) return runs
+        val newestTail = runs.takeLast(MAX_SESSION_RUNS)
+        if (viewingRunId == null || newestTail.any { it.id == viewingRunId }) {
+            return newestTail
+        }
+        val pinned = runs.firstOrNull { it.id == viewingRunId } ?: return newestTail
+        return listOf(pinned) + newestTail.drop(1)
     }
 
     private fun formatFriendlySshError(t: Throwable): String {
@@ -3429,6 +3574,7 @@ class LiteSshSessionManager(
         const val PRESET_ID_INTERACTIVE_TERMINAL: String = "__interactive_terminal__"
         const val PRESET_ID_SFTP_SESSION: String = "__sftp_session__"
         const val DEFAULT_ONESHOT_COMMAND_TIMEOUT_MILLIS: Long = 45_000L
+        const val MAX_SESSION_RUNS: Int = 20
         private const val ELAPSED_TICK_MS: Long = 500L
         private const val FOREGROUND_NOTIF_UPDATE_INTERVAL_MS: Long = 2_000L
         private val ANSI_ESCAPE_REGEX = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")

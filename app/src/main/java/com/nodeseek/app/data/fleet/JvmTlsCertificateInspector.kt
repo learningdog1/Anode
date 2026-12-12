@@ -8,7 +8,14 @@ import com.nodeseek.app.domain.fleet.VpsAssetRecord
 import com.nodeseek.app.domain.valuation.VALUATION_ZONE_ID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -17,6 +24,7 @@ import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
@@ -140,30 +148,53 @@ class JvmTlsSocketOps(
         val sslContext = SSLContext.getInstance("TLS")
         sslContext.init(null, arrayOf(recordingTrustManager), null)
 
+        val ctx = currentCoroutineContext()
+        ctx.ensureActive()
         val socket = sslContext.socketFactory.createSocket() as SSLSocket
-        try {
-            socket.soTimeout = timeoutMillis
-            socket.connect(connectAddressResolver(host, port), timeoutMillis)
-
-            val params = SSLParameters().apply {
-                serverNames = listOf(SNIHostName(host))
-                endpointIdentificationAlgorithm = "HTTPS"
+        val completed = AtomicBoolean(false)
+        coroutineScope {
+            val cancelWatcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (!completed.get()) {
+                        runCatching { socket.close() }
+                    }
+                }
             }
-            socket.sslParameters = params
-            socket.startHandshake()
+            try {
+                socket.soTimeout = timeoutMillis
+                socket.connect(connectAddressResolver(host, port), timeoutMillis)
 
-            val chain = if (capturedChain.isNotEmpty()) {
-                capturedChain
-            } else {
-                socket.session.peerCertificates.filterIsInstance<X509Certificate>()
+                val params = SSLParameters().apply {
+                    serverNames = listOf(SNIHostName(host))
+                    endpointIdentificationAlgorithm = "HTTPS"
+                }
+                socket.sslParameters = params
+                socket.startHandshake()
+
+                val chain = if (capturedChain.isNotEmpty()) {
+                    capturedChain
+                } else {
+                    socket.session.peerCertificates.filterIsInstance<X509Certificate>()
+                }
+                TlsPeerChain(
+                    certificates = chain,
+                    isTrusted = isTrusted,
+                    trustWarning = trustWarning,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (!ctx.isActive) {
+                    throw CancellationException("HTTPS 证书检测已取消", t)
+                }
+                throw t
+            } finally {
+                completed.set(true)
+                cancelWatcher.cancel()
+                runCatching { socket.close() }
             }
-            TlsPeerChain(
-                certificates = chain,
-                isTrusted = isTrusted,
-                trustWarning = trustWarning,
-            )
-        } finally {
-            runCatching { socket.close() }
         }
     }
 

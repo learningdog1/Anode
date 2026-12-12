@@ -800,13 +800,50 @@ class ProbePanelTerminalTransport(
                     handlePtyOutput(text)
                 }
 
+                private val preCommandOutput = StringBuilder()
+                @Volatile
+                private var lastCloseDetail: String? = null
+
+                private fun recordCloseDetail(code: Int, reason: String) {
+                    val trimmed = reason.trim()
+                    if (trimmed.isNotEmpty() && !trimmed.equals("done", ignoreCase = true) && !trimmed.equals("terminated", ignoreCase = true)) {
+                        lastCloseDetail = "code=$code, $trimmed"
+                    } else if (code != 1000 && code != 1001 && lastCloseDetail == null) {
+                        lastCloseDetail = "code=$code"
+                    }
+                }
+
+                private fun looksLikeAgentErrorFrame(chunk: String): Boolean {
+                    val lower = chunk.lowercase()
+                    return chunk.contains("禁止") ||
+                        chunk.contains("权限不足") ||
+                        lower.contains("disable") ||
+                        lower.contains("denied") ||
+                        lower.contains("forbidden") ||
+                        lower.contains("unauthorized") ||
+                        lower.contains("not allowed") ||
+                        lower.contains("error") ||
+                        lower.contains("failed")
+                }
+
                 private fun handlePtyOutput(chunk: String) {
                     if (chunk.isEmpty() || closedFlag.get()) return
                     if (framing == null) {
                         emitFromWebSocketCallback(SshStreamEvent.OutputChunk(chunk), closedFlag)
                         return
                     }
-                    if (!commandSent.get()) return
+                    if (!commandSent.get()) {
+                        synchronized(decodeLock) {
+                            val remainingCap = MAX_PRE_COMMAND_CAPTURE_CHARS - preCommandOutput.length
+                            if (remainingCap > 0) {
+                                preCommandOutput.append(chunk.take(remainingCap))
+                            }
+                        }
+                        if (looksLikeAgentErrorFrame(chunk)) {
+                            emitFromWebSocketCallback(SshStreamEvent.OutputChunk(chunk), closedFlag)
+                        }
+                        return
+                    }
                     val filtered = synchronized(decodeLock) { framing.feed(chunk) }
                     if (filtered.outputToEmit.isNotEmpty()) {
                         emitFromWebSocketCallback(SshStreamEvent.OutputChunk(filtered.outputToEmit), closedFlag)
@@ -819,11 +856,13 @@ class ProbePanelTerminalTransport(
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    recordCloseDetail(code, reason)
                     runCatching { webSocket.close(1000, null) }
                     finishOnClose()
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    recordCloseDetail(code, reason)
                     finishOnClose()
                 }
 
@@ -861,9 +900,24 @@ class ProbePanelTerminalTransport(
                 private fun finishOnClose() {
                     val tailUtf8 = synchronized(decodeLock) { utf8Decoder.decode(ByteArray(0), endOfInput = true) }
                     if (tailUtf8.isNotEmpty()) handlePtyOutput(tailUtf8)
+                    val capturedPreCommand = synchronized(decodeLock) {
+                        preCommandOutput.toString().trim().take(400)
+                    }
+                    val detailParts = buildList {
+                        if (capturedPreCommand.isNotEmpty()) add(capturedPreCommand)
+                        lastCloseDetail?.let { add(it) }
+                    }
+                    val detailSuffix = if (detailParts.isNotEmpty()) {
+                        "：${detailParts.joinToString(" | ")}"
+                    } else {
+                        ""
+                    }
                     if (!agentReady.isCompleted) {
+                        if (capturedPreCommand.isNotEmpty()) {
+                            emitFromWebSocketCallback(SshStreamEvent.OutputChunk(capturedPreCommand), closedFlag)
+                        }
                         agentReady.completeExceptionally(
-                            IOException("Komari 探针终端在被控端就绪前已关闭（节点可能离线或未开启终端权限）"),
+                            IOException("Komari 探针终端在被控端就绪前已关闭（节点可能离线或未开启终端权限）$detailSuffix"),
                         )
                     }
                     if (framing != null && !sessionFinished.isCompleted) {
@@ -872,12 +926,14 @@ class ProbePanelTerminalTransport(
                         }
                         if (remaining.isNotEmpty()) {
                             emitFromWebSocketCallback(SshStreamEvent.OutputChunk(remaining), closedFlag)
+                        } else if (!commandSent.get() && capturedPreCommand.isNotEmpty()) {
+                            emitFromWebSocketCallback(SshStreamEvent.OutputChunk(capturedPreCommand), closedFlag)
                         }
                         if (closedFlag.get()) {
                             sessionFinished.complete(0)
                         } else {
                             sessionFinished.completeExceptionally(
-                                IOException("Komari 探针终端连接意外断开，未收到命令退出状态"),
+                                IOException("Komari 探针终端连接意外断开，未收到命令退出状态$detailSuffix"),
                             )
                         }
                         return
@@ -1239,6 +1295,7 @@ class ProbePanelTerminalTransport(
         private const val KOMARI_CTRL_TERMINATE = "terminate"
         private const val KOMARI_HEARTBEAT_FRAME = """{"type":"heartbeat"}"""
         private const val KOMARI_TERMINATE_FRAME = """{"type":"terminate"}"""
+        private const val MAX_PRE_COMMAND_CAPTURE_CHARS = 2048
         private const val DEFAULT_READY_TIMEOUT_MILLIS = 15_000L
         private const val DEFAULT_HTTP_READ_TIMEOUT_MILLIS = 15_000L
         private const val DEFAULT_NEZHA_PROMPT_SETTLE_MILLIS = 700L

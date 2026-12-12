@@ -101,6 +101,11 @@ class ProbePanelClient(
         }
         .build()
 
+    private enum class KomariNodesMode {
+        REST_NODES,
+        RPC2_GET_NODES,
+    }
+
     private enum class KomariTelemetryMode {
         RPC_LATEST_STATUS,
         HTTP_RECENT,
@@ -109,7 +114,11 @@ class ProbePanelClient(
         PER_NODE_RECENT,
     }
 
+    private val nezhaV1CookieAuthByKey = ConcurrentHashMap<String, Boolean>()
+    private val komariCookieAuthByKey = ConcurrentHashMap<String, Boolean>()
+    private val komariNodesModeByOrigin = ConcurrentHashMap<String, KomariNodesMode>()
     private val komariTelemetryModeByOrigin = ConcurrentHashMap<String, KomariTelemetryMode>()
+    private val komariTelemetryConsecutiveFailuresByOrigin = ConcurrentHashMap<String, Int>()
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -588,23 +597,42 @@ class ProbePanelClient(
         return parseNezhaV1Snapshots(panelId, root)
     }
 
+    private fun canUseRawCookieFallback(trimmedToken: String): Boolean =
+        trimmedToken.isNotEmpty() &&
+            !trimmedToken.startsWith("Bearer ", ignoreCase = true) &&
+            !trimmedToken.startsWith("Basic ", ignoreCase = true) &&
+            !looksLikeCookieHeader(trimmedToken)
+
+    private fun authModeCacheKey(expectedOrigin: HttpUrl, trimmedToken: String): String =
+        "${formatOrigin(expectedOrigin)}|${trimmedToken.hashCode()}"
+
     private suspend fun executeNezhaV1Get(
         url: HttpUrl,
         apiToken: String?,
         expectedOrigin: HttpUrl,
     ): HttpOutcome {
         val trimmedToken = apiToken?.trim().orEmpty()
-        val primaryHeaders = buildNezhaV1Headers(trimmedToken, asCookie = false)
+        val canFallbackCookie = canUseRawCookieFallback(trimmedToken)
+        val authKey = if (canFallbackCookie) authModeCacheKey(expectedOrigin, trimmedToken) else null
+        val preferCookie = authKey != null && nezhaV1CookieAuthByKey[authKey] == true
+
+        val primaryHeaders = buildNezhaV1Headers(trimmedToken, asCookie = preferCookie)
         val first = executeGet(initialUrl = url, headers = primaryHeaders, expectedOrigin = expectedOrigin)
-        if ((first.code == 401 || first.code == 403) &&
-            trimmedToken.isNotEmpty() &&
-            !trimmedToken.startsWith("Bearer ", ignoreCase = true) &&
-            !trimmedToken.startsWith("Basic ", ignoreCase = true) &&
-            !looksLikeCookieHeader(trimmedToken)
-        ) {
-            val cookieHeaders = buildNezhaV1Headers(trimmedToken, asCookie = true)
-            val second = executeGet(initialUrl = url, headers = cookieHeaders, expectedOrigin = expectedOrigin)
-            if (second.isSuccessful) return second
+        if ((first.code == 401 || first.code == 403) && canFallbackCookie && authKey != null) {
+            val alternateAsCookie = !preferCookie
+            val altHeaders = buildNezhaV1Headers(trimmedToken, asCookie = alternateAsCookie)
+            val second = executeGet(initialUrl = url, headers = altHeaders, expectedOrigin = expectedOrigin)
+            if (second.isSuccessful) {
+                if (alternateAsCookie) {
+                    nezhaV1CookieAuthByKey[authKey] = true
+                } else {
+                    nezhaV1CookieAuthByKey.remove(authKey)
+                }
+                return second
+            }
+            if (preferCookie) {
+                nezhaV1CookieAuthByKey.remove(authKey)
+            }
         }
         return first
     }
@@ -714,6 +742,40 @@ class ProbePanelClient(
         originUrl: HttpUrl,
         apiToken: String?,
     ): List<ProbeServerSnapshot> {
+        val originCacheKey = "${formatOrigin(originUrl)}${originUrl.encodedPath}"
+        val cachedNodesMode = komariNodesModeByOrigin[originCacheKey]
+
+        if (cachedNodesMode == KomariNodesMode.RPC2_GET_NODES) {
+            val (rpcResp, rpcHeaders) = executeKomariPostJson(
+                url = buildEndpointUrl(originUrl, "api", "rpc2"),
+                jsonBody = KOMARI_RPC_GET_NODES_BODY,
+                apiToken = apiToken,
+                expectedOrigin = originUrl,
+            )
+            if (rpcResp.code == 401 || rpcResp.code == 403) {
+                throw IOException("Komari 认证失败 (HTTP ${rpcResp.code})，请检查 API Token / Cookie")
+            }
+            if (rpcResp.isSuccessful) {
+                val rpcRoot = parseJsonOrNull(rpcResp.body)
+                    ?: throw IOException("Komari /api/rpc2 返回数据非有效 JSON")
+                if (rpcRoot is JsonObject && rpcRoot["error"] != null && rpcRoot["error"] !is JsonNull) {
+                    val errMsg = (rpcRoot["error"] as? JsonObject)?.getFirstString("message")
+                        ?: rpcRoot["error"]?.stringOrNull()
+                        ?: "RPC 错误"
+                    throw IOException("Komari /api/rpc2 返回错误：$errMsg")
+                }
+                if (looksLikeKomariNodes(rpcRoot)) {
+                    val baseNodes = parseKomariNodesList(panelId, rpcRoot)
+                    return enrichKomariWithLiveTelemetry(originUrl, rpcHeaders, baseNodes)
+                }
+            }
+            if (rpcResp.code == 404 || rpcResp.code == 405) {
+                komariNodesModeByOrigin.remove(originCacheKey, KomariNodesMode.RPC2_GET_NODES)
+            } else {
+                throw IOException("Komari /api/rpc2 请求失败 (HTTP ${rpcResp.code})")
+            }
+        }
+
         val (nodesResp, effectiveHeaders) = executeKomariGet(
             url = buildEndpointUrl(originUrl, "api", "nodes"),
             apiToken = apiToken,
@@ -734,6 +796,7 @@ class ProbePanelClient(
                     throw IOException("Komari /api/nodes 返回错误：$errMsg")
                 }
                 if (looksLikeKomariNodes(nodesRoot)) {
+                    komariNodesModeByOrigin[originCacheKey] = KomariNodesMode.REST_NODES
                     val baseNodes = parseKomariNodesList(panelId, nodesRoot)
                     return enrichKomariWithLiveTelemetry(originUrl, effectiveHeaders, baseNodes)
                 }
@@ -765,6 +828,7 @@ class ProbePanelClient(
                     throw IOException("Komari /api/rpc2 返回错误：$errMsg")
                 }
                 if (looksLikeKomariNodes(rpcRoot)) {
+                    komariNodesModeByOrigin[originCacheKey] = KomariNodesMode.RPC2_GET_NODES
                     val baseNodes = parseKomariNodesList(panelId, rpcRoot)
                     return enrichKomariWithLiveTelemetry(originUrl, rpcHeaders, baseNodes)
                 }
@@ -781,17 +845,27 @@ class ProbePanelClient(
         expectedOrigin: HttpUrl,
     ): Pair<HttpOutcome, Map<String, String>> {
         val trimmedToken = apiToken?.trim().orEmpty()
-        val primaryHeaders = buildKomariHeaders(trimmedToken, asCookie = false)
+        val canFallbackCookie = canUseRawCookieFallback(trimmedToken)
+        val authKey = if (canFallbackCookie) authModeCacheKey(expectedOrigin, trimmedToken) else null
+        val preferCookie = authKey != null && komariCookieAuthByKey[authKey] == true
+
+        val primaryHeaders = buildKomariHeaders(trimmedToken, asCookie = preferCookie)
         val first = executeGet(initialUrl = url, headers = primaryHeaders, expectedOrigin = expectedOrigin)
-        if ((first.code == 401 || first.code == 403) &&
-            trimmedToken.isNotEmpty() &&
-            !trimmedToken.startsWith("Bearer ", ignoreCase = true) &&
-            !trimmedToken.startsWith("Basic ", ignoreCase = true) &&
-            !looksLikeCookieHeader(trimmedToken)
-        ) {
-            val cookieHeaders = buildKomariHeaders(trimmedToken, asCookie = true)
-            val second = executeGet(initialUrl = url, headers = cookieHeaders, expectedOrigin = expectedOrigin)
-            if (second.isSuccessful) return second to cookieHeaders
+        if ((first.code == 401 || first.code == 403) && canFallbackCookie && authKey != null) {
+            val alternateAsCookie = !preferCookie
+            val altHeaders = buildKomariHeaders(trimmedToken, asCookie = alternateAsCookie)
+            val second = executeGet(initialUrl = url, headers = altHeaders, expectedOrigin = expectedOrigin)
+            if (second.isSuccessful) {
+                if (alternateAsCookie) {
+                    komariCookieAuthByKey[authKey] = true
+                } else {
+                    komariCookieAuthByKey.remove(authKey)
+                }
+                return second to altHeaders
+            }
+            if (preferCookie) {
+                komariCookieAuthByKey.remove(authKey)
+            }
         }
         return first to primaryHeaders
     }
@@ -803,27 +877,37 @@ class ProbePanelClient(
         expectedOrigin: HttpUrl,
     ): Pair<HttpOutcome, Map<String, String>> {
         val trimmedToken = apiToken?.trim().orEmpty()
-        val primaryHeaders = buildKomariHeaders(trimmedToken, asCookie = false)
+        val canFallbackCookie = canUseRawCookieFallback(trimmedToken)
+        val authKey = if (canFallbackCookie) authModeCacheKey(expectedOrigin, trimmedToken) else null
+        val preferCookie = authKey != null && komariCookieAuthByKey[authKey] == true
+
+        val primaryHeaders = buildKomariHeaders(trimmedToken, asCookie = preferCookie)
         val first = executePostJson(
             initialUrl = url,
             jsonBody = jsonBody,
             headers = primaryHeaders,
             expectedOrigin = expectedOrigin,
         )
-        if ((first.code == 401 || first.code == 403) &&
-            trimmedToken.isNotEmpty() &&
-            !trimmedToken.startsWith("Bearer ", ignoreCase = true) &&
-            !trimmedToken.startsWith("Basic ", ignoreCase = true) &&
-            !looksLikeCookieHeader(trimmedToken)
-        ) {
-            val cookieHeaders = buildKomariHeaders(trimmedToken, asCookie = true)
+        if ((first.code == 401 || first.code == 403) && canFallbackCookie && authKey != null) {
+            val alternateAsCookie = !preferCookie
+            val altHeaders = buildKomariHeaders(trimmedToken, asCookie = alternateAsCookie)
             val second = executePostJson(
                 initialUrl = url,
                 jsonBody = jsonBody,
-                headers = cookieHeaders,
+                headers = altHeaders,
                 expectedOrigin = expectedOrigin,
             )
-            if (second.isSuccessful) return second to cookieHeaders
+            if (second.isSuccessful) {
+                if (alternateAsCookie) {
+                    komariCookieAuthByKey[authKey] = true
+                } else {
+                    komariCookieAuthByKey.remove(authKey)
+                }
+                return second to altHeaders
+            }
+            if (preferCookie) {
+                komariCookieAuthByKey.remove(authKey)
+            }
         }
         return first to primaryHeaders
     }
@@ -893,11 +977,21 @@ class ProbePanelClient(
         val originCacheKey = "${formatOrigin(originUrl)}${originUrl.encodedPath}"
         val cachedMode = komariTelemetryModeByOrigin[originCacheKey]
         val batch = if (cachedMode != null) {
-            fetchKomariBatchByMode(cachedMode, originUrl, headers, baseNodes)
-                ?: run {
+            val cachedBatch = fetchKomariBatchByMode(cachedMode, originUrl, headers, baseNodes)
+            if (cachedBatch != null) {
+                komariTelemetryConsecutiveFailuresByOrigin.remove(originCacheKey)
+                cachedBatch
+            } else {
+                // Tolerate transient timeouts/502s without immediately triggering a 4-mode discovery storm.
+                val failures = komariTelemetryConsecutiveFailuresByOrigin.merge(originCacheKey, 1, Int::plus) ?: 1
+                if (failures >= KOMARI_TELEMETRY_EVICT_FAILURE_THRESHOLD) {
                     komariTelemetryModeByOrigin.remove(originCacheKey, cachedMode)
+                    komariTelemetryConsecutiveFailuresByOrigin.remove(originCacheKey)
                     discoverKomariTelemetryBatch(originCacheKey, originUrl, headers, baseNodes, skipMode = cachedMode)
+                } else {
+                    null
                 }
+            }
         } else {
             discoverKomariTelemetryBatch(originCacheKey, originUrl, headers, baseNodes, skipMode = null)
         } ?: return baseNodes
@@ -961,6 +1055,7 @@ class ProbePanelClient(
             val batch = fetchKomariBatchByMode(mode, originUrl, headers, baseNodes)
             if (batch != null) {
                 komariTelemetryModeByOrigin[originCacheKey] = mode
+                komariTelemetryConsecutiveFailuresByOrigin.remove(originCacheKey)
                 return batch
             }
         }
@@ -1910,6 +2005,7 @@ class ProbePanelClient(
         private const val CLOCK_SKEW_TOLERANCE_MILLIS = 300_000L
         private const val KOMARI_WS_TIMEOUT_MILLIS = 5_000L
         private const val KOMARI_RECENT_CONCURRENCY = 6
+        private const val KOMARI_TELEMETRY_EVICT_FAILURE_THRESHOLD = 3
         private const val KOMARI_RPC_GET_NODES_BODY =
             """{"jsonrpc":"2.0","method":"common:getNodes","params":{},"id":1}"""
         private const val KOMARI_RPC_LATEST_STATUS_BODY =

@@ -314,32 +314,45 @@ object DomainRdapParser {
      * Parses IANA RDAP DNS bootstrap JSON (`https://data.iana.org/rdap/dns.json`) and returns
      * the authoritative RDAP base URL for [tld] (lowercase, without leading dot).
      */
+    /**
+     * Parses an IANA RDAP DNS bootstrap JSON payload (`dns.json`) once into an immutable
+     * `tld -> baseUrl` index so callers do not re-parse ~250KB JSON on every domain lookup.
+     */
+    fun parseBootstrapIndex(bootstrapJson: String): Map<String, String> = runCatching {
+        val root = json.parseToJsonElement(bootstrapJson).jsonObject
+        val services = root["services"] as? JsonArray ?: return@runCatching emptyMap()
+        val index = LinkedHashMap<String, String>(services.size * 2)
+        for (serviceElem in services) {
+            val pair = serviceElem as? JsonArray ?: continue
+            if (pair.size < 2) continue
+            val tlds = pair[0] as? JsonArray ?: continue
+            val urls = pair[1] as? JsonArray ?: continue
+            val url = urls.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+                .firstOrNull { it.startsWith("https://") }
+                ?: urls.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }.firstOrNull()
+            if (url.isNullOrBlank()) continue
+            val normalizedUrl = if (url.endsWith('/')) url else "$url/"
+            for (tldElem in tlds) {
+                val cleanTld = (tldElem as? JsonPrimitive)?.contentOrNull
+                    ?.trim()
+                    ?.trimStart('.')
+                    ?.lowercase(Locale.ROOT)
+                    .orEmpty()
+                if (cleanTld.isNotEmpty() && cleanTld !in index) {
+                    index[cleanTld] = normalizedUrl
+                }
+            }
+        }
+        index
+    }.getOrDefault(emptyMap())
+
     fun extractBootstrapUrlForTld(
         bootstrapJson: String,
         tld: String,
     ): String? {
         val cleanTld = tld.trim().trimStart('.').lowercase(Locale.ROOT)
         if (cleanTld.isEmpty()) return null
-        return runCatching {
-            val root = json.parseToJsonElement(bootstrapJson).jsonObject
-            val services = root["services"] as? JsonArray ?: return@runCatching null
-            for (serviceElem in services) {
-                val pair = serviceElem as? JsonArray ?: continue
-                if (pair.size < 2) continue
-                val tlds = pair[0] as? JsonArray ?: continue
-                val urls = pair[1] as? JsonArray ?: continue
-                val matched = tlds.any { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase(Locale.ROOT) == cleanTld }
-                if (matched) {
-                    val url = urls.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
-                        .firstOrNull { it.startsWith("https://") }
-                        ?: urls.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }.firstOrNull()
-                    if (!url.isNullOrBlank()) {
-                        return@runCatching if (url.endsWith('/')) url else "$url/"
-                    }
-                }
-            }
-            null
-        }.getOrNull()
+        return parseBootstrapIndex(bootstrapJson)[cleanTld]
     }
 }
 
