@@ -11,10 +11,13 @@ import com.nodeseek.app.domain.ssh.SshSftpTextContent
 import com.nodeseek.app.domain.ssh.SshSftpWriteResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -24,6 +27,7 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -60,6 +64,9 @@ internal interface ManagedSftpChannel {
     fun get(path: String): InputStream
     fun get(path: String, skipOffsetBytes: Long): InputStream
     fun put(inputStream: InputStream, path: String, overwrite: Boolean = true)
+    fun rename(oldPath: String, newPath: String) {
+        throw UnsupportedOperationException("rename not supported by channel implementation")
+    }
     fun mkdir(path: String)
     fun rm(path: String)
     fun rmdir(path: String)
@@ -125,6 +132,12 @@ internal class JschManagedSftpChannel(
         runSftpCall(path) {
             val mode = if (overwrite) ChannelSftp.OVERWRITE else ChannelSftp.RESUME
             channel.put(inputStream, path, mode)
+        }
+    }
+
+    override fun rename(oldPath: String, newPath: String) {
+        runSftpCall(newPath) {
+            channel.rename(oldPath, newPath)
         }
     }
 
@@ -210,30 +223,35 @@ class JschSftpClient internal constructor(
     override suspend fun listDir(path: String): List<SshSftpEntry> = serializedOp {
         val resolvedDir = normalizeRemoteDirPath(path, homeDirectory)
         val rawEntries = channel.ls(resolvedDir)
-        rawEntries.asSequence()
-            .filter { it.filename.isNotEmpty() && it.filename != "." && it.filename != ".." }
-            .map { entry ->
-                val childPath = joinRemotePath(resolvedDir, entry.filename)
-                val resolvedIsDir = if (entry.isLink) {
-                    runCatching { channel.stat(childPath)?.isDir == true }.getOrDefault(entry.isDir)
-                } else {
-                    entry.isDir
-                }
-                SshSftpEntry(
-                    name = entry.filename,
-                    fullPath = childPath,
-                    isDirectory = resolvedIsDir,
-                    isSymlink = entry.isLink,
-                    sizeBytes = entry.sizeBytes.coerceAtLeast(0L),
-                    permissionsString = entry.permissionsString,
-                    modifiedEpochSeconds = entry.modifiedEpochSeconds.coerceAtLeast(0L),
-                )
+        val entries = ArrayList<SshSftpEntry>(rawEntries.size)
+        var symlinkStatsPerformed = 0
+        for (entry in rawEntries) {
+            currentCoroutineContext().ensureActive()
+            if (entry.filename.isEmpty() || entry.filename == "." || entry.filename == "..") {
+                continue
             }
-            .sortedWith(
-                compareByDescending<SshSftpEntry> { it.isDirectory }
-                    .thenBy { it.name.lowercase() },
+            val childPath = joinRemotePath(resolvedDir, entry.filename)
+            val resolvedIsDir = if (entry.isLink && symlinkStatsPerformed < MAX_SYMLINK_STATS_PER_DIR) {
+                symlinkStatsPerformed++
+                runCatching { channel.stat(childPath)?.isDir == true }.getOrDefault(entry.isDir)
+            } else {
+                entry.isDir
+            }
+            entries += SshSftpEntry(
+                name = entry.filename,
+                fullPath = childPath,
+                isDirectory = resolvedIsDir,
+                isSymlink = entry.isLink,
+                sizeBytes = entry.sizeBytes.coerceAtLeast(0L),
+                permissionsString = entry.permissionsString,
+                modifiedEpochSeconds = entry.modifiedEpochSeconds.coerceAtLeast(0L),
             )
-            .toList()
+        }
+        entries.sortWith(
+            compareByDescending<SshSftpEntry> { it.isDirectory }
+                .thenBy { it.name.lowercase() },
+        )
+        entries
     }
 
     override suspend fun readTextPreview(
@@ -403,40 +421,99 @@ class JschSftpClient internal constructor(
         if (existing != null && existing.isDir) {
             throw SshSftpException(SshSftpErrorCode.IS_DIRECTORY, "目标路径是目录，无法上传覆盖：$cleanPath")
         }
-        val cancelled = AtomicBoolean(false)
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                cancelled.set(true)
-            }
+        val useAtomicStaging = existing != null && overwrite
+        val stagingPath = if (useAtomicStaging) {
+            val parentDir = parentDirectory(cleanPath)
+            val baseName = cleanPath.substringAfterLast('/')
+            val token = UUID.randomUUID().toString().replace("-", "").take(10)
+            joinRemotePath(parentDir, ".$baseName.anode-tmp-$token")
+        } else {
+            cleanPath
         }
+        val cancelled = AtomicBoolean(false)
+        val completed = AtomicBoolean(false)
         val counted = BoundedCountingInputStream(
             delegate = inputStream,
             maxBytes = SshSftpClient.MAX_UPLOAD_BYTES,
             cancelled = cancelled,
         )
-        try {
-            channel.put(
-                inputStream = counted,
-                path = cleanPath,
-                overwrite = overwrite,
-            )
-            if (cancelled.get()) {
-                if (existing == null) {
-                    runCatching { if (!channel.isClosed) channel.rm(cleanPath) }
+        coroutineScope {
+            val cancelWatcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (!completed.get()) {
+                        cancelled.set(true)
+                    }
                 }
-                throw CancellationException("SFTP 上传已取消")
             }
-            counted.bytesRead.get()
+            try {
+                channel.put(
+                    inputStream = counted,
+                    path = stagingPath,
+                    overwrite = if (useAtomicStaging) true else overwrite,
+                )
+                if (cancelled.get()) {
+                    runCatching { if (!channel.isClosed) channel.rm(stagingPath) }
+                    throw CancellationException("SFTP 上传已取消")
+                }
+                if (useAtomicStaging) {
+                    replaceExistingFileAtomically(
+                        stagingPath = stagingPath,
+                        targetPath = cleanPath,
+                    )
+                }
+                counted.bytesRead.get()
+            } catch (t: Throwable) {
+                if (useAtomicStaging || existing == null) {
+                    runCatching { if (!channel.isClosed) channel.rm(stagingPath) }
+                }
+                if (cancelled.get() && t !is CancellationException) {
+                    throw CancellationException("SFTP 上传已取消", t)
+                }
+                throw t
+            } finally {
+                completed.set(true)
+                cancelWatcher.cancel()
+            }
+        }
+    }
+
+    /**
+     * Atomically promotes [stagingPath] over an existing [targetPath].
+     *
+     * OpenSSH SFTP (`posix-rename@openssh.com`) supports overwriting [targetPath] in one rename;
+     * non-POSIX SFTP v3 servers (e.g. Dropbear) reject rename-over-existing, in which case we
+     * move [targetPath] aside to a sibling rollback path, rename [stagingPath] into place, and
+     * either clean up the rollback copy or restore [targetPath] on failure.
+     */
+    private fun replaceExistingFileAtomically(
+        stagingPath: String,
+        targetPath: String,
+    ) {
+        val directErr = try {
+            channel.rename(stagingPath, targetPath)
+            return
         } catch (t: Throwable) {
-            if (existing == null) {
-                runCatching { if (!channel.isClosed) channel.rm(cleanPath) }
+            t
+        }
+        val parentDir = parentDirectory(targetPath)
+        val baseName = targetPath.substringAfterLast('/')
+        val token = UUID.randomUUID().toString().replace("-", "").take(10)
+        val rollbackPath = joinRemotePath(parentDir, ".$baseName.anode-prev-$token")
+        var movedOriginalAside = false
+        try {
+            channel.rename(targetPath, rollbackPath)
+            movedOriginalAside = true
+            channel.rename(stagingPath, targetPath)
+            runCatching { if (!channel.isClosed) channel.rm(rollbackPath) }
+        } catch (fallbackErr: Throwable) {
+            if (movedOriginalAside) {
+                runCatching {
+                    if (!channel.isClosed) channel.rename(rollbackPath, targetPath)
+                }
             }
-            if (cancelled.get() && t !is CancellationException) {
-                throw CancellationException("SFTP 上传已取消", t)
-            }
-            throw t
-        } finally {
-            cancelHandle?.dispose()
+            throw if (directErr is SshSftpException) directErr else fallbackErr
         }
     }
 
@@ -549,6 +626,8 @@ class JschSftpClient internal constructor(
     }
 
     companion object {
+        internal const val MAX_SYMLINK_STATS_PER_DIR: Int = 64
+
         private fun rejectControlCharsInPath(raw: String) {
             if (raw.any { it == '\u0000' || it == '\r' || it == '\n' }) {
                 throw SshSftpException(

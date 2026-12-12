@@ -34,11 +34,13 @@ import com.nodeseek.app.domain.ssh.SshTransport
 import com.nodeseek.app.domain.ssh.SshVaultRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
@@ -49,6 +51,11 @@ import java.io.InputStreamReader
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.util.Properties
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -153,27 +160,46 @@ class JSchSshTransport internal constructor(
         private val openedHops: MutableList<OpenedHopEntry>,
         private val closedFlag: AtomicBoolean,
     ) {
-        fun close() {
-            closeOpenedHops(closeLock, openedHops, closedFlag)
-        }
+        fun close(async: Boolean = false): CountDownLatch? =
+            closeOpenedHops(closeLock, openedHops, closedFlag, async = async)
     }
 
     private fun closeOpenedHops(
         closeLock: Any,
         openedHops: MutableList<OpenedHopEntry>,
         closedFlag: AtomicBoolean,
-    ) {
-        if (!closedFlag.compareAndSet(false, true)) return
+        async: Boolean = false,
+        teardownLatchRef: AtomicReference<CountDownLatch?>? = null,
+    ): CountDownLatch? {
         val snapshot = synchronized(closeLock) {
+            closedFlag.set(true)
             openedHops.toList().also { openedHops.clear() }
         }
-        for (index in snapshot.indices.reversed()) {
-            val entry = snapshot[index]
-            val forwardedPort = entry.forwardedLocalPort.getAndSet(-1)
-            if (forwardedPort > 0) {
-                runCatching { entry.session.delPortForwardingL(LOOPBACK_BIND_ADDRESS, forwardedPort) }
+        if (snapshot.isEmpty()) return null
+        val disconnectTask = {
+            for (index in snapshot.indices.reversed()) {
+                val entry = snapshot[index]
+                val forwardedPort = entry.forwardedLocalPort.getAndSet(-1)
+                if (forwardedPort > 0) {
+                    runCatching { entry.session.delPortForwardingL(LOOPBACK_BIND_ADDRESS, forwardedPort) }
+                }
+                runCatching { entry.session.disconnect() }
             }
-            runCatching { entry.session.disconnect() }
+        }
+        return if (async) {
+            val doneLatch = CountDownLatch(1)
+            teardownLatchRef?.set(doneLatch)
+            dispatchDisconnectAsync {
+                try {
+                    disconnectTask()
+                } finally {
+                    doneLatch.countDown()
+                }
+            }
+            doneLatch
+        } else {
+            disconnectTask()
+            null
         }
     }
 
@@ -181,63 +207,102 @@ class JSchSshTransport internal constructor(
         request: SshConnectionRequest,
         onHostKeyObserved: (HostKeyVerificationResult, String?) -> Unit,
     ): SshSftpClient = withContext(ioDispatcher) {
-        val closeLock = Any()
-        val openedHops = ArrayList<OpenedHopEntry>(2)
-        val closedFlag = AtomicBoolean(false)
-        val sftpChannelRef = AtomicReference<ManagedSftpChannel?>(null)
-        var tunnel: TunnelConnection? = null
+        coroutineScope {
+            val closeLock = Any()
+            val openedHops = ArrayList<OpenedHopEntry>(2)
+            val closedFlag = AtomicBoolean(false)
+            val sftpChannelRef = AtomicReference<ManagedSftpChannel?>(null)
+            val activeTeardownLatch = AtomicReference<CountDownLatch?>(null)
+            val handoffCompleted = AtomicBoolean(false)
 
-        fun closeAllQuietly() {
-            runCatching { sftpChannelRef.getAndSet(null)?.disconnect() }
-            val activeTunnel = tunnel
-            if (activeTunnel != null) {
-                activeTunnel.close()
-            } else {
-                closeOpenedHops(closeLock, openedHops, closedFlag)
+            fun closeAllQuietly(async: Boolean = false) {
+                val chToDisconnect = sftpChannelRef.getAndSet(null)
+                val snapshotHops = synchronized(closeLock) {
+                    closedFlag.set(true)
+                    openedHops.toList().also { openedHops.clear() }
+                }
+                if (chToDisconnect == null && snapshotHops.isEmpty()) return
+                val disconnectTask = {
+                    if (chToDisconnect != null) {
+                        runCatching { chToDisconnect.disconnect() }
+                    }
+                    for (index in snapshotHops.indices.reversed()) {
+                        val entry = snapshotHops[index]
+                        val forwardedPort = entry.forwardedLocalPort.getAndSet(-1)
+                        if (forwardedPort > 0) {
+                            runCatching { entry.session.delPortForwardingL(LOOPBACK_BIND_ADDRESS, forwardedPort) }
+                        }
+                        runCatching { entry.session.disconnect() }
+                    }
+                }
+                if (async) {
+                    val doneLatch = CountDownLatch(1)
+                    activeTeardownLatch.set(doneLatch)
+                    dispatchDisconnectAsync {
+                        try {
+                            disconnectTask()
+                        } finally {
+                            doneLatch.countDown()
+                        }
+                    }
+                } else {
+                    disconnectTask()
+                }
             }
-        }
 
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                closeAllQuietly()
+            val cancelWatcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (!handoffCompleted.get()) {
+                        closeAllQuietly(async = true)
+                    }
+                }
             }
-        }
-        try {
-            val openedTunnel = openTunnelConnection(
-                request = request,
-                closeLock = closeLock,
-                openedHops = openedHops,
-                closedFlag = closedFlag,
-                onHostKeyObserved = onHostKeyObserved,
-            )
-            tunnel = openedTunnel
-            val ch = openedTunnel.targetSession.openSftpChannel()
-            sftpChannelRef.set(ch)
-            if (closedFlag.get()) {
-                runCatching { sftpChannelRef.getAndSet(null)?.disconnect() }
-                throw CancellationException("SFTP 会话已取消")
+            try {
+                val openedTunnel = openTunnelConnection(
+                    request = request,
+                    closeLock = closeLock,
+                    openedHops = openedHops,
+                    closedFlag = closedFlag,
+                    onHostKeyObserved = onHostKeyObserved,
+                )
+                val ch = openedTunnel.targetSession.openSftpChannel()
+                sftpChannelRef.set(ch)
+                if (closedFlag.get()) {
+                    runCatching { sftpChannelRef.getAndSet(null)?.disconnect() }
+                    throw CancellationException("SFTP 会话已取消")
+                }
+                ch.connect(request.connectTimeoutMillis)
+                if (closedFlag.get()) {
+                    throw CancellationException("SFTP 会话已取消")
+                }
+                val home = runCatching { ch.getHome() }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: runCatching { ch.pwd() }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: "/"
+                if (closedFlag.get()) {
+                    throw CancellationException("SFTP 会话已取消")
+                }
+                val client = JschSftpClient(
+                    channel = ch,
+                    homeDirectory = home,
+                    onCloseResources = { openedTunnel.close() },
+                    ioDispatcher = ioDispatcher,
+                )
+                handoffCompleted.set(true)
+                cancelWatcher.cancel()
+                if (closedFlag.get()) {
+                    awaitTeardownLatchQuietly(activeTeardownLatch.getAndSet(null))
+                    throw CancellationException("SFTP 会话已取消")
+                }
+                client
+            } catch (t: Throwable) {
+                handoffCompleted.set(true)
+                cancelWatcher.cancel()
+                closeAllQuietly(async = false)
+                awaitTeardownLatchQuietly(activeTeardownLatch.getAndSet(null))
+                throw t
             }
-            ch.connect(request.connectTimeoutMillis)
-            if (closedFlag.get()) {
-                throw CancellationException("SFTP 会话已取消")
-            }
-            val home = runCatching { ch.getHome() }.getOrNull()?.takeIf { it.isNotBlank() }
-                ?: runCatching { ch.pwd() }.getOrNull()?.takeIf { it.isNotBlank() }
-                ?: "/"
-            if (closedFlag.get()) {
-                throw CancellationException("SFTP 会话已取消")
-            }
-            JschSftpClient(
-                channel = ch,
-                homeDirectory = home,
-                onCloseResources = { openedTunnel.close() },
-                ioDispatcher = ioDispatcher,
-            )
-        } catch (t: Throwable) {
-            closeAllQuietly()
-            throw t
-        } finally {
-            cancelHandle?.dispose()
         }
     }
 
@@ -266,38 +331,59 @@ class JSchSshTransport internal constructor(
         val createdSessionRef = AtomicReference<JschMultiplexedSession?>(null)
         return try {
             withContext(ioDispatcher) {
-                val closeLock = Any()
-                val openedHops = ArrayList<OpenedHopEntry>(2)
-                val closedFlag = AtomicBoolean(false)
+                coroutineScope {
+                    val closeLock = Any()
+                    val openedHops = ArrayList<OpenedHopEntry>(2)
+                    val closedFlag = AtomicBoolean(false)
+                    val activeTeardownLatch = AtomicReference<CountDownLatch?>(null)
+                    val handoffCompleted = AtomicBoolean(false)
 
-                val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                    if (cause != null) {
-                        closeOpenedHops(closeLock, openedHops, closedFlag)
+                    val cancelWatcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            if (!handoffCompleted.get()) {
+                                closeOpenedHops(
+                                    closeLock = closeLock,
+                                    openedHops = openedHops,
+                                    closedFlag = closedFlag,
+                                    async = true,
+                                    teardownLatchRef = activeTeardownLatch,
+                                )
+                            }
+                        }
                     }
-                }
-                try {
-                    val openedTunnel = openTunnelConnection(
-                        request = request,
-                        closeLock = closeLock,
-                        openedHops = openedHops,
-                        closedFlag = closedFlag,
-                        onHostKeyObserved = onHostKeyObserved,
-                    )
-                    if (closedFlag.get()) {
-                        openedTunnel.close()
-                        throw CancellationException("SSH 复用会话已取消")
+                    try {
+                        val openedTunnel = openTunnelConnection(
+                            request = request,
+                            closeLock = closeLock,
+                            openedHops = openedHops,
+                            closedFlag = closedFlag,
+                            onHostKeyObserved = onHostKeyObserved,
+                        )
+                        if (closedFlag.get()) {
+                            openedTunnel.close()
+                            throw CancellationException("SSH 复用会话已取消")
+                        }
+                        val session = JschMultiplexedSession(
+                            request = request,
+                            tunnel = openedTunnel,
+                        )
+                        handoffCompleted.set(true)
+                        cancelWatcher.cancel()
+                        if (closedFlag.get()) {
+                            awaitTeardownLatchQuietly(activeTeardownLatch.getAndSet(null))
+                            throw CancellationException("SSH 复用会话已取消")
+                        }
+                        createdSessionRef.set(session)
+                        session
+                    } catch (t: Throwable) {
+                        handoffCompleted.set(true)
+                        cancelWatcher.cancel()
+                        closeOpenedHops(closeLock, openedHops, closedFlag, async = false)
+                        awaitTeardownLatchQuietly(activeTeardownLatch.getAndSet(null))
+                        throw t
                     }
-                    val session = JschMultiplexedSession(
-                        request = request,
-                        tunnel = openedTunnel,
-                    )
-                    createdSessionRef.set(session)
-                    session
-                } catch (t: Throwable) {
-                    closeOpenedHops(closeLock, openedHops, closedFlag)
-                    throw t
-                } finally {
-                    cancelHandle?.dispose()
                 }
             }
         } catch (t: Throwable) {
@@ -319,14 +405,27 @@ class JSchSshTransport internal constructor(
         override fun executeCommand(command: String): Flow<SshStreamEvent> = callbackFlow {
             val channelRef = AtomicReference<ManagedExecChannel?>(null)
             val channelClosed = AtomicBoolean(false)
+            val activeTeardownLatch = AtomicReference<CountDownLatch?>(null)
 
-            fun disconnectChannelQuietly() {
+            fun disconnectChannelQuietly(async: Boolean = false) {
                 val ch = synchronized(channelLock) {
                     channelClosed.set(true)
                     channelRef.getAndSet(null)?.also { activeExecChannels.remove(it) }
                 }
                 if (ch != null) {
-                    runCatching { ch.disconnect() }
+                    if (async) {
+                        val doneLatch = CountDownLatch(1)
+                        activeTeardownLatch.set(doneLatch)
+                        dispatchDisconnectAsync {
+                            try {
+                                runCatching { ch.disconnect() }
+                            } finally {
+                                doneLatch.countDown()
+                            }
+                        }
+                    } else {
+                        runCatching { ch.disconnect() }
+                    }
                 }
             }
 
@@ -414,23 +513,26 @@ class JSchSshTransport internal constructor(
                         close(t)
                     }
                 } finally {
-                    disconnectChannelQuietly()
+                    disconnectChannelQuietly(async = false)
+                    awaitTeardownLatchQuietly(activeTeardownLatch.getAndSet(null))
                 }
             }
 
             awaitClose {
-                disconnectChannelQuietly()
+                disconnectChannelQuietly(async = true)
                 workerJob.cancel()
             }
         }
 
-        override suspend fun <T> withSftpClient(block: suspend (SshSftpClient) -> T): T {
+        override suspend fun <T> withSftpClient(block: suspend (SshSftpClient) -> T): T = coroutineScope {
             val handoffLock = Any()
             var rawChannel: ManagedSftpChannel? = null
             var activeClient: JschSftpClient? = null
             var sftpAborted = false
+            val activeTeardownLatch = AtomicReference<CountDownLatch?>(null)
+            val finishedNormally = AtomicBoolean(false)
 
-            fun closeSftpChannelOnly() {
+            fun closeSftpChannelOnly(async: Boolean = false) {
                 val clientToClose: JschSftpClient?
                 val channelToDisconnect: ManagedSftpChannel?
                 synchronized(handoffLock) {
@@ -440,19 +542,39 @@ class JSchSshTransport internal constructor(
                     channelToDisconnect = rawChannel
                     rawChannel = null
                 }
-                if (clientToClose != null) {
-                    runCatching { clientToClose.close() }
-                } else if (channelToDisconnect != null) {
-                    synchronized(channelLock) {
-                        activeSftpChannels.remove(channelToDisconnect)
+                if (clientToClose == null && channelToDisconnect == null) return
+                val disconnectTask: () -> Unit = {
+                    if (clientToClose != null) {
+                        runCatching { clientToClose.close() }
+                    } else if (channelToDisconnect != null) {
+                        synchronized(channelLock) {
+                            activeSftpChannels.remove(channelToDisconnect)
+                        }
+                        runCatching { channelToDisconnect.disconnect() }
                     }
-                    runCatching { channelToDisconnect.disconnect() }
+                }
+                if (async) {
+                    val doneLatch = CountDownLatch(1)
+                    activeTeardownLatch.set(doneLatch)
+                    dispatchDisconnectAsync {
+                        try {
+                            disconnectTask()
+                        } finally {
+                            doneLatch.countDown()
+                        }
+                    }
+                } else {
+                    disconnectTask()
                 }
             }
 
-            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) {
-                    closeSftpChannelOnly()
+            val cancelWatcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (!finishedNormally.get()) {
+                        closeSftpChannelOnly(async = true)
+                    }
                 }
             }
             try {
@@ -511,10 +633,14 @@ class JSchSshTransport internal constructor(
                     }
                     built
                 }
-                return block(client)
+                block(client)
             } finally {
-                cancelHandle?.dispose()
-                closeSftpChannelOnly()
+                finishedNormally.set(true)
+                cancelWatcher.cancel()
+                withContext(NonCancellable + ioDispatcher) {
+                    closeSftpChannelOnly(async = false)
+                    awaitTeardownLatchQuietly(activeTeardownLatch.getAndSet(null))
+                }
             }
         }
 
@@ -733,23 +859,41 @@ class JSchSshTransport internal constructor(
         val openedHops = ArrayList<OpenedHopEntry>(2)
         val channelRef = AtomicReference<ManagedExecChannel?>(null)
         val closedFlag = AtomicBoolean(false)
+        val activeTeardownLatch = AtomicReference<CountDownLatch?>(null)
 
-        fun disconnectQuietly() {
+        fun disconnectQuietly(async: Boolean = false) {
             if (!closedFlag.compareAndSet(false, true)) return
-            // 1. Close remote command channel on target first
-            runCatching { channelRef.getAndSet(null)?.disconnect() }
-
-            // 2. Close SSH sessions strictly in reverse order (target session first, then inner-to-outer jump hosts)
+            val chToDisconnect = channelRef.getAndSet(null)
             val snapshot = synchronized(closeLock) {
                 openedHops.toList().also { openedHops.clear() }
             }
-            for (index in snapshot.indices.reversed()) {
-                val entry = snapshot[index]
-                val forwardedPort = entry.forwardedLocalPort.getAndSet(-1)
-                if (forwardedPort > 0) {
-                    runCatching { entry.session.delPortForwardingL(LOOPBACK_BIND_ADDRESS, forwardedPort) }
+            if (chToDisconnect == null && snapshot.isEmpty()) return
+            val disconnectTask = {
+                // 1. Close remote command channel on target first
+                runCatching { chToDisconnect?.disconnect() }
+
+                // 2. Close SSH sessions strictly in reverse order (target session first, then inner-to-outer jump hosts)
+                for (index in snapshot.indices.reversed()) {
+                    val entry = snapshot[index]
+                    val forwardedPort = entry.forwardedLocalPort.getAndSet(-1)
+                    if (forwardedPort > 0) {
+                        runCatching { entry.session.delPortForwardingL(LOOPBACK_BIND_ADDRESS, forwardedPort) }
+                    }
+                    runCatching { entry.session.disconnect() }
                 }
-                runCatching { entry.session.disconnect() }
+            }
+            if (async) {
+                val doneLatch = CountDownLatch(1)
+                activeTeardownLatch.set(doneLatch)
+                dispatchDisconnectAsync {
+                    try {
+                        disconnectTask()
+                    } finally {
+                        doneLatch.countDown()
+                    }
+                }
+            } else {
+                disconnectTask()
             }
         }
 
@@ -886,12 +1030,13 @@ class JSchSshTransport internal constructor(
                     close(t)
                 }
             } finally {
-                disconnectQuietly()
+                disconnectQuietly(async = false)
+                awaitTeardownLatchQuietly(activeTeardownLatch.getAndSet(null))
             }
         }
 
         awaitClose {
-            disconnectQuietly()
+            disconnectQuietly(async = true)
             workerJob.cancel()
         }
     }
@@ -1259,6 +1404,40 @@ class JSchSshTransport internal constructor(
         private const val SERVER_ALIVE_COUNT_MAX: Int = 4
         private const val EXIT_STATUS_POLL_MS: Long = 50L
         private const val EXIT_STATUS_POLL_ATTEMPTS: Int = 40
+        private const val ASYNC_TEARDOWN_AWAIT_SECONDS: Long = 5L
+        private val asyncDisconnectThreadSeq = AtomicInteger(0)
+        private val asyncDisconnectExecutor: ExecutorService by lazy {
+            ThreadPoolExecutor(
+                4,
+                4,
+                30L,
+                TimeUnit.SECONDS,
+                LinkedBlockingQueue(),
+            ) { runnable ->
+                Thread(runnable, "JSchAsyncDisconnect-${asyncDisconnectThreadSeq.incrementAndGet()}").apply {
+                    isDaemon = true
+                }
+            }.apply {
+                allowCoreThreadTimeOut(true)
+            }
+        }
+
+        private fun dispatchDisconnectAsync(action: () -> Unit) {
+            runCatching {
+                asyncDisconnectExecutor.execute {
+                    runCatching(action)
+                }
+            }.onFailure {
+                runCatching(action)
+            }
+        }
+
+        private fun awaitTeardownLatchQuietly(latch: CountDownLatch?) {
+            if (latch == null) return
+            runCatching {
+                latch.await(ASYNC_TEARDOWN_AWAIT_SECONDS, TimeUnit.SECONDS)
+            }
+        }
 
         internal fun normalizePrivateKey(rawKey: String): String {
             val cleaned = rawKey

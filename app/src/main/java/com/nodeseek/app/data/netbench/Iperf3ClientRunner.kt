@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -301,6 +302,10 @@ class Iperf3ClientRunner(
                                 )
                                 val needed = (streamsCount - dataSockets.size).coerceAtLeast(0)
                                 repeat(needed) {
+                                    if (stopTransferFlag.get() || !currentCoroutineContext().isActive) {
+                                        throw CancellationException("iperf3 测速已取消")
+                                    }
+                                    networkBridge.renewDirectLease()
                                     val dataSocket = activeChannel.createSocket()
                                     dataSockets.add(dataSocket)
                                     // Leave SO_RCVBUF / SO_SNDBUF untouched by default (matching official
@@ -315,6 +320,9 @@ class Iperf3ClientRunner(
                                         }
                                     }
                                     dataSocket.connect(InetSocketAddress(endpoint.address, port), connectTimeoutMs)
+                                    if (stopTransferFlag.get() || !currentCoroutineContext().isActive) {
+                                        throw CancellationException("iperf3 测速已取消")
+                                    }
                                     val dataOut = dataSocket.getOutputStream()
                                     dataOut.write(cookieBytes)
                                     dataOut.flush()
@@ -914,8 +922,9 @@ class Iperf3ClientRunner(
 
         val sentTestEnd: Boolean
         if (direction == Iperf3Direction.UPLOAD) {
+            networkBridge.renewDirectLease()
             // Let any in-flight write() complete cleanly before signaling TEST_END on control socket.
-            val joinedEarly = withTimeoutOrNull(250L) {
+            val joinedEarly = withTimeoutOrNull(UPLOAD_PRE_TEST_END_JOIN_TIMEOUT_MS) {
                 for (streamJob in activeStreamJobs) {
                     streamJob.join()
                 }
@@ -939,10 +948,12 @@ class Iperf3ClientRunner(
                 sentTestEnd = false
             }
 
+            // Allow slow / high-RTT upload links enough grace to finish an in-flight 128 KiB
+            // socket write and close cleanly with FIN (shutdownOutput) instead of TCP RST.
             val joined = if (joinedEarly) {
                 true
             } else {
-                withTimeoutOrNull(300L) {
+                withTimeoutOrNull(UPLOAD_POST_TEST_END_GRACE_TIMEOUT_MS) {
                     for (streamJob in activeStreamJobs) {
                         streamJob.join()
                     }
@@ -1341,6 +1352,8 @@ class Iperf3ClientRunner(
         private const val COOKIE_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
         private const val CONTROL_READ_TIMEOUT_MS = 10_000
         private const val POLL_STEP_MS = 50L
+        internal const val UPLOAD_PRE_TEST_END_JOIN_TIMEOUT_MS = 500L
+        internal const val UPLOAD_POST_TEST_END_GRACE_TIMEOUT_MS = 2_000L
         private const val INTERVAL_STEP_NANOS = 1_000_000_000L
         private const val MIN_TAIL_SAMPLE_NANOS = 50_000_000L
         private const val MIN_TAIL_INTERVAL_NANOS = 120_000_000L

@@ -166,6 +166,7 @@ private data class StoredFleetAlertTracker(
     val activeOutageNotifiedKeys: Set<String> = emptySet(),
     val notifiedRenewalKeys: Set<String> = emptySet(),
     val notifiedTrafficCycleKeys: Set<String> = emptySet(),
+    val notifiedTlsExpiryKeys: Set<String> = emptySet(),
 )
 
 /**
@@ -197,6 +198,8 @@ class FleetRepositoryImpl(
     private var diskLoaded = false
     private var cachedPayload = FleetStorePayload()
     private var lastSilentDiskFlushEpochMillis: Long = 0L
+    private var lastCorruptBackupFingerprint: String? = null
+    private var lastCorruptBackupFile: File? = null
     private val decryptedTokenCache = HashMap<Pair<String, String>, DecryptedTokenEntry>()
 
     private val _isPersistedStateLoadedFlow = MutableStateFlow(false)
@@ -433,7 +436,26 @@ class FleetRepositoryImpl(
     override suspend fun refreshAllPanels(): FleetRefreshSummary =
         refreshAllPanels(silent = false)
 
-    override suspend fun refreshAllPanels(silent: Boolean): FleetRefreshSummary = withContext(ioDispatcher) {
+    override suspend fun refreshAllPanels(silent: Boolean): FleetRefreshSummary =
+        refreshAllPanelsInternal(silent = silent, onlyPanelIds = null)
+
+    override suspend fun refreshPanelsSilently(panelIds: Set<String>): FleetRefreshSummary {
+        if (panelIds.isEmpty()) {
+            return FleetRefreshSummary(
+                refreshedPanelCount = 0,
+                succeededPanelCount = 0,
+                failedPanelErrors = _panelErrorsFlow.value,
+                snapshots = _snapshotsFlow.value,
+                syncedAtEpochMillis = _lastSyncEpochMillisFlow.value,
+            )
+        }
+        return refreshAllPanelsInternal(silent = true, onlyPanelIds = panelIds)
+    }
+
+    private suspend fun refreshAllPanelsInternal(
+        silent: Boolean,
+        onlyPanelIds: Set<String>?,
+    ): FleetRefreshSummary = withContext(ioDispatcher) {
         if (silent) {
             if (!refreshMutex.tryLock()) {
                 return@withContext FleetRefreshSummary(
@@ -448,6 +470,7 @@ class FleetRepositoryImpl(
                 return@withContext performRefreshAllPanelsLocked(
                     silent = true,
                     showRefreshingIndicator = _snapshotsFlow.value.isEmpty(),
+                    onlyPanelIds = onlyPanelIds,
                 )
             } finally {
                 refreshMutex.unlock()
@@ -458,6 +481,7 @@ class FleetRepositoryImpl(
             performRefreshAllPanelsLocked(
                 silent = false,
                 showRefreshingIndicator = true,
+                onlyPanelIds = onlyPanelIds,
             )
         }
     }
@@ -465,6 +489,7 @@ class FleetRepositoryImpl(
     private suspend fun performRefreshAllPanelsLocked(
         silent: Boolean,
         showRefreshingIndicator: Boolean,
+        onlyPanelIds: Set<String>? = null,
     ): FleetRefreshSummary {
         if (showRefreshingIndicator) {
             _isRefreshingFlow.value = true
@@ -472,7 +497,9 @@ class FleetRepositoryImpl(
         try {
             val activePanels = mutex.withLock {
                 ensureDiskLoadedLocked()
-                cachedPayload.panels.map { it.toDomainLocked(tokenCipher) }.filter { it.enabled }
+                cachedPayload.panels
+                    .map { it.toDomainLocked(tokenCipher) }
+                    .filter { panel -> panel.enabled && (onlyPanelIds == null || panel.id in onlyPanelIds) }
             }
             val now = nowMillisProvider()
             if (activePanels.isEmpty()) {
@@ -527,8 +554,18 @@ class FleetRepositoryImpl(
                     .filter { it.enabled }
                     .map { it.id }
                     .toSet()
+                val attemptedPanelIds = activePanels.mapTo(HashSet()) { it.id }
                 val liveFreshByPanelId = freshByPanelId.filterKeys { it in liveEnabledPanelIds }
                 val liveErrors = errors.filterKeys { it in liveEnabledPanelIds }
+                val mergedPanelErrors = LinkedHashMap<String, String>()
+                if (onlyPanelIds != null) {
+                    for ((panelId, errText) in _panelErrorsFlow.value) {
+                        if (panelId in liveEnabledPanelIds && panelId !in attemptedPanelIds) {
+                            mergedPanelErrors[panelId] = errText
+                        }
+                    }
+                }
+                mergedPanelErrors.putAll(liveErrors)
 
                 var panelsMetadataChanged = false
                 val updatedPanels = cachedPayload.panels.map { stored ->
@@ -547,7 +584,9 @@ class FleetRepositoryImpl(
                             )
                         }
                         err != null -> {
-                            if (stored.lastError != err) {
+                            // Do not let fluctuating error messages during silent 2s foreground polls
+                            // bypass the 30s SILENT_DISK_FLUSH_INTERVAL_MS disk write throttle.
+                            if (!silent && stored.lastError != err) {
                                 panelsMetadataChanged = true
                             }
                             stored.copy(lastError = err)
@@ -596,7 +635,7 @@ class FleetRepositoryImpl(
                     }
                 }
                 cachedPayload = nextPayload
-                _panelErrorsFlow.value = liveErrors.toMap()
+                _panelErrorsFlow.value = mergedPanelErrors.toMap()
                 publishStateLocked()
                 Triple(_snapshotsFlow.value, liveFreshByPanelId.size, liveErrors)
             }
@@ -896,7 +935,7 @@ class FleetRepositoryImpl(
                 val loaded = try {
                     json.decodeFromString<FleetStorePayload>(content)
                 } catch (parseErr: Throwable) {
-                    val backupFile = backupCorruptedStoreFile(storeFile.absoluteFile)
+                    val backupFile = backupCorruptedStoreFile(storeFile.absoluteFile, content)
                     val backupHint = backupFile?.let { "，已备份至 ${it.name}" }.orEmpty()
                     throw IOException(
                         "本地服务器账本文件损坏无法解析$backupHint，已阻止静默清空覆写以保护数据",
@@ -909,12 +948,19 @@ class FleetRepositoryImpl(
         // Trigger lazy cipher resolution on ioDispatcher so software-fallback UI status is accurate.
         tokenCipher
         decryptedTokenCache.clear()
+        lastCorruptBackupFingerprint = null
+        lastCorruptBackupFile = null
         diskLoaded = true
         publishStateLocked()
         _isPersistedStateLoadedFlow.value = true
     }
 
-    private fun backupCorruptedStoreFile(sourceFile: File): File? {
+    private fun backupCorruptedStoreFile(sourceFile: File, rawContent: String): File? {
+        val fingerprint = "${sourceFile.length()}:${sourceFile.lastModified()}:${rawContent.hashCode()}"
+        val existingBackup = lastCorruptBackupFile
+        if (lastCorruptBackupFingerprint == fingerprint && existingBackup != null && existingBackup.isFile) {
+            return existingBackup
+        }
         val parentDir = sourceFile.parentFile ?: return null
         val backupFile = File(parentDir, "${sourceFile.name}.corrupt.${nowMillisProvider()}")
         return runCatching {
@@ -923,6 +969,8 @@ class FleetRepositoryImpl(
                 backupFile.toPath(),
                 StandardCopyOption.REPLACE_EXISTING,
             )
+            lastCorruptBackupFingerprint = fingerprint
+            lastCorruptBackupFile = backupFile
             backupFile
         }.getOrNull()
     }
@@ -1301,6 +1349,7 @@ class FleetRepositoryImpl(
         activeOutageNotifiedKeys = activeOutageNotifiedKeys,
         notifiedRenewalKeys = notifiedRenewalKeys,
         notifiedTrafficCycleKeys = notifiedTrafficCycleKeys,
+        notifiedTlsExpiryKeys = notifiedTlsExpiryKeys,
     )
 
     private fun StoredFleetAlertTracker.toDomain() = FleetAlertTrackerState(
@@ -1308,6 +1357,7 @@ class FleetRepositoryImpl(
         activeOutageNotifiedKeys = activeOutageNotifiedKeys,
         notifiedRenewalKeys = notifiedRenewalKeys,
         notifiedTrafficCycleKeys = notifiedTrafficCycleKeys,
+        notifiedTlsExpiryKeys = notifiedTlsExpiryKeys,
     )
 
     override suspend fun exportForBackup(): FleetBackupDto = withContext(ioDispatcher) {

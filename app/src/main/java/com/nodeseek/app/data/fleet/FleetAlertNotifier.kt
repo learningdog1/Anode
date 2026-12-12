@@ -30,6 +30,7 @@ interface FleetAlertSink {
     fun notifyServerRecovered(panelName: String, server: ProbeServerSnapshot)
     fun notifyRenewalReminder(asset: VpsAssetRecord, daysRemaining: Long, renewalCny: BigDecimal)
     fun notifyTrafficWarning(alert: FleetAlertTransition.TrafficThresholdReached) = Unit
+    fun notifyTlsCertificateExpiring(alert: FleetAlertTransition.TlsCertificateExpiring) = Unit
 
     fun dispatchReport(report: FleetMonitorCheckReport) {
         report.offlineAlerts.forEach { alert ->
@@ -43,6 +44,9 @@ interface FleetAlertSink {
         }
         report.trafficAlerts.forEach { alert ->
             notifyTrafficWarning(alert)
+        }
+        report.tlsExpiryAlerts.forEach { alert ->
+            notifyTlsCertificateExpiring(alert)
         }
     }
 }
@@ -192,6 +196,36 @@ open class FleetAlertNotifier(
         notifySafely(notificationId, notification)
     }
 
+    override fun notifyTlsCertificateExpiring(alert: FleetAlertTransition.TlsCertificateExpiring) {
+        if (!canPostNotification()) return
+        ensureChannels()
+
+        val (title, summary, bigBody) = formatTlsExpiryCopy(alert)
+        val notificationId = notificationIdForKey(
+            "tls:${alert.asset.id}:${alert.expiresAtEpochMillis}",
+            BASE_ID_TLS,
+        )
+
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_RENEWAL_REMINDER)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle(title)
+            .setContentText(summary)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigBody))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            .setContentIntent(
+                createOpenFleetPendingIntent(
+                    requestCode = notificationId,
+                    targetTab = resolveRenewalTargetTab(alert.asset),
+                    assetId = alert.asset.id,
+                ),
+            )
+            .build()
+
+        notifySafely(notificationId, notification)
+    }
+
     private fun createOpenFleetPendingIntent(
         requestCode: Int,
         targetTab: String,
@@ -259,6 +293,7 @@ open class FleetAlertNotifier(
         private const val BASE_ID_RECOVERY = 64_000
         private const val BASE_ID_RENEWAL = 68_000
         private const val BASE_ID_TRAFFIC = 72_000
+        private const val BASE_ID_TLS = 76_000
 
         internal fun formatRenewalReminderCopy(
             asset: VpsAssetRecord,
@@ -321,6 +356,40 @@ open class FleetAlertNotifier(
                 if (alert.panelName.isNotBlank()) {
                     append(" · 面板：").append(alert.panelName)
                 }
+            }
+            return Triple(title, summary, bigBody)
+        }
+
+        internal fun formatTlsExpiryCopy(
+            alert: FleetAlertTransition.TlsCertificateExpiring,
+        ): Triple<String, String, String> {
+            val hostLabel = if (alert.port != VpsAssetRecord.DEFAULT_TLS_PORT) {
+                "${alert.host}:${alert.port}"
+            } else {
+                alert.host
+            }
+            val countdownLabel = when {
+                alert.daysRemaining < 0L -> "已过期 ${-alert.daysRemaining} 天"
+                alert.daysRemaining == 0L -> "今日到期"
+                alert.daysRemaining == 1L -> "明日到期"
+                else -> "剩余 ${alert.daysRemaining} 天到期"
+            }
+            val titlePrefix = if (alert.daysRemaining < 0L) "HTTPS 证书已过期" else "HTTPS 证书临期"
+            val title = "$titlePrefix · $hostLabel ($countdownLabel)"
+            val issuerSuffix = alert.issuer.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            val summary = "到期日 ${alert.expiresDateIso}$issuerSuffix"
+            val bigBody = buildString {
+                append("站点：").append(hostLabel)
+                val alias = alert.asset.nickname.trim()
+                if (alias.isNotEmpty() && !alias.equals(alert.host, ignoreCase = true)) {
+                    append("（").append(alias).append("）")
+                }
+                append("\n证书到期日：").append(alert.expiresDateIso)
+                append("（").append(countdownLabel).append("）")
+                if (alert.issuer.isNotBlank()) {
+                    append("\n签发机构：").append(alert.issuer)
+                }
+                append("\n请检查自动续签任务（acme.sh / Certbot / Caddy）是否正常工作")
             }
             return Triple(title, summary, bigBody)
         }

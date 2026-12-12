@@ -1,9 +1,12 @@
 package com.nodeseek.app.domain.fleet
 
 import com.nodeseek.app.data.valuation.FxRatesState
+import com.nodeseek.app.domain.valuation.VALUATION_ZONE_ID
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.time.Instant
 import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 
 /**
@@ -22,11 +25,19 @@ object FleetAlertEvaluator {
         val updatedAssets: List<VpsAssetRecord> = emptyList(),
     )
 
+    const val TLS_EXPIRY_WARNING_DAYS: Long = 14L
+
     internal fun renewalUpcomingDedupKey(assetId: String, expiryDateIso: String): String =
         "$assetId:${expiryDateIso.trim()}"
 
     internal fun renewalOverdueDedupKey(assetId: String, expiryDateIso: String): String =
         "$assetId:${expiryDateIso.trim()}:overdue"
+
+    internal fun tlsUpcomingDedupKey(assetId: String, expiresAtEpochMillis: Long): String =
+        "$assetId:$expiresAtEpochMillis"
+
+    internal fun tlsExpiredDedupKey(assetId: String, expiresAtEpochMillis: Long): String =
+        "$assetId:$expiresAtEpochMillis:expired"
 
     fun evaluate(
         previousTracker: FleetAlertTrackerState,
@@ -45,11 +56,13 @@ object FleetAlertEvaluator {
         val nextOutageKeys = previousTracker.activeOutageNotifiedKeys.toMutableSet()
         val nextRenewalKeys = previousTracker.notifiedRenewalKeys.toMutableSet()
         val nextTrafficCycleKeys = previousTracker.notifiedTrafficCycleKeys.toMutableSet()
+        val nextTlsExpiryKeys = previousTracker.notifiedTlsExpiryKeys.toMutableSet()
 
         val offlineAlerts = mutableListOf<FleetAlertTransition.OfflineDetected>()
         val recoveryAlerts = mutableListOf<FleetAlertTransition.RecoveredOnline>()
         val renewalReminders = mutableListOf<FleetAlertTransition.RenewalReminderDue>()
         val trafficAlerts = mutableListOf<FleetAlertTransition.TrafficThresholdReached>()
+        val tlsExpiryAlerts = mutableListOf<FleetAlertTransition.TlsCertificateExpiring>()
         val autoRolledRenewals = mutableListOf<AssetRenewalResult>()
 
         // 0. Auto-roll expired assets explicitly marked autoRenew = true before evaluating reminders.
@@ -209,7 +222,44 @@ object FleetAlertEvaluator {
             }
         }
 
+        // 3. Evaluate HTTPS/TLS certificate expiration reminders within TLS_EXPIRY_WARNING_DAYS (14 days)
+        val validTlsKeys = effectiveAssets.flatMap { asset ->
+            val expiresAt = asset.tlsExpiresAtEpochMillis ?: return@flatMap emptyList()
+            listOf(
+                tlsUpcomingDedupKey(asset.id, expiresAt),
+                tlsExpiredDedupKey(asset.id, expiresAt),
+            )
+        }.toSet()
+        nextTlsExpiryKeys.retainAll(validTlsKeys)
+
+        for (asset in effectiveAssets) {
+            val expiresAt = asset.tlsExpiresAtEpochMillis ?: continue
+            val host = asset.effectiveTlsHost ?: continue
+            val expiryDate = Instant.ofEpochMilli(expiresAt).atZone(VALUATION_ZONE_ID).toLocalDate()
+            val daysRemaining = ChronoUnit.DAYS.between(today, expiryDate)
+            val dedupKey = when {
+                daysRemaining in 0L..TLS_EXPIRY_WARNING_DAYS ->
+                    tlsUpcomingDedupKey(asset.id, expiresAt)
+                daysRemaining < 0L ->
+                    tlsExpiredDedupKey(asset.id, expiresAt)
+                else -> null
+            } ?: continue
+
+            if (nextTlsExpiryKeys.add(dedupKey)) {
+                tlsExpiryAlerts += FleetAlertTransition.TlsCertificateExpiring(
+                    asset = asset,
+                    host = host,
+                    port = asset.tlsPort.coerceIn(1, 65535),
+                    expiresAtEpochMillis = expiresAt,
+                    expiresDateIso = DateTimeFormatter.ISO_LOCAL_DATE.format(expiryDate),
+                    daysRemaining = daysRemaining,
+                    issuer = asset.tlsIssuer.trim(),
+                )
+            }
+        }
+
         val sortedRenewalReminders = renewalReminders.sortedBy { it.daysRemaining }
+        val sortedTlsExpiryAlerts = tlsExpiryAlerts.sortedBy { it.daysRemaining }
 
         return EvaluationOutput(
             updatedTracker = FleetAlertTrackerState(
@@ -217,6 +267,7 @@ object FleetAlertEvaluator {
                 activeOutageNotifiedKeys = nextOutageKeys,
                 notifiedRenewalKeys = nextRenewalKeys,
                 notifiedTrafficCycleKeys = nextTrafficCycleKeys,
+                notifiedTlsExpiryKeys = nextTlsExpiryKeys,
             ),
             report = FleetMonitorCheckReport(
                 checkedPanels = checkedPanels,
@@ -229,6 +280,7 @@ object FleetAlertEvaluator {
                 trafficAlerts = trafficAlerts,
                 checkedAtEpochMillis = nowEpochMillis,
                 autoRolledRenewals = autoRolledRenewals,
+                tlsExpiryAlerts = sortedTlsExpiryAlerts,
             ),
             updatedAssets = effectiveAssets,
         )

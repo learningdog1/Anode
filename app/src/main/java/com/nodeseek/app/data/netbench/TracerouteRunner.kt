@@ -17,15 +17,18 @@ import com.nodeseek.app.domain.netbench.TracerouteProgress
 import com.nodeseek.app.domain.netbench.TracerouteSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -534,10 +537,21 @@ class TracerouteRunner(
             ttl: Int,
             protocol: TracerouteProbeProtocol,
             perProbeTimeoutMs: Int,
-        ): TracerouteProbeReply {
+        ): TracerouteProbeReply = coroutineScope {
             val seq = seqCounter.getAndIncrement()
-            return try {
-                kernelOps.probeHop(
+            val cancelFlag = AtomicBoolean(false)
+            val completed = AtomicBoolean(false)
+            val cancelWatcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (!completed.get()) {
+                        cancelFlag.set(true)
+                    }
+                }
+            }
+            try {
+                kernelOps.probeHopCancellable(
                     targetAddress = endpoint.address,
                     ipFamily = ipFamily,
                     ttl = ttl,
@@ -547,6 +561,7 @@ class TracerouteRunner(
                     channel = channelForKernelBind,
                     protocol = protocol,
                     targetPort = tcpProbePort,
+                    cancelFlag = cancelFlag,
                 )
             } catch (ce: CancellationException) {
                 throw ce
@@ -569,6 +584,9 @@ class TracerouteRunner(
                     rttMs = null,
                     protocol = protocol,
                 )
+            } finally {
+                completed.set(true)
+                cancelWatcher.cancel()
             }
         }
 
@@ -724,6 +742,7 @@ class TracerouteRunner(
 
                 while (batchStart <= maxHops && !reachedTarget && !kernelLockdownBlocked.get()) {
                     currentCoroutineContext().ensureActive()
+                    networkBridge.renewDirectLease()
                     if (nanoClock() >= traceDeadlineNanos && discoveredLastTtl > 0) break
 
                     val batchEnd = (batchStart + concurrency - 1).coerceAtMost(maxHops)

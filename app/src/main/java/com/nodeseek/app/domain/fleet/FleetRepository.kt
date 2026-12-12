@@ -49,6 +49,8 @@ interface FleetRepository {
     suspend fun testPanelConnection(config: ProbePanelConfig): ProbeConnectivityResult
     suspend fun refreshAllPanels(): FleetRefreshSummary
     suspend fun refreshAllPanels(silent: Boolean): FleetRefreshSummary = refreshAllPanels()
+    suspend fun refreshPanelsSilently(panelIds: Set<String>): FleetRefreshSummary =
+        refreshAllPanels(silent = true)
     suspend fun refreshPanel(panelId: String): Result<List<ProbeServerSnapshot>>
 
     suspend fun upsertAsset(asset: VpsAssetRecord): VpsAssetRecord

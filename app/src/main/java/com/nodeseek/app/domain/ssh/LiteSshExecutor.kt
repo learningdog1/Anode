@@ -2,7 +2,9 @@ package com.nodeseek.app.domain.ssh
 
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -86,6 +88,7 @@ class LiteSshExecutor @JvmOverloads constructor(
     private val outputThrottleMillis: Long = DEFAULT_OUTPUT_THROTTLE_MILLIS,
     private val processingDispatcher: CoroutineDispatcher? = null,
     private val maxLineChars: Int = AnsiStreamSanitizer.DEFAULT_MAX_LINE_CHARS,
+    private val stdinWriteDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     internal val sftpTransport: SshSftpTransport?
         get() = transport as? SshSftpTransport
@@ -131,6 +134,33 @@ class LiteSshExecutor @JvmOverloads constructor(
             val outerStdinCallback = coroutineContext[SshStdinCallbackContext]?.onStdinReady
             val responderLock = Any()
             var pendingDebounceJob: Job? = null
+            // Per-session serialized IO stdin queue (started lazily when stdin becomes ready) so a
+            // stalled/half-open SSH socket can never block processingDispatcher (Dispatchers.Default)
+            // or another session's keystrokes.
+            val stdinConsumerLock = Any()
+            val sessionStdinChannel = Channel<String>(Channel.UNLIMITED)
+            var stdinConsumerJob: Job? = null
+            fun ensureStdinConsumerStarted() {
+                synchronized(stdinConsumerLock) {
+                    if (stdinConsumerJob != null) return
+                    stdinConsumerJob = launch(stdinWriteDispatcher) {
+                        for (payload in sessionStdinChannel) {
+                            runCatching { stdinWriterRef.get()?.write(payload) }
+                        }
+                    }
+                }
+            }
+            val queuedStdinWriter = SshStdinWriter { payload ->
+                if (payload.isNotEmpty()) {
+                    ensureStdinConsumerStarted()
+                    sessionStdinChannel.trySend(payload)
+                }
+            }
+            fun enqueueAutoResponseOnIo(payload: String) {
+                if (payload.isEmpty() || stdinWriterRef.get() == null) return
+                ensureStdinConsumerStarted()
+                sessionStdinChannel.trySend(payload)
+            }
             emitEvent(LiteSshExecutionEvent.Connecting)
 
             var sawCompleted = false
@@ -140,7 +170,8 @@ class LiteSshExecutor @JvmOverloads constructor(
                     command = command,
                     onStdinReady = { writer ->
                         stdinWriterRef.set(writer)
-                        outerStdinCallback?.invoke(writer)
+                        ensureStdinConsumerStarted()
+                        outerStdinCallback?.invoke(queuedStdinWriter)
                     },
                 ).collect { event ->
                     when (event) {
@@ -225,8 +256,8 @@ class LiteSshExecutor @JvmOverloads constructor(
                                         autoResponder.pollPendingDecision()
                                     }
                                     if (decision != null) {
-                                        stdinWriterRef.get()?.write(decision.response)
                                         emitEvent(LiteSshExecutionEvent.AutoResponded(decision))
+                                        enqueueAutoResponseOnIo(decision.response)
                                     }
                                 } else {
                                     pendingDebounceJob = launch {
@@ -235,8 +266,8 @@ class LiteSshExecutor @JvmOverloads constructor(
                                             autoResponder.pollPendingDecision()
                                         }
                                         if (decision != null) {
-                                            stdinWriterRef.get()?.write(decision.response)
                                             send(LiteSshExecutionEvent.AutoResponded(decision))
+                                            enqueueAutoResponseOnIo(decision.response)
                                         }
                                     }
                                 }
@@ -286,6 +317,11 @@ class LiteSshExecutor @JvmOverloads constructor(
             } finally {
                 pendingDebounceJob?.cancel()
                 throttleLoopJob?.cancel()
+                sessionStdinChannel.close()
+                synchronized(stdinConsumerLock) {
+                    stdinConsumerJob?.cancel()
+                }
+                stdinWriterRef.set(null)
             }
         }
         return if (processingDispatcher != null) {

@@ -2,8 +2,10 @@ package com.nodeseek.app.ui.ssh
 
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -63,6 +65,7 @@ internal class ForegroundServiceContractCoordinator {
     private var shouldRemainForeground: Boolean = false
     private var pendingStartContract: Boolean = false
     private var activeService: LiteSshForegroundService? = null
+    private var activeStartId: Int = -1
     private var latestPayload: SessionNotificationPayload? = null
 
     enum class StartDirective {
@@ -100,16 +103,37 @@ internal class ForegroundServiceContractCoordinator {
     fun onServicePromotedToForeground(
         service: LiteSshForegroundService,
         forceStop: Boolean = false,
+        startId: Int = -1,
     ): Boolean = synchronized(lock) {
         pendingStartContract = false
         if (forceStop || !shouldRemainForeground) {
             shouldRemainForeground = false
-            activeService = null
+            if (activeService === service) {
+                activeService = null
+                activeStartId = -1
+            }
             false
         } else {
             activeService = service
+            if (startId > 0) {
+                activeStartId = startId
+            }
             true
         }
+    }
+
+    /**
+     * Marks the session as finished and returns the already-promoted [LiteSshForegroundService]
+     * instance along with its latest `startId` to stop safely via `stopSelf(startId)`, or `null`
+     * if `startForegroundService` is still in flight.
+     */
+    fun requestStopWithStartId(): Pair<LiteSshForegroundService, Int>? = synchronized(lock) {
+        shouldRemainForeground = false
+        val running = activeService
+        val stopStartId = activeStartId
+        activeService = null
+        activeStartId = -1
+        if (running != null) running to stopStartId else null
     }
 
     /**
@@ -117,16 +141,18 @@ internal class ForegroundServiceContractCoordinator {
      * instance to stop immediately, or `null` if `startForegroundService` is still in flight
      * (in which case `onStartCommand` will fulfill `startForeground` and self-stop upon arrival).
      */
-    fun requestStop(): LiteSshForegroundService? = synchronized(lock) {
-        shouldRemainForeground = false
-        val running = activeService
-        activeService = null
-        running
+    fun requestStop(): LiteSshForegroundService? = requestStopWithStartId()?.first
+
+    fun canStopFromController(service: LiteSshForegroundService, expectedStartId: Int): Boolean = synchronized(lock) {
+        !shouldRemainForeground &&
+            activeService == null &&
+            (expectedStartId <= 0 || activeStartId <= 0 || activeStartId == expectedStartId)
     }
 
     fun onServiceDestroyed(service: LiteSshForegroundService) = synchronized(lock) {
         if (activeService === service) {
             activeService = null
+            activeStartId = -1
         }
     }
 
@@ -183,9 +209,10 @@ class AndroidSshForegroundServiceController(
     }
 
     override fun onSessionFinished() {
-        val promotedService = LiteSshForegroundService.contractCoordinator.requestStop()
-        if (promotedService != null) {
-            promotedService.stopForegroundAndSelfFromController()
+        val promoted = LiteSshForegroundService.contractCoordinator.requestStopWithStartId()
+        if (promoted != null) {
+            val (promotedService, stopStartId) = promoted
+            promotedService.stopForegroundAndSelfFromController(expectedStartId = stopStartId)
         } else if (!LiteSshForegroundService.contractCoordinator.isContractPendingForTest) {
             // Fallback notification cleanup when FGS was never started (e.g. background restriction)
             cancelOngoingNotification(appContext)
@@ -235,11 +262,15 @@ class AndroidSshForegroundServiceController(
  */
 class LiteSshForegroundService : Service() {
 
+    private val wakeLockLock = Any()
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var latestStartId: Int = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val isStopAction = intent?.action == ACTION_STOP_SSH_BENCHMARK
         val latest = contractCoordinator.currentPayload()
         val serverAlias = (latest?.serverAlias ?: intent?.getStringExtra(EXTRA_SERVER_ALIAS).orEmpty()).ifBlank { "VPS" }
@@ -277,11 +308,13 @@ class LiteSshForegroundService : Service() {
         val keepRunning = contractCoordinator.onServicePromotedToForeground(
             service = this,
             forceStop = isStopAction || !fgsStarted,
+            startId = startId,
         )
 
         if (!keepRunning) {
+            releaseWakeLock()
             stopForegroundSafely()
-            stopSelf()
+            stopSelf(startId)
             AndroidSshForegroundServiceController.cancelOngoingNotification(this)
             return START_NOT_STICKY
         }
@@ -290,11 +323,20 @@ class LiteSshForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    internal fun stopForegroundAndSelfFromController() {
+    internal fun stopForegroundAndSelfFromController(expectedStartId: Int = latestStartId) {
+        if (!contractCoordinator.canStopFromController(this, expectedStartId)) return
         releaseWakeLock()
         stopForegroundSafely()
-        runCatching { stopSelf() }
-        AndroidSshForegroundServiceController.cancelOngoingNotification(this)
+        runCatching {
+            if (expectedStartId > 0) {
+                stopSelf(expectedStartId)
+            } else {
+                stopSelf()
+            }
+        }
+        if (!contractCoordinator.shouldRemainForegroundForTest) {
+            AndroidSshForegroundServiceController.cancelOngoingNotification(this)
+        }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -317,23 +359,28 @@ class LiteSshForegroundService : Service() {
     }
 
     private fun acquireBoundedWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        runCatching {
-            val pm = getSystemService(PowerManager::class.java) ?: return
-            wakeLock = pm.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "Anode:LiteSshBenchmarkWakeLock",
-            ).apply {
-                setReferenceCounted(false)
-                acquire(MAX_WAKE_LOCK_DURATION_MS)
+        synchronized(wakeLockLock) {
+            if (wakeLock?.isHeld == true) return
+            runCatching {
+                val pm = getSystemService(PowerManager::class.java) ?: return
+                wakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "Anode:LiteSshBenchmarkWakeLock",
+                ).apply {
+                    setReferenceCounted(false)
+                    acquire(MAX_WAKE_LOCK_DURATION_MS)
+                }
             }
         }
     }
 
     private fun releaseWakeLock() {
-        runCatching {
-            val lock = wakeLock
+        val lock = synchronized(wakeLockLock) {
+            val current = wakeLock
             wakeLock = null
+            current
+        }
+        runCatching {
             if (lock?.isHeld == true) {
                 lock.release()
             }
@@ -342,9 +389,19 @@ class LiteSshForegroundService : Service() {
 
     companion object {
         internal val contractCoordinator = ForegroundServiceContractCoordinator()
+        private val stopReceiverLock = Any()
+        @Volatile
+        private var stopReceiverRegistered: Boolean = false
+        private val stopBroadcastReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != ACTION_STOP_SSH_BENCHMARK_BROADCAST || context == null) return
+                handleStopBroadcast(context)
+            }
+        }
 
         const val ACTION_START_SSH_BENCHMARK = "com.nodeseek.app.action.START_SSH_BENCHMARK"
         const val ACTION_STOP_SSH_BENCHMARK = "com.nodeseek.app.action.STOP_SSH_BENCHMARK"
+        const val ACTION_STOP_SSH_BENCHMARK_BROADCAST = "com.nodeseek.app.action.STOP_SSH_BENCHMARK_BROADCAST"
 
         private const val EXTRA_SERVER_ALIAS = "com.nodeseek.app.extra.SSH_SERVER_ALIAS"
         private const val EXTRA_PRESET_NAME = "com.nodeseek.app.extra.SSH_PRESET_NAME"
@@ -352,6 +409,34 @@ class LiteSshForegroundService : Service() {
 
         private const val REQUEST_CODE_STOP = 59_101
         private const val MAX_WAKE_LOCK_DURATION_MS = 30L * 60_000L
+
+        internal fun handleStopBroadcast(context: Context) {
+            val appContext = context.applicationContext ?: context
+            (appContext as? NodePulseApp)?.container?.sshSessionManager?.cancelExecution()
+            val promoted = contractCoordinator.requestStopWithStartId()
+            if (promoted != null) {
+                promoted.first.stopForegroundAndSelfFromController(expectedStartId = promoted.second)
+            } else {
+                AndroidSshForegroundServiceController.cancelOngoingNotification(appContext)
+            }
+        }
+
+        private fun ensureStopReceiverRegistered(context: Context) {
+            if (stopReceiverRegistered) return
+            val appContext = context.applicationContext ?: context
+            synchronized(stopReceiverLock) {
+                if (stopReceiverRegistered) return
+                runCatching {
+                    ContextCompat.registerReceiver(
+                        appContext,
+                        stopBroadcastReceiver,
+                        IntentFilter(ACTION_STOP_SSH_BENCHMARK_BROADCAST),
+                        ContextCompat.RECEIVER_NOT_EXPORTED,
+                    )
+                    stopReceiverRegistered = true
+                }
+            }
+        }
 
         fun createStartIntent(
             context: Context,
@@ -365,11 +450,16 @@ class LiteSshForegroundService : Service() {
             putExtra(EXTRA_STATUS_LINE, statusLine)
         }
 
+        /**
+         * Creates an in-process broadcast [PendingIntent] so the Stop action works reliably from
+         * the background on Android 8–15 even when FGS startup fell back to a direct notification.
+         */
         fun createStopPendingIntent(context: Context): PendingIntent {
-            val stopIntent = Intent(context, LiteSshForegroundService::class.java).apply {
-                action = ACTION_STOP_SSH_BENCHMARK
+            ensureStopReceiverRegistered(context)
+            val stopIntent = Intent(ACTION_STOP_SSH_BENCHMARK_BROADCAST).apply {
+                setPackage(context.packageName)
             }
-            return PendingIntent.getService(
+            return PendingIntent.getBroadcast(
                 context,
                 REQUEST_CODE_STOP,
                 stopIntent,

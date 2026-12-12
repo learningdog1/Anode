@@ -279,6 +279,12 @@ interface NetBenchNetworkBridge {
     fun inspectCurrentNetworks(): ResolvedNetworkBinding
     fun observeNetworkChanges(): Flow<Unit> = emptyFlow()
 
+    /**
+     * Extends an active physical-network direct lease (if held) so long-running benchmarks
+     * (45–90s+ Ping/Traceroute/iperf3 suites) do not lose a brought-up cellular interface mid-run.
+     */
+    fun renewDirectLease() = Unit
+
     /** Releases any held OS network request leases (safe no-op by default). */
     fun release() = Unit
 }
@@ -330,6 +336,30 @@ internal class DirectNetworkRequestLease<T : Any>(
         }
     }
 
+    /**
+     * Reschedules expiration of the currently held lease for [ttlMs] from now.
+     *
+     * @return `true` if a lease is currently held and was renewed, `false` if idle.
+     */
+    fun renew(ttlMs: Long = leaseTtlMs): Boolean {
+        synchronized(lock) {
+            if (currentToken == null) return false
+            pendingExpiry?.cancel(false)
+            pendingExpiry = null
+            val generation = currentGeneration
+            if (ttlMs > 0L) {
+                pendingExpiry = runCatching {
+                    scheduler.schedule(
+                        { releaseIfGenerationMatches(generation) },
+                        ttlMs,
+                        TimeUnit.MILLISECONDS,
+                    )
+                }.getOrNull()
+            }
+            return true
+        }
+    }
+
     fun releaseAll() {
         val toRelease: Pair<T, (T) -> Unit>?
         synchronized(lock) {
@@ -364,7 +394,7 @@ internal class DirectNetworkRequestLease<T : Any>(
     }
 
     companion object {
-        const val DEFAULT_LEASE_TTL_MS: Long = 20_000L
+        const val DEFAULT_LEASE_TTL_MS: Long = 120_000L
 
         private val SHARED_LEASE_SCHEDULER: ScheduledExecutorService by lazy {
             Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -452,12 +482,17 @@ class AndroidNetBenchNetworkBridge(
     private val lastActiveProbeNanos = AtomicLong(0L)
     private val directRequestLease = DirectNetworkRequestLease<ConnectivityManager.NetworkCallback>()
 
+    override fun renewDirectLease() {
+        directRequestLease.renew()
+    }
+
     override fun release() {
         directRequestLease.releaseAll()
     }
 
     override fun inspectCurrentNetworks(): ResolvedNetworkBinding {
         val cm = connectivityManager ?: return SystemDefaultNetworkBridge.inspectCurrentNetworks()
+        directRequestLease.renew()
 
         var liveDescriptors = collectDescriptorsSnapshot(cm)
         val hasLiveDirect = liveDescriptors.any { !it.isVpn && it.hasInternet && it.isNotRestricted }
@@ -718,15 +753,15 @@ class AndroidNetBenchNetworkBridge(
                         // Use ConnectivityManager's own ConnectivityThread (not our ephemeral
                         // probe HandlerThread) so the leased callback remains valid after this
                         // probe call returns and shuts down handlerThread.
-                        cm.requestNetwork(notVpnRequest, activeReqCallback, 120)
+                        cm.requestNetwork(notVpnRequest, activeReqCallback, DIRECT_NETWORK_REQUEST_TIMEOUT_MS)
                     }.isSuccess
                     if (requested) {
                         requestCallback = activeReqCallback
-                        latch.await(130L, TimeUnit.MILLISECONDS)
+                        latch.await(DIRECT_NETWORK_REQUEST_TIMEOUT_MS + 100L, TimeUnit.MILLISECONDS)
                     } else if (registeredListen) {
                         // Fallback when CHANGE_NETWORK_STATE is denied on restricted ROMs:
                         // give the passive registerNetworkCallback listener a slightly wider window.
-                        latch.await(120L, TimeUnit.MILLISECONDS)
+                        latch.await(250L, TimeUnit.MILLISECONDS)
                     }
                 }
             } finally {
@@ -842,5 +877,6 @@ class AndroidNetBenchNetworkBridge(
     private companion object {
         const val DIRECT_CACHE_TTL_NANOS = 25_000_000_000L // 25s
         const val ACTIVE_PROBE_COOLDOWN_NANOS = 1_500_000_000L // 1.5s
+        const val DIRECT_NETWORK_REQUEST_TIMEOUT_MS = 1_800
     }
 }

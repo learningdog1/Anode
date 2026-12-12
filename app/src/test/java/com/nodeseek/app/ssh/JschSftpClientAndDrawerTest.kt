@@ -88,6 +88,7 @@ class JschSftpClientAndDrawerTest {
         val symlinks = linkedMapOf<String, String>()
         val opLog = mutableListOf<String>()
         var failPutOnBak = false
+        var failPosixRenameOverExisting = false
         var closed = false
 
         override val isClosed: Boolean get() = closed
@@ -169,6 +170,16 @@ class JschSftpClientAndDrawerTest {
                 throw SftpException(ChannelSftp.SSH_FX_PERMISSION_DENIED, "Permission denied")
             }
             files[path] = inputStream.readBytes()
+        }
+
+        override fun rename(oldPath: String, newPath: String) {
+            opLog += "rename:$oldPath->$newPath"
+            if (failPosixRenameOverExisting && newPath in files) {
+                throw SftpException(ChannelSftp.SSH_FX_FAILURE, "Failure")
+            }
+            val data = files.remove(oldPath)
+                ?: throw SftpException(ChannelSftp.SSH_FX_NO_SUCH_FILE, "missing")
+            files[newPath] = data
         }
 
         override fun mkdir(path: String) {
@@ -949,7 +960,8 @@ class JschSftpClientAndDrawerTest {
             assertFalse(afterRace.isConnecting)
             assertEquals(1, staleClosedCount)
 
-            // 2. Cancelling in-flight sftpSaveFileWithBak via sftpRefreshCurrentDir resets isSaving=false and isOperating=false
+            // 2. Directory refresh while sftpSaveFileWithBak is in-flight must NOT silently cancel the write;
+            // explicit dismissal cancels cleanly and resets isSaving/isOperating.
             allowDirectConnectImmediately = true
             manager.openSftpDrawer(directA.id)
             assertTrue(manager.uiState.value.sftpDrawer.isConnected)
@@ -961,7 +973,12 @@ class JschSftpClientAndDrawerTest {
             assertTrue(manager.uiState.value.sftpDrawer.openFile!!.isSaving)
 
             manager.sftpRefreshCurrentDir()
-            assertFalse(manager.uiState.value.sftpDrawer.openFile!!.isSaving)
+            assertTrue("Directory refresh must not silently cancel an in-flight write", manager.uiState.value.sftpDrawer.openFile!!.isSaving)
+            assertTrue(manager.uiState.value.sftpDrawer.isOperating)
+            assertTrue(manager.uiState.value.sftpDrawer.errorMessage.orEmpty().contains("写入"))
+
+            manager.dismissSftpDrawer()
+            assertFalse(manager.uiState.value.sftpDrawer.isOpen)
             assertFalse(manager.uiState.value.sftpDrawer.isOperating)
 
             // 3. Cancelling queued sftpUploadStream closes the InputStream via invokeOnCompletion

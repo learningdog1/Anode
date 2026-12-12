@@ -380,13 +380,37 @@ class SshTerminalConsoleBuffer(
         )
 
         private val staticCacheLock = Any()
-        private val staticLruCache = object : LinkedHashMap<StaticCacheKey, TerminalRenderOutput>(12, 0.75f, true) {
+        private var staticCacheTotalLines: Int = 0
+        private val staticLruCache = object : LinkedHashMap<StaticCacheKey, TerminalRenderOutput>(8, 0.75f, true) {
             override fun removeEldestEntry(
                 eldest: MutableMap.MutableEntry<StaticCacheKey, TerminalRenderOutput>?,
-            ): Boolean = size > MAX_STATIC_CACHE_ENTRIES
+            ): Boolean {
+                val evict = size > MAX_STATIC_CACHE_ENTRIES ||
+                    (size > 1 && staticCacheTotalLines > MAX_STATIC_CACHE_TOTAL_LINES)
+                if (evict && eldest != null) {
+                    staticCacheTotalLines = (staticCacheTotalLines - eldest.value.lines.size).coerceAtLeast(0)
+                }
+                return evict
+            }
         }
 
-        private const val MAX_STATIC_CACHE_ENTRIES: Int = 8
+        internal const val MAX_STATIC_CACHE_ENTRIES: Int = 4
+        internal const val MAX_STATIC_CACHE_TOTAL_LINES: Int = 8_000
+
+        /**
+         * Clears the memoized static transcript cache to release retained [AnnotatedString] spans
+         * when session runs are cleared or memory pressure occurs.
+         */
+        fun clearStaticCache() {
+            synchronized(staticCacheLock) {
+                staticLruCache.clear()
+                staticCacheTotalLines = 0
+            }
+        }
+
+        internal fun staticCacheSizeForTest(): Int = synchronized(staticCacheLock) { staticLruCache.size }
+
+        internal fun staticCacheTotalLinesForTest(): Int = synchronized(staticCacheLock) { staticCacheTotalLines }
 
         fun renderStaticTranscript(
             sourceKey: String,
@@ -443,7 +467,21 @@ class SshTerminalConsoleBuffer(
                 defaultForeground = defaultForeground,
             )
             synchronized(staticCacheLock) {
-                staticLruCache[key] = rendered
+                val previous = staticLruCache.put(key, rendered)
+                if (previous != null) {
+                    staticCacheTotalLines = (staticCacheTotalLines - previous.lines.size).coerceAtLeast(0)
+                }
+                staticCacheTotalLines += rendered.lines.size
+                // Trim oldest entries if total cached lines still exceed budget (always keep newest 1).
+                val iterator = staticLruCache.entries.iterator()
+                while (staticLruCache.size > 1 &&
+                    staticCacheTotalLines > MAX_STATIC_CACHE_TOTAL_LINES &&
+                    iterator.hasNext()
+                ) {
+                    val eldest = iterator.next()
+                    staticCacheTotalLines = (staticCacheTotalLines - eldest.value.lines.size).coerceAtLeast(0)
+                    iterator.remove()
+                }
             }
             return rendered
         }

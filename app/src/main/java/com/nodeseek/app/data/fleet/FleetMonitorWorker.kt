@@ -10,11 +10,18 @@ import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.alerts.NoOpAlertForwarder
 import com.nodeseek.app.domain.fleet.FleetMonitorCheckReport
 import com.nodeseek.app.domain.fleet.FleetRepository
+import com.nodeseek.app.domain.fleet.TlsCertificateInspector
+import com.nodeseek.app.domain.fleet.VpsAssetRecord
 import com.nodeseek.app.domain.valuation.VALUATION_ZONE_ID
 import com.nodeseek.app.domain.valuation.ValuationCurrency
 import com.nodeseek.app.domain.valuation.VpsValuationEngine
 import com.nodeseek.app.widget.GlanceWidgetUpdater
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.IOException
 import java.math.BigDecimal
 import java.time.Clock
@@ -33,6 +40,8 @@ class FleetMonitorRunner(
     private val todayProvider: () -> LocalDate = { VpsValuationEngine.todayInShanghai(Clock.system(VALUATION_ZONE_ID)) },
     private val nowMillisProvider: () -> Long = { System.currentTimeMillis() },
     private val alertForwarder: AlertForwarder = NoOpAlertForwarder,
+    private val tlsCertificateInspector: TlsCertificateInspector? = null,
+    private val tlsRefreshMinIntervalMillis: Long = DEFAULT_TLS_REFRESH_INTERVAL_MS,
 ) {
     suspend fun runOnce(): FleetMonitorCheckReport {
         fleetRepository.loadPersistedState()
@@ -45,6 +54,7 @@ class FleetMonitorRunner(
             null
         }
         val nowMillis = nowMillisProvider()
+        refreshDueTlsCertificates(nowMillis)
         val report = fleetRepository.evaluateAlerts(
             today = todayProvider(),
             nowEpochMillis = nowMillis,
@@ -55,6 +65,68 @@ class FleetMonitorRunner(
         alertSink.dispatchReport(report)
         forwardReportAlerts(report, nowMillis)
         return report
+    }
+
+    private suspend fun refreshDueTlsCertificates(nowMillis: Long) {
+        val inspector = tlsCertificateInspector ?: return
+        val dueAssets = fleetRepository.assetsFlow.value.filter { asset ->
+            val host = asset.effectiveTlsHost ?: return@filter false
+            val target = VpsAssetRecord.parseHostAndPort(host, fallbackPort = asset.tlsPort) ?: return@filter false
+            if (target.first.isBlank()) return@filter false
+            val lastChecked = asset.tlsCheckedAtEpochMillis
+            lastChecked == null || (nowMillis - lastChecked) >= tlsRefreshMinIntervalMillis
+        }
+        if (dueAssets.isEmpty()) return
+
+        val semaphore = Semaphore(TLS_REFRESH_CONCURRENCY)
+        val results = coroutineScope {
+            dueAssets.map { asset ->
+                async {
+                    semaphore.withPermit {
+                        val target = asset.effectiveTlsHost?.let {
+                            VpsAssetRecord.parseHostAndPort(it, fallbackPort = asset.tlsPort)
+                        } ?: return@withPermit null
+                        val outcome = try {
+                            inspector.inspect(target.first, target.second)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            Result.failure(t)
+                        }
+                        asset.id to outcome
+                    }
+                }
+            }.awaitAll()
+        }
+
+        for (pair in results) {
+            val (assetId, outcome) = pair ?: continue
+            val latest = fleetRepository.assetsFlow.value.firstOrNull { it.id == assetId } ?: continue
+            val updated = outcome.fold(
+                onSuccess = { tls ->
+                    latest.copy(
+                        tlsHost = tls.host,
+                        tlsPort = tls.port,
+                        tlsExpiresAtEpochMillis = tls.notAfterEpochMillis,
+                        tlsIssuer = tls.issuer,
+                        tlsSubject = tls.subject,
+                        tlsCheckedAtEpochMillis = tls.checkedAtEpochMillis,
+                        tlsCheckError = when {
+                            tls.isExpired -> tls.formatExpiredNotice()
+                            !tls.isTrusted -> tls.warningMessage ?: "证书未受系统信任"
+                            else -> null
+                        },
+                    )
+                },
+                onFailure = { err ->
+                    latest.copy(
+                        tlsCheckedAtEpochMillis = nowMillis,
+                        tlsCheckError = err.message ?: "HTTPS 证书检测失败",
+                    )
+                },
+            )
+            runCatching { fleetRepository.upsertAsset(updated) }
+        }
     }
 
     private suspend fun forwardReportAlerts(
@@ -136,6 +208,36 @@ class FleetMonitorRunner(
                 ),
             )
         }
+        for (tlsAlert in report.tlsExpiryAlerts) {
+            val asset = tlsAlert.asset
+            val hostLabel = if (tlsAlert.port != VpsAssetRecord.DEFAULT_TLS_PORT) {
+                "${tlsAlert.host}:${tlsAlert.port}"
+            } else {
+                tlsAlert.host
+            }
+            val alias = asset.nickname.trim()
+            val displayName = if (alias.isNotEmpty() && !alias.equals(tlsAlert.host, ignoreCase = true)) {
+                "$alias ($hostLabel)"
+            } else {
+                hostLabel
+            }
+            safeForward(
+                ForwardableAlertEvent.AssetRenewalReminder(
+                    assetId = asset.id,
+                    assetName = displayName,
+                    assetKindLabel = "HTTPS 证书",
+                    providerName = tlsAlert.issuer,
+                    expiryDateIso = tlsAlert.expiresDateIso,
+                    daysRemaining = tlsAlert.daysRemaining,
+                    occurredAtEpochMillis = occurredAtMillis,
+                ),
+            )
+        }
+    }
+
+    companion object {
+        const val DEFAULT_TLS_REFRESH_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
+        private const val TLS_REFRESH_CONCURRENCY: Int = 4
     }
 
     private suspend fun safeForward(event: ForwardableAlertEvent) {
@@ -179,11 +281,14 @@ class FleetMonitorWorker internal constructor(
                     ?: NoOpAlertForwarder
                 val fxRepo = ExchangeRateRepository.forContext(applicationContext)
                 val notifier = FleetAlertNotifier(applicationContext)
+                val tlsInspector = (applicationContext as? AppContainerHost)?.container?.tlsCertificateInspector
+                    ?: JvmTlsCertificateInspector()
                 FleetMonitorRunner(
                     fleetRepository = repo,
                     alertSink = notifier,
                     fxRatesProvider = { fxRepo.loadPersistedState() },
                     alertForwarder = forwarder,
+                    tlsCertificateInspector = tlsInspector,
                 ).runOnce()
             }
 
