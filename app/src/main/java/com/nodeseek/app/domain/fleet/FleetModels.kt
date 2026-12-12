@@ -81,9 +81,14 @@ data class ProbeServerSnapshot(
     val load1: Double? = null,
     val isOnline: Boolean = false,
     val lastActiveEpochMillis: Long = 0L,
+    val ipv4: String = "",
+    val ipv6: String = "",
 ) {
     val probeKey: String
         get() = makeProbeKey(panelId, remoteServerId)
+
+    val preferredHost: String
+        get() = ipv4.trim().ifBlank { ipv6.trim() }
 
     val resolvedFlagEmoji: String
         get() = flagEmoji.ifBlank { countryCodeToFlagEmoji(countryCode) }
@@ -194,6 +199,7 @@ data class VpsAssetRecord(
     val tlsSubject: String = "",
     val tlsCheckedAtEpochMillis: Long? = null,
     val tlsCheckError: String? = null,
+    val serverHost: String = "",
 ) {
     val isDomainAsset: Boolean
         get() = assetType == FleetAssetType.DOMAIN_CERT

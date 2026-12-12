@@ -1,5 +1,6 @@
 package com.nodeseek.app.data.fleet
 
+import com.nodeseek.app.domain.fleet.FleetServerTargetResolver
 import com.nodeseek.app.domain.fleet.ProbeConnectivityResult
 import com.nodeseek.app.domain.fleet.ProbePanelConfig
 import com.nodeseek.app.domain.fleet.ProbePanelType
@@ -533,6 +534,12 @@ class ProbePanelClient(
 
             val lastActiveMillis = parseEpochMillis(obj["last_active"]) ?: 0L
             val explicitOnline = obj["online"]?.booleanOrNull() ?: obj["is_online"]?.booleanOrNull()
+            val ipv4 = FleetServerTargetResolver.sanitizeTargetHost(
+                obj.getFirstString("ipv4", "IPv4") ?: host?.getFirstString("ipv4", "IPv4"),
+            ).orEmpty()
+            val ipv6 = FleetServerTargetResolver.sanitizeTargetHost(
+                obj.getFirstString("ipv6", "IPv6") ?: host?.getFirstString("ipv6", "IPv6"),
+            ).orEmpty()
             val isOnline = resolveOnlineState(
                 explicitOnline = explicitOnline,
                 lastActiveMillis = lastActiveMillis,
@@ -565,6 +572,8 @@ class ProbePanelClient(
                 load1 = load1,
                 isOnline = isOnline,
                 lastActiveEpochMillis = lastActiveMillis,
+                ipv4 = ipv4,
+                ipv6 = ipv6,
             )
         }
     }
@@ -666,6 +675,19 @@ class ProbePanelClient(
             val host = obj["host"] as? JsonObject
             val state = (obj["state"] as? JsonObject) ?: (obj["status"] as? JsonObject)
             val geoip = obj["geoip"] as? JsonObject
+            val geoipIp = geoip?.get("ip") as? JsonObject
+            val ipv4 = FleetServerTargetResolver.sanitizeTargetHost(
+                geoipIp?.getFirstString("ipv4_addr", "ipv4", "IPv4Addr")
+                    ?: geoip?.getFirstString("ipv4_addr", "ipv4", "ip")
+                    ?: obj.getFirstString("ipv4", "ipv4_addr", "ip")
+                    ?: host?.getFirstString("ipv4", "ip"),
+            ).orEmpty()
+            val ipv6 = FleetServerTargetResolver.sanitizeTargetHost(
+                geoipIp?.getFirstString("ipv6_addr", "ipv6", "IPv6Addr")
+                    ?: geoip?.getFirstString("ipv6_addr", "ipv6")
+                    ?: obj.getFirstString("ipv6", "ipv6_addr")
+                    ?: host?.getFirstString("ipv6"),
+            ).orEmpty()
 
             val rawCountry = geoip?.getFirstString("country_code", "CountryCode")
                 ?: obj.getFirstString("country_code", "CountryCode")
@@ -731,6 +753,8 @@ class ProbePanelClient(
                 load1 = load1,
                 isOnline = isOnline,
                 lastActiveEpochMillis = lastActiveMillis,
+                ipv4 = ipv4,
+                ipv6 = ipv6,
             )
         }
     }
@@ -1279,6 +1303,12 @@ class ProbePanelClient(
             val memTotal = obj.getFirstLong("mem_total", "ram_total") ?: 0L
             val diskTotal = obj.getFirstLong("disk_total") ?: 0L
             val trafficLimit = obj.getFirstLong("traffic_limit", "traffic_quota")?.takeIf { it > 0L }
+            val ipv4 = FleetServerTargetResolver.sanitizeTargetHost(
+                obj.getFirstString("ipv4", "ip", "ipv4_addr"),
+            ).orEmpty()
+            val ipv6 = FleetServerTargetResolver.sanitizeTargetHost(
+                obj.getFirstString("ipv6", "ipv6_addr"),
+            ).orEmpty()
 
             // Standard Komari `/api/nodes` returns static `Client` rows where `updated_at` is DB edit time,
             // NOT live heartbeat time. Only infer online state here when embedded live metrics are present.
@@ -1324,6 +1354,8 @@ class ProbePanelClient(
                 load1 = embeddedTelemetry.load1,
                 isOnline = isOnline,
                 lastActiveEpochMillis = if (hasEmbeddedLive) embeddedTelemetry.lastActiveEpochMillis else 0L,
+                ipv4 = ipv4,
+                ipv6 = ipv6,
             )
         }
     }

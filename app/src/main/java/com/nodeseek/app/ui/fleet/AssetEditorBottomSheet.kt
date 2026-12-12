@@ -183,6 +183,7 @@ internal fun AssetEditorBottomSheet(
     }
     var customTagInput by rememberSaveable(draftKey) { mutableStateOf("") }
     var specsSummary by rememberSaveable(draftKey) { mutableStateOf(draft.specsSummary) }
+    var serverHost by rememberSaveable(draftKey) { mutableStateOf(draft.serverHost) }
     var renewalAmount by rememberSaveable(draftKey) { mutableStateOf(draft.renewalAmount) }
     var currency by rememberSaveable(draftKey) { mutableStateOf(draft.currency) }
     var cyclePreset by rememberSaveable(draftKey) { mutableStateOf(draft.cyclePreset) }
@@ -531,6 +532,15 @@ internal fun AssetEditorBottomSheet(
                         onValueChange = { specsSummary = it },
                         label = "硬件配置摘要",
                         placeholder = "1C / 1G / 20G NVMe / 1TB",
+                        singleLine = true,
+                        containerColor = ext.cardSurface,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    PulseTextField(
+                        value = serverHost,
+                        onValueChange = { serverHost = it },
+                        label = "主机 IP / 域名（选填）",
+                        placeholder = "203.0.113.10 或 vps.example.com（一键测机 / SSH）",
                         singleLine = true,
                         containerColor = ext.cardSurface,
                         modifier = Modifier.fillMaxWidth(),
@@ -1063,6 +1073,7 @@ internal fun AssetEditorBottomSheet(
                                         tlsSubject = if (assetType == FleetAssetType.DOMAIN_CERT) tlsSubject.trim() else "",
                                         tlsCheckedAtEpochMillis = if (assetType == FleetAssetType.DOMAIN_CERT) tlsCheckedAtEpochMillis else null,
                                         tlsCheckError = if (assetType == FleetAssetType.DOMAIN_CERT) tlsCheckError else null,
+                                        serverHost = if (assetType == FleetAssetType.DOMAIN_CERT) "" else serverHost.trim(),
                                     ),
                                 )
                             }

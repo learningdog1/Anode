@@ -65,6 +65,17 @@ data class SshSftpWriteResult(
 )
 
 /**
+ * Outcome of [SshSftpClient.rollbackFromBak] restoring a target file from its sibling `.bak` backup.
+ */
+@Immutable
+data class SshSftpRollbackResult(
+    val targetPath: String,
+    val backupPath: String,
+    val bytesRestored: Long,
+    val backupPreserved: Boolean = true,
+)
+
+/**
  * Curated quick-access shortcut for common VPS configuration files and log paths.
  */
 @Immutable

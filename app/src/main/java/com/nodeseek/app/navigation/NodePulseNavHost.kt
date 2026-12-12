@@ -114,6 +114,7 @@ import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.di.DefaultAppContainer
 import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.activity.LuckyDrawSpec
+import com.nodeseek.app.domain.fleet.FleetServerTargetResolver
 import com.nodeseek.app.domain.fleet.RestockAssetPrefill
 import com.nodeseek.app.domain.mail.OtpWatchState
 import com.nodeseek.app.domain.model.AppSettings
@@ -2042,6 +2043,29 @@ fun NodePulseNavHost(
                     onConsumeRestockPrefill = { pendingImportPrefill = null },
                     domainRdapClient = container.domainRdapClient,
                     tlsCertificateInspector = container.tlsCertificateInspector,
+                    onOpenNetBench = { targetHost ->
+                        val cleanHost = FleetServerTargetResolver.sanitizeTargetHost(targetHost)
+                        if (cleanHost != null) {
+                            openMobileNetBench(cleanHost)
+                        }
+                    },
+                    onOpenSshTerminal = { targetHost, displayName, probePanelId, probeNodeId ->
+                        val cleanHost = FleetServerTargetResolver.sanitizeTargetHost(targetHost)
+                        val cleanPanelId = probePanelId?.trim()?.takeIf { it.isNotEmpty() }
+                        val cleanNodeId = probeNodeId?.trim()?.takeIf { it.isNotEmpty() }
+                        if (cleanHost != null || (cleanPanelId != null && cleanNodeId != null)) {
+                            container.sshSessionManager.attachFleetIntegration(
+                                fleetRepository = container.fleetRepository,
+                            )
+                            container.sshSessionManager.prepareTargetFromFleet(
+                                targetHost = cleanHost.orEmpty(),
+                                displayName = displayName,
+                                probePanelId = cleanPanelId,
+                                probeNodeId = cleanNodeId,
+                            )
+                            openLiteSsh()
+                        }
+                    },
                 )
             }
 

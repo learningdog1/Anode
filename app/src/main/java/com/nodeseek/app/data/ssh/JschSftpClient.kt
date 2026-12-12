@@ -7,6 +7,7 @@ import com.nodeseek.app.domain.ssh.SshSftpClient
 import com.nodeseek.app.domain.ssh.SshSftpEntry
 import com.nodeseek.app.domain.ssh.SshSftpErrorCode
 import com.nodeseek.app.domain.ssh.SshSftpException
+import com.nodeseek.app.domain.ssh.SshSftpRollbackResult
 import com.nodeseek.app.domain.ssh.SshSftpTextContent
 import com.nodeseek.app.domain.ssh.SshSftpWriteResult
 import kotlinx.coroutines.CancellationException
@@ -26,6 +27,7 @@ import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -517,6 +519,180 @@ class JschSftpClient internal constructor(
         }
     }
 
+    override suspend fun downloadToStream(
+        remotePath: String,
+        output: OutputStream,
+        maxBytes: Long,
+    ): Long = serializedOp {
+        val cleanPath = resolveFilePath(remotePath, homeDirectory)
+        val safeMax = maxBytes.coerceAtLeast(1L)
+        val attrs = channel.stat(cleanPath) ?: run {
+            val linkAttrs = runCatching { channel.lstat(cleanPath) }.getOrNull()
+            if (linkAttrs?.isLink == true) {
+                throw SshSftpException(
+                    SshSftpErrorCode.NOT_FOUND,
+                    "符号链接指向的目标不存在（断链）：$cleanPath",
+                )
+            }
+            throw SshSftpException(SshSftpErrorCode.NOT_FOUND, "文件不存在：$cleanPath")
+        }
+        if (attrs.isDir) {
+            throw SshSftpException(SshSftpErrorCode.IS_DIRECTORY, "目标是目录，仅支持单文件下载：$cleanPath")
+        }
+        if (attrs.sizeBytes > safeMax) {
+            throw SshSftpException(
+                code = SshSftpErrorCode.FILE_TOO_LARGE,
+                message = "文件超过 ${formatSizeLimitLabel(safeMax)} 下载上限，暂不支持单文件导出",
+            )
+        }
+
+        val remoteStream = channel.get(cleanPath)
+        val cancelled = AtomicBoolean(false)
+        val completed = AtomicBoolean(false)
+        coroutineScope {
+            val cancelWatcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (!completed.get()) {
+                        cancelled.set(true)
+                        runCatching { remoteStream.close() }
+                    }
+                }
+            }
+            try {
+                var totalBytes = 0L
+                val buffer = ByteArray(16 * 1024)
+                remoteStream.use { input ->
+                    while (true) {
+                        if (cancelled.get()) {
+                            throw CancellationException("SFTP 下载已取消")
+                        }
+                        currentCoroutineContext().ensureActive()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        if (n > 0) {
+                            if (cancelled.get()) {
+                                throw CancellationException("SFTP 下载已取消")
+                            }
+                            val nextTotal = totalBytes + n.toLong()
+                            if (nextTotal > safeMax) {
+                                throw SshSftpException(
+                                    code = SshSftpErrorCode.FILE_TOO_LARGE,
+                                    message = "下载内容超过 ${formatSizeLimitLabel(safeMax)} 上限，已中止导出",
+                                )
+                            }
+                            output.write(buffer, 0, n)
+                            totalBytes = nextTotal
+                        }
+                    }
+                    if (cancelled.get()) {
+                        throw CancellationException("SFTP 下载已取消")
+                    }
+                    output.flush()
+                }
+                totalBytes
+            } catch (t: Throwable) {
+                if (cancelled.get() && t !is CancellationException) {
+                    throw CancellationException("SFTP 下载已取消", t)
+                }
+                throw t
+            } finally {
+                completed.set(true)
+                cancelWatcher.cancel()
+            }
+        }
+    }
+
+    override suspend fun rollbackFromBak(
+        remotePath: String,
+        maxBytes: Long,
+    ): SshSftpRollbackResult = serializedOp {
+        val (targetPath, backupPath) = resolveRollbackPaths(remotePath, homeDirectory)
+        val safeMax = maxBytes.coerceAtLeast(1L)
+
+        val bakAttrs = channel.stat(backupPath) ?: run {
+            val linkAttrs = runCatching { channel.lstat(backupPath) }.getOrNull()
+            if (linkAttrs?.isLink == true) {
+                throw SshSftpException(
+                    SshSftpErrorCode.NOT_FOUND,
+                    "备份符号链接指向的目标不存在（断链）：$backupPath",
+                )
+            }
+            throw SshSftpException(SshSftpErrorCode.NOT_FOUND, "未找到备份文件：$backupPath")
+        }
+        if (bakAttrs.isDir) {
+            throw SshSftpException(SshSftpErrorCode.IS_DIRECTORY, "备份路径是目录，无法执行回滚：$backupPath")
+        }
+        if (bakAttrs.sizeBytes > safeMax) {
+            throw SshSftpException(
+                code = SshSftpErrorCode.FILE_TOO_LARGE,
+                message = "备份文件超过 ${formatSizeLimitLabel(safeMax)} 回滚上限，已中止恢复",
+            )
+        }
+
+        val targetAttrs = channel.stat(targetPath)
+        if (targetAttrs != null && targetAttrs.isDir) {
+            throw SshSftpException(SshSftpErrorCode.IS_DIRECTORY, "回滚目标路径是目录，无法覆盖：$targetPath")
+        }
+
+        val maxInt = minOf(safeMax, Int.MAX_VALUE.toLong()).toInt()
+        val readLimit = if (maxInt == Int.MAX_VALUE) Int.MAX_VALUE else maxInt + 1
+        val backupBytes = channel.get(backupPath).use { stream ->
+            readAtMost(stream, readLimit)
+        }
+        if (backupBytes.size.toLong() > safeMax) {
+            throw SshSftpException(
+                code = SshSftpErrorCode.FILE_TOO_LARGE,
+                message = "备份文件在读取时已超过 ${formatSizeLimitLabel(safeMax)} 上限，已中止恢复",
+            )
+        }
+        currentCoroutineContext().ensureActive()
+
+        val parentDir = parentDirectory(targetPath)
+        val baseName = targetPath.substringAfterLast('/')
+        val token = UUID.randomUUID().toString().replace("-", "").take(10)
+        val stagingPath = joinRemotePath(parentDir, ".$baseName.anode-rollback-$token")
+        try {
+            channel.put(
+                inputStream = ByteArrayInputStream(backupBytes),
+                path = stagingPath,
+                overwrite = true,
+            )
+            val stagedAttrs = channel.stat(stagingPath)
+                ?: throw SshSftpException(
+                    code = SshSftpErrorCode.UNKNOWN,
+                    message = "回滚临时文件校验失败，已中止覆盖原文件（.bak 备份保持完整）",
+                )
+            if (stagedAttrs.sizeBytes != backupBytes.size.toLong()) {
+                throw SshSftpException(
+                    code = SshSftpErrorCode.UNKNOWN,
+                    message = "回滚临时文件大小与备份不一致（期望 ${backupBytes.size} B，实际 ${stagedAttrs.sizeBytes} B），已中止覆盖原文件",
+                )
+            }
+            replaceExistingFileAtomically(
+                stagingPath = stagingPath,
+                targetPath = targetPath,
+            )
+        } catch (t: Throwable) {
+            runCatching { if (!channel.isClosed) channel.rm(stagingPath) }
+            throw t
+        }
+
+        SshSftpRollbackResult(
+            targetPath = targetPath,
+            backupPath = backupPath,
+            bytesRestored = backupBytes.size.toLong(),
+            backupPreserved = true,
+        )
+    }
+
+    override suspend fun fileExists(remotePath: String): Boolean = serializedOp {
+        val cleanPath = resolveFilePath(remotePath, homeDirectory)
+        val attrs = channel.stat(cleanPath)
+        attrs != null && !attrs.isDir
+    }
+
     override suspend fun mkdir(remotePath: String) = serializedOp {
         val cleanPath = resolveFilePath(remotePath, homeDirectory)
         channel.mkdir(cleanPath)
@@ -695,6 +871,39 @@ class JschSftpClient internal constructor(
             if (normalized == "/") return "/"
             val lastSlash = normalized.lastIndexOf('/')
             return if (lastSlash <= 0) "/" else normalized.substring(0, lastSlash)
+        }
+
+        /**
+         * Resolves either a target file path (`/etc/ssh/sshd_config`) or its `.bak` backup path
+         * (`/etc/ssh/sshd_config.bak`) into `(targetPath, backupPath)`.
+         */
+        internal fun resolveRollbackPaths(
+            remotePath: String,
+            homeDirectory: String,
+        ): Pair<String, String> {
+            val clean = resolveFilePath(remotePath, homeDirectory)
+            if (clean == "/") {
+                throw SshSftpException(SshSftpErrorCode.IS_DIRECTORY, "根目录无法执行 .bak 回滚")
+            }
+            return if (clean.endsWith(".bak")) {
+                val target = clean.removeSuffix(".bak")
+                val targetName = target.substringAfterLast('/')
+                if (target.isEmpty() || target == "/" || targetName.isEmpty() || targetName == "." || targetName == "..") {
+                    throw SshSftpException(
+                        code = SshSftpErrorCode.UNKNOWN,
+                        message = "无效的备份文件名，无法推导回滚目标：$clean",
+                    )
+                }
+                target to clean
+            } else {
+                clean to "$clean.bak"
+            }
+        }
+
+        private fun formatSizeLimitLabel(maxBytes: Long): String = when {
+            maxBytes >= 1024L * 1024L -> "${maxBytes / (1024L * 1024L)} MB"
+            maxBytes >= 1024L -> "${maxBytes / 1024L} KB"
+            else -> "$maxBytes B"
         }
 
         internal fun isLikelyBinary(bytes: ByteArray): Boolean {

@@ -2,6 +2,7 @@ package com.nodeseek.app.domain.ssh
 
 import java.io.ByteArrayInputStream
 import java.io.InputStream
+import java.io.OutputStream
 
 /**
  * Stateful SFTP session client backed strictly by `com.jcraft.jsch.ChannelSftp` in production.
@@ -36,6 +37,23 @@ interface SshSftpClient : AutoCloseable {
         overwrite: Boolean = true,
     ): Long = uploadStream(remotePath, ByteArrayInputStream(bytes), overwrite)
 
+    suspend fun downloadToStream(
+        remotePath: String,
+        output: OutputStream,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
+    ): Long {
+        throw SshSftpException(SshSftpErrorCode.UNKNOWN, "当前 SFTP 客户端不支持文件下载")
+    }
+
+    suspend fun rollbackFromBak(
+        remotePath: String,
+        maxBytes: Long = MAX_EDITABLE_BYTES,
+    ): SshSftpRollbackResult {
+        throw SshSftpException(SshSftpErrorCode.UNKNOWN, "当前 SFTP 客户端不支持 .bak 回滚")
+    }
+
+    suspend fun fileExists(remotePath: String): Boolean = false
+
     suspend fun mkdir(remotePath: String)
 
     suspend fun delete(remotePath: String, isDirectory: Boolean)
@@ -46,6 +64,7 @@ interface SshSftpClient : AutoCloseable {
         const val DEFAULT_PREVIEW_MAX_BYTES: Long = 512L * 1024L
         const val MAX_EDITABLE_BYTES: Long = 1024L * 1024L
         const val MAX_UPLOAD_BYTES: Long = 50L * 1024L * 1024L
+        const val MAX_DOWNLOAD_BYTES: Long = 50L * 1024L * 1024L
     }
 }
 

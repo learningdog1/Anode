@@ -40,6 +40,8 @@ import androidx.compose.material.icons.rounded.LocalOffer
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -90,6 +92,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodeseek.app.domain.fleet.AssetExpiryUrgency
+import com.nodeseek.app.domain.fleet.FleetQuickConnectTarget
+import com.nodeseek.app.domain.fleet.FleetServerTargetResolver
+import com.nodeseek.app.domain.fleet.ProbePanelConfig
 import com.nodeseek.app.domain.fleet.ProbeServerSnapshot
 import com.nodeseek.app.domain.fleet.ServerIdleAssessment
 import com.nodeseek.app.domain.fleet.ServerTrafficForecast
@@ -752,6 +757,14 @@ internal fun AssetTicketCard(
     modifier: Modifier = Modifier,
     onRefreshDomainAndTls: () -> Unit = {},
     isRefreshingDomainAndTls: Boolean = false,
+    panelsById: Map<String, ProbePanelConfig> = emptyMap(),
+    onOpenNetBench: (targetHost: String) -> Unit = {},
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     val ext = NodePulseThemeTokens.extendedColors
     val isDark = NodePulseThemeTokens.isDark
@@ -826,10 +839,18 @@ internal fun AssetTicketCard(
 
     val displayTags = remember(asset.tags, asset.routeTag) { asset.resolvedTags }
     val trafficWarningLine = remember(trafficForecast) { resolveTrafficWarningLine(trafficForecast) }
+    val quickTarget = remember(asset, linkedProbe, panelsById) {
+        FleetServerTargetResolver.resolveForAsset(
+            asset = asset,
+            linkedProbe = linkedProbe,
+            panelsById = panelsById,
+        )
+    }
     val hasExpandableDetails = linkedProbe != null ||
         asset.trafficResetDay != null ||
         asset.autoRenewNote.isNotBlank() ||
         asset.notes.isNotBlank() ||
+        (!asset.isDomainAsset && (asset.serverHost.isNotBlank() || quickTarget.canOpenNetBench || quickTarget.canOpenSsh)) ||
         (asset.isDomainAsset && (
             !asset.domainCreatedIso.isNullOrBlank() ||
                 asset.rdapStatusTags.isNotEmpty() ||
@@ -1281,6 +1302,7 @@ internal fun AssetTicketCard(
                             asset = asset,
                             renewalItem = renewalItem,
                             linkedProbe = linkedProbe,
+                            quickTarget = quickTarget,
                             animatedCpu = animatedCpu,
                             animatedRam = animatedRam,
                             tone = tone,
@@ -1291,6 +1313,8 @@ internal fun AssetTicketCard(
                             onOpenUrl = onOpenUrl,
                             onDelete = onDelete,
                             onRefreshDomainAndTls = onRefreshDomainAndTls,
+                            onOpenNetBench = onOpenNetBench,
+                            onOpenSshTerminal = onOpenSshTerminal,
                         )
                     }
 
@@ -1333,14 +1357,18 @@ internal fun AssetTicketCard(
                 }
             }
 
-            // Tap-to-expand compact detail strip (live probe CPU/RAM, reset day, notes)
+            // Tap-to-expand compact detail strip (live probe CPU/RAM, reset day, notes, quick ops)
             AnimatedVisibility(visible = detailsExpanded && hasExpandableDetails) {
                 AssetTicketExpandedDetails(
                     asset = asset,
                     linkedProbe = linkedProbe,
+                    quickTarget = quickTarget,
                     animatedCpu = animatedCpu,
                     animatedRam = animatedRam,
                     onBindProbe = onBindProbe,
+                    onEdit = onEdit,
+                    onOpenNetBench = onOpenNetBench,
+                    onOpenSshTerminal = onOpenSshTerminal,
                 )
             }
         }
@@ -1688,11 +1716,21 @@ private fun AssetTicketStub(
 private fun AssetTicketExpandedDetails(
     asset: VpsAssetRecord,
     linkedProbe: ProbeServerSnapshot?,
+    quickTarget: FleetQuickConnectTarget,
     animatedCpu: Float,
     animatedRam: Float,
     onBindProbe: () -> Unit,
+    onEdit: () -> Unit,
+    onOpenNetBench: (targetHost: String) -> Unit,
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit,
 ) {
     val ext = NodePulseThemeTokens.extendedColors
+    val isDark = NodePulseThemeTokens.isDark
     val infoParts = buildList {
         if (asset.isDomainAsset) {
             if (!asset.domainCreatedIso.isNullOrBlank()) add("注册于 ${asset.domainCreatedIso}")
@@ -1717,7 +1755,7 @@ private fun AssetTicketExpandedDetails(
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
             .border(0.75.dp, ext.cardBorder.copy(alpha = 0.72f), RoundedCornerShape(9.dp))
             .padding(horizontal = 8.dp, vertical = 5.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (linkedProbe != null) {
             Row(
@@ -1767,6 +1805,113 @@ private fun AssetTicketExpandedDetails(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (!asset.isDomainAsset) {
+            if (quickTarget.canOpenNetBench || quickTarget.canOpenSsh) {
+                val primaryColor = MaterialTheme.colorScheme.primary
+                val secondaryColor = MaterialTheme.colorScheme.secondary
+                val hostLabel = quickTarget.cleanHost ?: if (quickTarget.supportsProbeTerminal) "探针终端可用" else ""
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 1.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = hostLabel,
+                        style = TextStyle(
+                            fontFamily = if (quickTarget.cleanHost != null) FontFamily.Monospace else FontFamily.SansSerif,
+                            fontSize = 9.5.sp,
+                            lineHeight = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        ).withTabularNumbers(),
+                        color = MaterialTheme.colorScheme.outline,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (quickTarget.canOpenNetBench) {
+                        val cleanHost = quickTarget.cleanHost!!
+                        AssetQuickActionPill(
+                            label = "测机",
+                            icon = Icons.Rounded.Speed,
+                            containerColor = primaryColor.copy(alpha = if (isDark) 0.18f else 0.12f),
+                            contentColor = primaryColor,
+                            onClick = { onOpenNetBench(cleanHost) },
+                        )
+                    }
+                    if (quickTarget.canOpenSsh) {
+                        AssetQuickActionPill(
+                            label = "SSH",
+                            icon = Icons.Rounded.Terminal,
+                            containerColor = secondaryColor.copy(alpha = if (isDark) 0.18f else 0.12f),
+                            contentColor = secondaryColor,
+                            onClick = {
+                                onOpenSshTerminal(
+                                    quickTarget.cleanHost.orEmpty(),
+                                    quickTarget.displayName,
+                                    quickTarget.probePanelId,
+                                    quickTarget.probeNodeId,
+                                )
+                            },
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = "补充主机 IP/域名后可一键测机与连 SSH",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                    color = MaterialTheme.colorScheme.outline,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable(onClick = onEdit),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssetQuickActionPill(
+    label: String,
+    icon: ImageVector,
+    containerColor: Color,
+    contentColor: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .height(21.dp)
+            .clip(CircleShape)
+            .background(containerColor)
+            .pulseBouncyClickable(
+                pressedScale = NodePulseMotion.chipPressScale,
+                role = Role.Button,
+                onClickLabel = label,
+                onClick = onClick,
+            )
+            .padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(11.5.dp),
+        )
+        Text(
+            text = label,
+            style = TextStyle(
+                fontFamily = FontFamily.SansSerif,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.5.sp,
+                lineHeight = 12.sp,
+            ),
+            color = contentColor,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -1777,6 +1922,7 @@ private fun AssetTicketOverflowMenu(
     asset: VpsAssetRecord,
     renewalItem: UpcomingRenewalItem?,
     linkedProbe: ProbeServerSnapshot?,
+    quickTarget: FleetQuickConnectTarget,
     animatedCpu: Float,
     animatedRam: Float,
     tone: AssetTicketVisualTone,
@@ -1787,6 +1933,13 @@ private fun AssetTicketOverflowMenu(
     onOpenUrl: (String) -> Unit,
     onDelete: () -> Unit,
     onRefreshDomainAndTls: () -> Unit,
+    onOpenNetBench: (targetHost: String) -> Unit,
+    onOpenSshTerminal: (
+        targetHost: String,
+        displayName: String,
+        probePanelId: String?,
+        probeNodeId: String?,
+    ) -> Unit,
 ) {
     val hasPanelUrl = asset.panelManageUrl.isNotBlank()
     val hasPurchaseUrl = asset.purchaseUrl.isNotBlank()
@@ -1865,6 +2018,32 @@ private fun AssetTicketOverflowMenu(
                 },
             )
         } else {
+            if (quickTarget.canOpenNetBench) {
+                val cleanHost = quickTarget.cleanHost!!
+                DropdownMenuItem(
+                    text = { Text("手机测机") },
+                    leadingIcon = { Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    onClick = {
+                        onDismiss()
+                        onOpenNetBench(cleanHost)
+                    },
+                )
+            }
+            if (quickTarget.canOpenSsh) {
+                DropdownMenuItem(
+                    text = { Text("SSH 终端") },
+                    leadingIcon = { Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    onClick = {
+                        onDismiss()
+                        onOpenSshTerminal(
+                            quickTarget.cleanHost.orEmpty(),
+                            quickTarget.displayName,
+                            quickTarget.probePanelId,
+                            quickTarget.probeNodeId,
+                        )
+                    },
+                )
+            }
             DropdownMenuItem(
                 text = { Text(if (linkedProbe != null) "更换探针" else "绑定探针") },
                 leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp)) },
