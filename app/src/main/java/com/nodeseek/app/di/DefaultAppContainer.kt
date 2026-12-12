@@ -54,6 +54,8 @@ import com.nodeseek.app.data.overseas.OverseasPromoWorkScheduler
 import com.nodeseek.app.data.overseas.OverseasPromoWorker
 import com.nodeseek.app.data.radar.PulseRadarMonitor
 import com.nodeseek.app.data.radar.RadarWorkScheduler
+import com.nodeseek.app.data.remote.CloudHostHealthScheduler
+import com.nodeseek.app.data.remote.CloudHostHealthWorker
 import com.nodeseek.app.data.repository.BookmarkAndHistoryRepositoryImpl
 import com.nodeseek.app.data.repository.CheckInRepositoryImpl
 import com.nodeseek.app.data.repository.CommunityToolsRepositoryImpl
@@ -825,6 +827,10 @@ class DefaultAppContainer(
         RestockWorkScheduler(appContext)
     }
 
+    val cloudHostHealthScheduler: CloudHostHealthScheduler by lazy {
+        CloudHostHealthScheduler(appContext)
+    }
+
     override val overseasIntelRepository: OverseasIntelRepository by lazy {
         OverseasIntelRepositoryImpl(
             context = appContext,
@@ -1003,6 +1009,22 @@ class DefaultAppContainer(
         ActivityMonitorWorker.registerControllerProvider { activityMonitorController }
         FleetMonitorWorker.externalRepositoryFactory = { fleetRepository }
         FleetMonitorWorker.externalAlertForwarderFactory = { alertForwarder }
+        CloudHostHealthWorker.registerDependenciesProvider {
+            CloudHostHealthWorker.dependenciesFromContainer(
+                appContext = appContext,
+                container = this,
+                ensureExtraHydrated = {
+                    runCatching { overseasPromoPreferencesStore.ensureLoaded() }
+                    runCatching { activityPreferencesStore.ensureLoaded() }
+                    runCatching { remotePushOverrideStore.ensureLoaded() }
+                },
+                radarWorkScheduler = radarWorkScheduler,
+                restockWorkScheduler = restockWorkScheduler,
+                overseasPromoWorkScheduler = overseasPromoWorkScheduler,
+                activityWorkScheduler = activityWorkScheduler,
+                cloudHostHealthScheduler = cloudHostHealthScheduler,
+            )
+        }
     }
 
     fun startBackgroundServicesAsync(
@@ -1171,6 +1193,15 @@ class DefaultAppContainer(
             settingsFlow = cloudAwareFleetSettingsFlow,
             hasActiveTargetsFlow = fleetHasActiveTargetsFlow,
             isPersistedStateLoadedFlow = fleetRepository.isPersistedStateLoadedFlow,
+        )
+        cloudHostHealthScheduler.observeHydrated(
+            scope = applicationScope,
+            hydrate = {
+                runCatching { tgCloudCoordinatorImpl.ensureLoadedSettings() }
+                runCatching { restockRepository.getSettingsSnapshot() }
+            },
+            tgCloudStateFlow = tgCloudCoordinatorImpl.stateFlow,
+            restockSettingsFlow = restockRepository.settingsFlow,
         )
     }
 
