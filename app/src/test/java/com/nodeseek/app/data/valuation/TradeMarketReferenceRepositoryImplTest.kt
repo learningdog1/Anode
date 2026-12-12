@@ -22,11 +22,13 @@ import com.nodeseek.app.domain.valuation.ValuationCurrency
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1120,5 +1122,60 @@ class TradeMarketReferenceRepositoryImplTest {
         assertEquals(BigDecimal("7.1100"), fxRepo.state.value.rateFor(ValuationCurrency.USD))
         assertEquals("2026-11-28", fxRepo.state.value.providerDate)
         assertEquals(BigDecimal("0.0054"), fxRepo.state.value.rateFor(ValuationCurrency.KRW))
+    }
+
+    @Test
+    fun `cancelling single-flight leader does not cancel coalesced waiter and avoids false cooldown`() = runTest {
+        val nowMs = 1_780_272_000_000L
+        val firstCallEntered = CompletableDeferred<Unit>()
+        val firstCallGate = CompletableDeferred<Unit>()
+        val attemptCounter = AtomicInteger(0)
+
+        val forum = FakeMarketForumRepository(
+            searchHandlerWithPage = { _, _, _ ->
+                val attempt = attemptCounter.incrementAndGet()
+                if (attempt == 1) {
+                    firstCallEntered.complete(Unit)
+                    firstCallGate.await()
+                }
+                Result.success(
+                    FeedPageResult(
+                        topics = listOf(
+                            TopicSummary(
+                                id = 9901L,
+                                title = "[出] DMIT LAX Pro Wee 溢价 +60 明盘 300",
+                                categorySlug = "trade",
+                                categoryName = "交易",
+                                authorName = "seller_ok",
+                            ),
+                        ),
+                    ),
+                )
+            },
+        )
+        val repo = TradeMarketReferenceRepositoryImpl(
+            forumRepository = forum,
+            bookmarkAndHistoryRepository = FakeMarketBookmarkRepository(),
+            clockMillis = { nowMs },
+            searchMinIntervalMillis = 3_000L,
+            nowDateProvider = { LocalDate.of(2026, 6, 1) },
+        )
+
+        val leader = async { repo.searchRemoteAndMerge("DMIT LAX Pro Wee") }
+        firstCallEntered.await()
+
+        val waiter = async { repo.searchRemoteAndMerge("DMIT LAX Pro Wee") }
+        // Let waiter attach to leader's in-flight deferred
+        repeat(5) { yield() }
+
+        // Cancel leader -> waiter must NOT receive CancellationException or hit false 3s cooldown
+        leader.cancelAndJoin()
+        val waiterResult = waiter.await()
+
+        assertEquals(MarketSearchStatus.SUCCESS, waiterResult.searchStatus)
+        assertTrue(waiterResult.hasRemoteResults)
+        assertEquals(2, attemptCounter.get())
+        assertNotNull(waiterResult.distribution)
+        assertEquals(1, waiterResult.distribution!!.sampleCount)
     }
 }

@@ -139,8 +139,10 @@ import com.nodeseek.app.ui.theme.pulseGlassSurface
 import com.nodeseek.app.ui.topic.NodeImageApiKeySetupDialog
 import com.nodeseek.app.ui.trust.SellerTrustCardSheet
 import com.nodeseek.app.ui.trust.SellerTrustQuickBadge
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -198,7 +200,16 @@ class DirectMessageViewModel(
     private val container: AppContainer,
     private val peerUid: Long,
     peerName: String,
+    private val draftFlushScope: CoroutineScope = nonCancellableDraftScope,
 ) : ViewModel() {
+
+    private data class PendingDmDraftSave(
+        val accountUid: Long,
+        val peerName: String,
+        val draftText: String,
+        val isMarkdownMode: Boolean,
+        val sessionGeneration: Long,
+    )
 
     private val draftKey = "dm_$peerUid"
     private val initialPeerName = peerName.ifBlank {
@@ -219,6 +230,8 @@ class DirectMessageViewModel(
     val events = _events.receiveAsFlow()
 
     private var draftSaveJob: Job? = null
+    @Volatile
+    private var pendingDraftSave: PendingDmDraftSave? = null
     private var refreshJob: Job? = null
     private var sendJob: Job? = null
     private var uploadImageJob: Job? = null
@@ -239,6 +252,7 @@ class DirectMessageViewModel(
                     sessionGeneration += 1L
                     draftSaveJob?.cancel()
                     draftSaveJob = null
+                    pendingDraftSave = null
                     refreshJob?.cancel()
                     refreshJob = null
                     sendJob?.cancel()
@@ -620,26 +634,65 @@ class DirectMessageViewModel(
     }
 
     private fun scheduleDraftSave() {
-        draftSaveJob?.cancel()
         val expectedGen = sessionGeneration
+        val snapshot = _uiState.value
+        val pending = PendingDmDraftSave(
+            accountUid = snapshot.currentUid,
+            peerName = snapshot.peerName,
+            draftText = snapshot.draftText,
+            isMarkdownMode = snapshot.isMarkdownMode,
+            sessionGeneration = expectedGen,
+        )
+        pendingDraftSave = pending
+        draftSaveJob?.cancel()
         draftSaveJob = viewModelScope.launch {
             delay(300)
             if (expectedGen != sessionGeneration) return@launch
-            val snapshot = _uiState.value
-            if (snapshot.draftText.isBlank()) {
-                container.draftRepository.deleteDraft(snapshot.currentUid, draftKey)
-            } else {
-                container.draftRepository.saveDraft(
-                    EditorDraft(
-                        draftKey = draftKey,
-                        accountUid = snapshot.currentUid,
-                        title = snapshot.peerName,
-                        markdownContent = snapshot.draftText,
-                        categorySlug = if (snapshot.isMarkdownMode) "markdown" else "plain",
-                    ),
-                )
+            val latest = _uiState.value
+            val toPersist = PendingDmDraftSave(
+                accountUid = latest.currentUid,
+                peerName = latest.peerName,
+                draftText = latest.draftText,
+                isMarkdownMode = latest.isMarkdownMode,
+                sessionGeneration = expectedGen,
+            )
+            pendingDraftSave = null
+            persistDraft(toPersist)
+        }
+    }
+
+    private suspend fun persistDraft(draft: PendingDmDraftSave) {
+        if (draft.draftText.isBlank()) {
+            container.draftRepository.deleteDraft(draft.accountUid, draftKey)
+        } else {
+            container.draftRepository.saveDraft(
+                EditorDraft(
+                    draftKey = draftKey,
+                    accountUid = draft.accountUid,
+                    title = draft.peerName,
+                    markdownContent = draft.draftText,
+                    categorySlug = if (draft.isMarkdownMode) "markdown" else "plain",
+                ),
+            )
+        }
+    }
+
+    fun flushDraftNow() {
+        val pending = pendingDraftSave ?: return
+        pendingDraftSave = null
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        if (pending.sessionGeneration != sessionGeneration) return
+        draftFlushScope.launch {
+            runCatching {
+                persistDraft(pending)
             }
         }
+    }
+
+    override fun onCleared() {
+        flushDraftNow()
+        super.onCleared()
     }
 
     fun refreshConversation(silent: Boolean = false) {
@@ -764,6 +817,8 @@ class DirectMessageViewModel(
             createdAtIso = Instant.now().toString(),
         )
         draftSaveJob?.cancel()
+        draftSaveJob = null
+        pendingDraftSave = null
         _uiState.update {
             it.copy(
                 draftText = "",
@@ -886,6 +941,8 @@ class DirectMessageViewModel(
     }
 
     companion object {
+        private val nonCancellableDraftScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         fun factory(
             container: AppContainer,
             peerUid: Long,

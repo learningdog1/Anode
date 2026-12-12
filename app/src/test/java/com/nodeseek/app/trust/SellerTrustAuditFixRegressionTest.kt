@@ -6,6 +6,8 @@ import com.nodeseek.app.data.trust.OfficialTradeKeyStore
 import com.nodeseek.app.data.trust.OfficialTradeRateLimiter
 import com.nodeseek.app.data.trust.OfficialTradeRepositoryImpl
 import com.nodeseek.app.data.trust.SellerTopicsPage
+import com.nodeseek.app.data.trust.SellerTrustCacheStore
+import com.nodeseek.app.data.trust.SellerTrustNoteStore
 import com.nodeseek.app.data.trust.SellerTrustRateLimiter
 import com.nodeseek.app.data.trust.SellerTrustRemoteDataSource
 import com.nodeseek.app.data.trust.SellerTrustRepositoryImpl
@@ -18,6 +20,7 @@ import com.nodeseek.app.domain.trust.ExposureCheckScope
 import com.nodeseek.app.domain.trust.LocalSellerNote
 import com.nodeseek.app.domain.trust.OfficialTradeLookup
 import com.nodeseek.app.domain.trust.OfficialTradeRepository
+import com.nodeseek.app.domain.trust.OfficialTradeUserStats
 import com.nodeseek.app.domain.trust.SellerTrustReport
 import com.nodeseek.app.domain.trust.SellerTrustRepository
 import com.nodeseek.app.domain.trust.TrustRiskAssessment
@@ -28,6 +31,9 @@ import com.nodeseek.app.ui.trust.SellerTrustStateHolder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +41,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -55,6 +62,7 @@ import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Base64
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.AEADBadTagException
@@ -453,6 +461,102 @@ class SellerTrustAuditFixRegressionTest {
             assertTrue(savedNotes.any { it.first == 12345L && it.third == "先走中介再交易" })
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun coldStartConcurrentReadersNeverObservePrematureEmptyStateAcrossTrustStores() = runBlocking {
+        val pool = Executors.newFixedThreadPool(8)
+        val ioDispatcher = pool.asCoroutineDispatcher()
+        try {
+            val notesFile = File(tempFolder.root, "concurrent_notes.json")
+            val trustCacheFile = File(tempFolder.root, "concurrent_trust_cache.json")
+            val officialCacheFile = File(tempFolder.root, "concurrent_official_cache.json")
+            val clock = { baseClockMillis }
+
+            // Seed persisted state on disk via writer instances
+            SellerTrustNoteStore(notesFile, ioDispatcher, clock).saveNote(
+                uid = 777L,
+                username = "ReliableSeller",
+                tag = TrustTag.TRUSTED,
+                noteText = "老哥靠谱秒发",
+            )
+            val seededReport = SellerTrustReport(
+                uid = 777L,
+                username = "ReliableSeller",
+                riskAssessment = TrustRiskAssessment(level = TrustRiskLevel.NORMAL_CLEAR, headline = "正常"),
+                profileSucceeded = true,
+                searchSucceeded = true,
+            )
+            SellerTrustCacheStore(trustCacheFile, ioDispatcher, clock).put(
+                keys = listOf("uid:777", "name:reliableseller"),
+                report = seededReport,
+                ttlMillis = 60L * 60L * 1000L,
+                isNegative = false,
+                nowMillis = baseClockMillis,
+            )
+            OfficialTradeCacheStore(officialCacheFile, ioDispatcher, clock).putFound(
+                username = "ReliableSeller",
+                matches = listOf(
+                    OfficialTradeUserStats(
+                        userId = 777L,
+                        username = "ReliableSeller",
+                        trades = 18,
+                        amount = "5200.00",
+                        lastCompletedAt = "2026-11-19T12:00:00Z",
+                        byRole = emptyList(),
+                    ),
+                ),
+                nowMillis = baseClockMillis,
+            )
+
+            // Repeatedly stress cold-start concurrent readers across threads for all 3 stores
+            repeat(12) { iteration ->
+                val noteStore = SellerTrustNoteStore(notesFile, ioDispatcher, clock)
+                val trustCache = SellerTrustCacheStore(trustCacheFile, ioDispatcher, clock)
+                val officialCache = OfficialTradeCacheStore(officialCacheFile, ioDispatcher, clock)
+
+                val noteResults = (1..12).map { idx ->
+                    async(ioDispatcher) {
+                        if (idx % 2 == 0) noteStore.getNote(777L) else noteStore.observeNote(777L).first()
+                    }
+                }.awaitAll()
+                assertTrue(
+                    "Iteration $iteration: all concurrent note readers must see persisted note",
+                    noteResults.all { it?.noteText == "老哥靠谱秒发" },
+                )
+
+                val trustResults = (1..12).map { idx ->
+                    async(ioDispatcher) {
+                        if (idx % 2 == 0) {
+                            trustCache.getFresh("uid:777", baseClockMillis)?.report
+                        } else {
+                            trustCache.observePositiveReportByUid(777L).first()
+                        }
+                    }
+                }.awaitAll()
+                assertTrue(
+                    "Iteration $iteration: all concurrent trust cache readers must see persisted report",
+                    trustResults.all { it?.uid == 777L },
+                )
+
+                val officialResults = (1..12).map { idx ->
+                    async(ioDispatcher) {
+                        if (idx % 2 == 0) {
+                            officialCache.getFreshPositiveOnly("ReliableSeller", baseClockMillis)
+                        } else {
+                            officialCache.observeFreshPositiveOnly("ReliableSeller").first()
+                        }
+                    }
+                }.awaitAll()
+                assertTrue(
+                    "Iteration $iteration: all concurrent official cache readers must see persisted stats",
+                    officialResults.all { it?.matches?.firstOrNull()?.trades == 18 },
+                )
+            }
+        } finally {
+            ioDispatcher.close()
+            pool.shutdownNow()
         }
     }
 }

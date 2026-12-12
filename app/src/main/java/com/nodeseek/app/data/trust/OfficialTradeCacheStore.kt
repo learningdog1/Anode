@@ -57,6 +57,7 @@ internal class OfficialTradeCacheStore(
     }
 
     private val mutex = Mutex()
+    @Volatile
     private var loadedFromDisk = false
 
     private val memoryLru = LinkedHashMap<String, PersistedOfficialTradeCacheEntry>(64, 0.75f, true)
@@ -168,10 +169,10 @@ internal class OfficialTradeCacheStore(
     suspend fun clear() {
         withContext(ioDispatcher) {
             mutex.withLock {
-                loadedFromDisk = true
                 memoryLru.clear()
                 diskEntries.clear()
                 positiveSnapshotState.value = emptyMap()
+                loadedFromDisk = true
                 runCatching {
                     val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
                     if (tmpFile.exists()) tmpFile.delete()
@@ -281,7 +282,16 @@ internal class OfficialTradeCacheStore(
 
     private fun ensureLoadedLocked(nowMillis: Long) {
         if (loadedFromDisk) return
-        loadedFromDisk = true
+        try {
+            loadFromDiskLocked(nowMillis)
+        } finally {
+            // Publish loadedFromDisk AFTER disk read & StateFlow snapshot hydration so lock-free readers
+            // in ensureLoaded() never observe premature empty positiveSnapshotState during cold start.
+            loadedFromDisk = true
+        }
+    }
+
+    private fun loadFromDiskLocked(nowMillis: Long) {
         if (!cacheFile.isFile) return
         val fileLen = cacheFile.length()
         if (fileLen <= 0L || fileLen > MAX_CACHE_FILE_BYTES) {
