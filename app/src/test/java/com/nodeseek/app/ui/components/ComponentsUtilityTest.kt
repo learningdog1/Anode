@@ -191,6 +191,51 @@ class ComponentsUtilityTest {
     }
 
     @Test
+    fun `computeTopicUnreadNewReplies and resolveTopicResumeBadgeText handle last floor zero new replies without off-by-one`() {
+        // Unread or OP-only read states produce 0 new replies and no resume badge
+        assertEquals(0, computeTopicUnreadNewReplies(lastReadFloor = null, replyCount = 25))
+        assertEquals(0, computeTopicUnreadNewReplies(lastReadFloor = 0, replyCount = 25))
+        assertEquals(0, computeTopicUnreadNewReplies(lastReadFloor = -3, replyCount = 25))
+        assertNull(resolveTopicResumeBadgeText(lastReadFloor = null, replyCount = 25))
+        assertNull(resolveTopicResumeBadgeText(lastReadFloor = 0, replyCount = 25))
+
+        // NodeSeek floor convention: OP is #0, replies are #1..#replyCount.
+        // Reading to the very last floor (#25 when replyCount=25) must report 0 new replies (no +1 off-by-one).
+        assertEquals(0, computeTopicUnreadNewReplies(lastReadFloor = 25, replyCount = 25))
+        assertEquals("读至 #25 楼", resolveTopicResumeBadgeText(lastReadFloor = 25, replyCount = 25))
+
+        // Deleted replies or stale lower replyCount never produce negative new counts
+        assertEquals(0, computeTopicUnreadNewReplies(lastReadFloor = 30, replyCount = 28))
+        assertEquals(0, computeTopicUnreadNewReplies(lastReadFloor = 12, replyCount = 0))
+        assertEquals("读至 #30 楼", resolveTopicResumeBadgeText(lastReadFloor = 30, replyCount = 28))
+        assertEquals("读至 #12 楼", resolveTopicResumeBadgeText(lastReadFloor = 12, replyCount = 0))
+
+        // Positive unread delta upgrades badge to "读至 #N 楼 · +M 新"
+        assertEquals(1, computeTopicUnreadNewReplies(lastReadFloor = 12, replyCount = 13))
+        assertEquals("读至 #12 楼 · +1 新", resolveTopicResumeBadgeText(lastReadFloor = 12, replyCount = 13))
+        assertEquals(18, computeTopicUnreadNewReplies(lastReadFloor = 12, replyCount = 30))
+        assertEquals("读至 #12 楼 · +18 新", resolveTopicResumeBadgeText(lastReadFloor = 12, replyCount = 30))
+
+        // Explicit non-blank override (e.g. Read History screen) takes precedence; blank falls back
+        assertEquals(
+            "续读 #12 楼",
+            resolveTopicResumeBadgeText(
+                lastReadFloor = 12,
+                replyCount = 30,
+                resumeBadgeTextOverride = "续读 #12 楼",
+            ),
+        )
+        assertEquals(
+            "读至 #12 楼 · +18 新",
+            resolveTopicResumeBadgeText(
+                lastReadFloor = 12,
+                replyCount = 30,
+                resumeBadgeTextOverride = "   ",
+            ),
+        )
+    }
+
+    @Test
     fun `ISO-BMFF mif1 container with avif compatible brand is detected as AVIF instead of HEIC`() {
         fun buildFtyp(major: String, vararg compat: String): ByteArray {
             val totalSize = 16 + compat.size * 4

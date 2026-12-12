@@ -167,6 +167,8 @@ data class TopicDetailUiState(
     val accessError: TopicAccessUiError? = null,
     val pendingScrollFloor: Int? = null,
     val highlightedFloor: Int? = null,
+    val jumpReturnOriginFloor: Int? = null,
+    val jumpReturnToken: Long = 0L,
     val busyCommentIds: Set<Long> = emptySet(),
     val pendingPaidAction: PendingTopicPaidAction? = null,
     val showFloorJumpSheet: Boolean = false,
@@ -211,6 +213,8 @@ private data class InternalReaderState(
     val accessError: TopicAccessUiError? = null,
     val pendingScrollFloor: Int? = null,
     val highlightedFloor: Int? = null,
+    val jumpReturnOriginFloor: Int? = null,
+    val jumpReturnToken: Long = 0L,
     val busyCommentIds: Set<Long> = emptySet(),
     val pendingPaidAction: PendingTopicPaidAction? = null,
     val showFloorJumpSheet: Boolean = false,
@@ -277,6 +281,7 @@ class TopicDetailViewModel(
     @Volatile
     private var pendingHistorySave: Pair<TopicDetailPage, Int>? = null
     private var highlightClearJob: Job? = null
+    private var jumpReturnClearJob: Job? = null
     private var pageLoadJob: Job? = null
     private var appendNextPageJob: Job? = null
     private val isSubmittingReplyGuard = AtomicBoolean(false)
@@ -644,6 +649,8 @@ class TopicDetailViewModel(
             accessError = state.accessError,
             pendingScrollFloor = state.pendingScrollFloor,
             highlightedFloor = state.highlightedFloor,
+            jumpReturnOriginFloor = state.jumpReturnOriginFloor,
+            jumpReturnToken = state.jumpReturnToken,
             busyCommentIds = state.busyCommentIds,
             pendingPaidAction = state.pendingPaidAction,
             showFloorJumpSheet = state.showFloorJumpSheet,
@@ -773,6 +780,7 @@ class TopicDetailViewModel(
     }
 
     fun refreshCurrentPage() {
+        dismissJumpReturnFloor()
         pageLoadJob?.cancel()
         appendNextPageJob?.cancel()
         prependPreviousPageJob?.cancel()
@@ -981,6 +989,7 @@ class TopicDetailViewModel(
 
     fun selectPage(page: Int) {
         val safePage = page.coerceAtLeast(1)
+        dismissJumpReturnFloor()
         internalState.update { it.copy(showFloorJumpSheet = false) }
         val state = internalState.value
         val cachedTarget = state.pagesCache[safePage]
@@ -1012,8 +1021,93 @@ class TopicDetailViewModel(
     }
 
     fun jumpToFloor(floorNumber: Int) {
+        jumpToFloorInternal(
+            floorNumber = floorNumber,
+            returnOriginFloor = null,
+            clearExistingReturn = true,
+        )
+    }
+
+    /**
+     * Jumps to [floorNumber] triggered by clicking an in-thread floor reference (e.g. `#12`) or
+     * intra-topic quote link, recording [sourceFloor] (or current [visibleFloor] when omitted)
+     * so the reader can return to their origin floor with one tap.
+     *
+     * Does not surface a return capsule when jumping to the same floor the reader is already on.
+     */
+    fun jumpToFloorFromReference(
+        floorNumber: Int,
+        sourceFloor: Int? = null,
+    ) {
+        val clampedTarget = floorNumber.coerceAtLeast(0)
+        val resolvedOrigin = (sourceFloor ?: _visibleFloor.value).coerceAtLeast(0)
+        val returnOrigin = resolvedOrigin.takeIf { it != clampedTarget }
+        jumpToFloorInternal(
+            floorNumber = clampedTarget,
+            returnOriginFloor = returnOrigin,
+            clearExistingReturn = false,
+        )
+    }
+
+    /**
+     * Returns smoothly to the recorded origin floor of the last in-thread reference jump
+     * (reusing cross-page loading if that floor is outside the current page window) and dismisses
+     * the floating return capsule.
+     */
+    fun returnToJumpOriginFloor() {
+        val originFloor = internalState.value.jumpReturnOriginFloor ?: return
+        dismissJumpReturnFloor()
+        jumpToFloorInternal(
+            floorNumber = originFloor,
+            returnOriginFloor = null,
+            clearExistingReturn = true,
+        )
+    }
+
+    fun dismissJumpReturnFloor() {
+        jumpReturnClearJob?.cancel()
+        jumpReturnClearJob = null
+        if (internalState.value.jumpReturnOriginFloor != null) {
+            internalState.update { it.copy(jumpReturnOriginFloor = null) }
+        }
+    }
+
+    private fun scheduleJumpReturnCapsule(originFloor: Int) {
+        val safeOrigin = originFloor.coerceAtLeast(0)
+        jumpReturnClearJob?.cancel()
+        var token = 0L
+        internalState.update { state ->
+            val nextToken = state.jumpReturnToken + 1L
+            token = nextToken
+            state.copy(
+                jumpReturnOriginFloor = safeOrigin,
+                jumpReturnToken = nextToken,
+            )
+        }
+        jumpReturnClearJob = viewModelScope.launch {
+            delay(JUMP_RETURN_AUTO_DISMISS_MS)
+            internalState.update { state ->
+                if (state.jumpReturnToken == token) {
+                    state.copy(jumpReturnOriginFloor = null)
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    private fun jumpToFloorInternal(
+        floorNumber: Int,
+        returnOriginFloor: Int?,
+        clearExistingReturn: Boolean,
+    ) {
         val clampedFloor = floorNumber.coerceAtLeast(0)
         val targetPage = if (clampedFloor == 0) 1 else TopicDetailPage.pageForFloor(clampedFloor)
+        if (returnOriginFloor != null) {
+            scheduleJumpReturnCapsule(returnOriginFloor)
+        } else if (clearExistingReturn) {
+            dismissJumpReturnFloor()
+        }
         internalState.update { it.copy(showFloorJumpSheet = false) }
 
         val currentState = internalState.value
@@ -1054,12 +1148,15 @@ class TopicDetailViewModel(
                 state.copy(
                     currentPage = matchedPage,
                     opOnly = if (targetHiddenByOpFilter) false else state.opOnly,
+                    isOpExpandedOnSubPage = if (clampedFloor == 0 && state.reverseOrder) true else state.isOpExpandedOnSubPage,
                     currentVisibleFloor = clampedFloor,
                     highestVisitedFloor = maxOf(state.highestVisitedFloor, clampedFloor),
                     pendingScrollFloor = clampedFloor,
                 )
             }
-            triggerFloorHighlight(clampedFloor)
+            if (clampedFloor > 0) {
+                triggerFloorHighlight(clampedFloor)
+            }
         } else {
             loadPage(page = targetPage, forceNetwork = false, targetFloor = clampedFloor)
         }
@@ -1198,7 +1295,7 @@ class TopicDetailViewModel(
                     isPrependingPreviousPage = false,
                     accessError = null,
                     opOnly = if (targetHiddenByOpFilter) false else state.opOnly,
-                    isOpExpandedOnSubPage = false,
+                    isOpExpandedOnSubPage = resolvedTargetFloor == 0 && state.reverseOrder,
                     currentVisibleFloor = nextFloor,
                     highestVisitedFloor = maxOf(state.highestVisitedFloor, nextFloor),
                     pendingScrollFloor = resolvedTargetFloor ?: if (safePage > 1) {
@@ -1307,7 +1404,7 @@ class TopicDetailViewModel(
                             cachedOpeningFloor = updatedOpening,
                             accessError = null,
                             opOnly = if (targetHiddenByOpFilter) false else state.opOnly,
-                            isOpExpandedOnSubPage = false,
+                            isOpExpandedOnSubPage = resolvedTargetFloor == 0 && state.reverseOrder,
                             optimisticBookmarked = if (resetOptimisticBookmark) null else state.optimisticBookmarked,
                             bookmarkCountDelta = if (resetOptimisticBookmark) 0 else state.bookmarkCountDelta,
                             currentVisibleFloor = initialVisibleFloor,
@@ -1504,6 +1601,7 @@ class TopicDetailViewModel(
     }
 
     fun toggleReverseOrder() {
+        dismissJumpReturnFloor()
         val nextReverseOrder = !internalState.value.reverseOrder
         internalState.update { it.copy(reverseOrder = nextReverseOrder) }
         if (nextReverseOrder) {
@@ -3880,6 +3978,7 @@ class TopicDetailViewModel(
     )
 
     companion object {
+        internal const val JUMP_RETURN_AUTO_DISMISS_MS = 8_000L
         private val nonCancellableDraftScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         private val MARKET_REF_EXPOSURE_TITLE_REGEX = Regex(

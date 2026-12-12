@@ -5,6 +5,7 @@ package com.nodeseek.app.ui.hub
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,11 +22,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -43,15 +52,21 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -82,12 +97,67 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.Instant
+
+/**
+ * Local case-insensitive substring matcher for Bookmarks & Read History across title, author,
+ * category display name, and category slug. Zero network cost.
+ */
+internal fun matchesHubCollectionQuery(
+    query: String,
+    title: String,
+    authorName: String,
+    categoryName: String,
+    categorySlug: String,
+): Boolean {
+    val normalized = query.trim()
+    if (normalized.isEmpty()) return true
+    return title.contains(normalized, ignoreCase = true) ||
+        authorName.contains(normalized, ignoreCase = true) ||
+        categoryName.contains(normalized, ignoreCase = true) ||
+        categorySlug.contains(normalized, ignoreCase = true)
+}
+
+internal fun filterHubBookmarks(
+    bookmarks: List<HubBookmarkDisplayItem>,
+    query: String,
+): List<HubBookmarkDisplayItem> {
+    val normalized = query.trim()
+    if (normalized.isEmpty()) return bookmarks
+    return bookmarks.filter { item ->
+        val summary = item.summary
+        matchesHubCollectionQuery(
+            query = normalized,
+            title = summary.title,
+            authorName = summary.authorName,
+            categoryName = summary.categoryName,
+            categorySlug = summary.categorySlug,
+        )
+    }
+}
+
+internal fun filterHubReadHistory(
+    history: List<ReadHistoryEntry>,
+    query: String,
+): List<ReadHistoryEntry> {
+    val normalized = query.trim()
+    if (normalized.isEmpty()) return history
+    return history.filter { entry ->
+        matchesHubCollectionQuery(
+            query = normalized,
+            title = entry.title,
+            authorName = entry.authorName,
+            categoryName = entry.categoryName,
+            categorySlug = entry.categorySlug,
+        )
+    }
+}
 
 data class HubCollectionUiState(
     val selectedTab: HubCollectionTab = HubCollectionTab.BOOKMARKS,
@@ -96,6 +166,9 @@ data class HubCollectionUiState(
     val hasMoreServerBookmarks: Boolean = false,
     val isLoadingServerBookmarks: Boolean = false,
     val readHistory: List<ReadHistoryEntry> = emptyList(),
+    val searchQuery: String = "",
+    val filteredBookmarks: List<HubBookmarkDisplayItem> = bookmarks,
+    val filteredReadHistory: List<ReadHistoryEntry> = readHistory,
 )
 
 /**
@@ -113,6 +186,7 @@ class HubCollectionViewModel(
         val serverBookmarksPage: Int = 1,
         val hasMoreServerBookmarks: Boolean = false,
         val isLoadingServerBookmarks: Boolean = false,
+        val searchQuery: String = "",
     )
 
     private val transientState = MutableStateFlow(CollectionTransientState())
@@ -125,17 +199,21 @@ class HubCollectionViewModel(
         container.bookmarkAndHistoryRepository.observeReadHistory(),
         transientState.asStateFlow(),
     ) { localBookmarks, history, transient ->
+        val mergedBookmarks = mergeHubBookmarks(
+            local = localBookmarks,
+            server = transient.serverBookmarks,
+            history = history,
+        )
         HubCollectionUiState(
             selectedTab = transient.selectedTab,
             isRefreshing = transient.isRefreshing,
-            bookmarks = mergeHubBookmarks(
-                local = localBookmarks,
-                server = transient.serverBookmarks,
-                history = history,
-            ),
+            bookmarks = mergedBookmarks,
             hasMoreServerBookmarks = transient.hasMoreServerBookmarks,
             isLoadingServerBookmarks = transient.isLoadingServerBookmarks,
             readHistory = history,
+            searchQuery = transient.searchQuery,
+            filteredBookmarks = filterHubBookmarks(mergedBookmarks, transient.searchQuery),
+            filteredReadHistory = filterHubReadHistory(history, transient.searchQuery),
         )
     }.stateIn(
         scope = viewModelScope,
@@ -218,6 +296,7 @@ class HubCollectionViewModel(
                             serverBookmarksPage = 1,
                             hasMoreServerBookmarks = false,
                             isLoadingServerBookmarks = session != null,
+                            searchQuery = "",
                         )
                     }
                     if (session != null) {
@@ -230,6 +309,14 @@ class HubCollectionViewModel(
 
     fun selectCollectionTab(tab: HubCollectionTab) {
         transientState.update { it.copy(selectedTab = tab) }
+    }
+
+    fun updateSearchQuery(query: String) {
+        transientState.update { it.copy(searchQuery = query) }
+    }
+
+    fun clearSearchQuery() {
+        transientState.update { if (it.searchQuery.isEmpty()) it else it.copy(searchQuery = "") }
     }
 
     fun refreshAll() {
@@ -435,6 +522,7 @@ fun HubCollectionScreen(
     ),
 ) {
     val observedUiState by viewModel.uiState.collectAsStateWithLifecycle()
+    var previewSearchQuery by rememberSaveable { mutableStateOf("") }
     val uiState = previewUiState?.let { preview ->
         HubCollectionUiState(
             selectedTab = preview.selectedTab,
@@ -443,8 +531,23 @@ fun HubCollectionScreen(
             hasMoreServerBookmarks = preview.hasMoreServerBookmarks,
             isLoadingServerBookmarks = preview.isLoadingServerBookmarks,
             readHistory = preview.readHistory,
+            searchQuery = previewSearchQuery,
+            filteredBookmarks = filterHubBookmarks(preview.bookmarks, previewSearchQuery),
+            filteredReadHistory = filterHubReadHistory(preview.readHistory, previewSearchQuery),
         )
     } ?: observedUiState
+    val onSearchQueryChange: (String) -> Unit = if (previewUiState != null) {
+        { previewSearchQuery = it }
+    } else {
+        viewModel::updateSearchQuery
+    }
+    val onClearSearch: () -> Unit = if (previewUiState != null) {
+        { previewSearchQuery = "" }
+    } else {
+        viewModel::clearSearchQuery
+    }
+    val trimmedSearchQuery = uiState.searchQuery.trim()
+    val hasActiveSearch = trimmedSearchQuery.isNotEmpty()
     val snackbarHostState = remember { SnackbarHostState() }
     val bookmarkedIds = remember(uiState.bookmarks) {
         uiState.bookmarks.map { it.topicId }.toSet()
@@ -530,192 +633,236 @@ fun HubCollectionScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    top = 12.dp,
-                    bottom = 28.dp,
-                ),
-            ) {
-                item(key = "collections_tabs") {
-                    HubCollectionsTabHeader(
-                        selectedTab = uiState.selectedTab,
-                        bookmarkCount = uiState.bookmarks.size,
-                        historyCount = uiState.readHistory.size,
-                        onSelectTab = viewModel::selectCollectionTab,
-                        modifier = Modifier.padding(horizontal = 14.dp),
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
+            Column(modifier = Modifier.fillMaxSize()) {
+                HubCollectionsTabHeader(
+                    selectedTab = uiState.selectedTab,
+                    bookmarkCount = uiState.bookmarks.size,
+                    historyCount = uiState.readHistory.size,
+                    onSelectTab = viewModel::selectCollectionTab,
+                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp),
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                HubCollectionSearchBar(
+                    query = uiState.searchQuery,
+                    selectedTab = uiState.selectedTab,
+                    matchedCount = when (uiState.selectedTab) {
+                        HubCollectionTab.BOOKMARKS -> uiState.filteredBookmarks.size
+                        HubCollectionTab.HISTORY -> uiState.filteredReadHistory.size
+                    },
+                    totalCount = when (uiState.selectedTab) {
+                        HubCollectionTab.BOOKMARKS -> uiState.bookmarks.size
+                        HubCollectionTab.HISTORY -> uiState.readHistory.size
+                    },
+                    onQueryChange = onSearchQueryChange,
+                    onClear = onClearSearch,
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                )
+                Spacer(modifier = Modifier.height(6.dp))
 
-                when (uiState.selectedTab) {
-                    HubCollectionTab.BOOKMARKS -> {
-                        if (uiState.bookmarks.isEmpty() && !uiState.isLoadingServerBookmarks) {
-                            item(key = "bookmarks_empty") {
-                                Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
-                                    HubEmptyPlaceholderCard(
-                                        icon = Icons.Rounded.Bookmark,
-                                        title = "暂无收藏主题",
-                                        subtitle = "浏览帖子时点按右上角书签即可加入收藏；本地将自动保存离线快照以便无网翻阅。",
-                                    )
-                                }
-                            }
-                        } else if (uiState.bookmarks.isEmpty() && uiState.isLoadingServerBookmarks) {
-                            item(key = "bookmarks_loading") {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 32.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(28.dp),
-                                        strokeWidth = 2.6.dp,
-                                    )
-                                }
-                            }
-                        } else {
-                            items(
-                                items = uiState.bookmarks,
-                                key = { item -> "bm_${item.topicId}" },
-                            ) { item ->
-                                val summary = item.summary
-                                val resolvedIso = remember(summary.lastActivityIso, item.savedAtEpochMillis) {
-                                    summary.lastActivityIso.ifBlank {
-                                        item.savedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() }.orEmpty()
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(
+                        top = 4.dp,
+                        bottom = 28.dp,
+                    ),
+                ) {
+                    when (uiState.selectedTab) {
+                        HubCollectionTab.BOOKMARKS -> {
+                            if (uiState.bookmarks.isEmpty() && !uiState.isLoadingServerBookmarks) {
+                                item(key = "bookmarks_empty") {
+                                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                                        HubEmptyPlaceholderCard(
+                                            icon = Icons.Rounded.Bookmark,
+                                            title = "暂无收藏主题",
+                                            subtitle = "浏览帖子时点按右上角书签即可加入收藏；本地将自动保存离线快照以便无网翻阅。",
+                                        )
                                     }
                                 }
-                                val cardModel = PulseTopicCardModel(
-                                    id = summary.id,
-                                    title = summary.title,
-                                    categorySlug = summary.categorySlug,
-                                    categoryName = summary.categoryName,
-                                    authorId = summary.authorId,
-                                    authorName = summary.authorName,
-                                    authorAvatarUrl = summary.authorAvatarUrl,
-                                    authorLevel = summary.authorLevel,
-                                    viewCount = summary.viewCount,
-                                    replyCount = summary.replyCount,
-                                    lastActivityIso = resolvedIso,
-                                    isPinned = summary.isPinned,
-                                    requiredViewLevel = summary.requiredViewLevel,
-                                    isRead = false,
-                                    lastReadFloor = summary.lastReadFloor,
-                                    isBookmarked = true,
-                                    isHot = summary.isHot,
-                                )
-                                PulseTopicCard(
-                                    topic = cardModel,
-                                    showCategoryTag = true,
-                                    selectedTopicId = selectedTopicId,
-                                    onClick = {
-                                        val floor = summary.lastReadFloor ?: 0
-                                        onOpenTopic(item.topicId, floor, summary.title)
-                                    },
-                                    onBookmarkToggle = { viewModel.removeBookmark(item.topicId) },
-                                    onAuthorClick = if (onOpenAuthorProfile != null) {
-                                        { authorUid ->
-                                            onOpenAuthorProfile(authorUid, summary.authorName)
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    onCategoryClick = if (onOpenCategory != null && summary.categorySlug.isNotBlank()) {
-                                        { slug -> onOpenCategory(slug) }
-                                    } else {
-                                        null
-                                    },
-                                )
-                            }
-
-                            if (uiState.hasMoreServerBookmarks || uiState.isLoadingServerBookmarks) {
-                                item(key = "bookmarks_load_more") {
+                            } else if (uiState.bookmarks.isEmpty() && uiState.isLoadingServerBookmarks) {
+                                item(key = "bookmarks_loading") {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            .padding(vertical = 32.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        if (uiState.isLoadingServerBookmarks) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(24.dp),
-                                                strokeWidth = 2.5.dp,
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(28.dp),
+                                            strokeWidth = 2.6.dp,
+                                        )
+                                    }
+                                }
+                            } else {
+                                if (hasActiveSearch && uiState.filteredBookmarks.isEmpty()) {
+                                    item(key = "bookmarks_search_empty") {
+                                        Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                                            HubEmptyPlaceholderCard(
+                                                icon = Icons.Rounded.SearchOff,
+                                                title = "未找到匹配的收藏",
+                                                subtitle = "在已加载的 ${uiState.bookmarks.size} 篇收藏中未匹配到「$trimmedSearchQuery」，请尝试更换标题、作者或版块关键词。",
+                                                actionLabel = "清空筛选",
+                                                onAction = onClearSearch,
                                             )
-                                        } else {
-                                            OutlinedButton(
-                                                onClick = viewModel::loadMoreServerBookmarks,
-                                                shape = CircleShape,
-                                            ) {
-                                                Text("加载更多云端收藏")
+                                        }
+                                    }
+                                } else {
+                                    items(
+                                        items = uiState.filteredBookmarks,
+                                        key = { item -> "bm_${item.topicId}" },
+                                    ) { item ->
+                                        val summary = item.summary
+                                        val resolvedIso = remember(summary.lastActivityIso, item.savedAtEpochMillis) {
+                                            summary.lastActivityIso.ifBlank {
+                                                item.savedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() }.orEmpty()
+                                            }
+                                        }
+                                        val cardModel = PulseTopicCardModel(
+                                            id = summary.id,
+                                            title = summary.title,
+                                            categorySlug = summary.categorySlug,
+                                            categoryName = summary.categoryName,
+                                            authorId = summary.authorId,
+                                            authorName = summary.authorName,
+                                            authorAvatarUrl = summary.authorAvatarUrl,
+                                            authorLevel = summary.authorLevel,
+                                            viewCount = summary.viewCount,
+                                            replyCount = summary.replyCount,
+                                            lastActivityIso = resolvedIso,
+                                            isPinned = summary.isPinned,
+                                            requiredViewLevel = summary.requiredViewLevel,
+                                            isRead = false,
+                                            lastReadFloor = summary.lastReadFloor,
+                                            isBookmarked = true,
+                                            isHot = summary.isHot,
+                                        )
+                                        PulseTopicCard(
+                                            topic = cardModel,
+                                            showCategoryTag = true,
+                                            selectedTopicId = selectedTopicId,
+                                            onClick = {
+                                                val floor = summary.lastReadFloor ?: 0
+                                                onOpenTopic(item.topicId, floor, summary.title)
+                                            },
+                                            onBookmarkToggle = { viewModel.removeBookmark(item.topicId) },
+                                            onAuthorClick = if (onOpenAuthorProfile != null) {
+                                                { authorUid ->
+                                                    onOpenAuthorProfile(authorUid, summary.authorName)
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            onCategoryClick = if (onOpenCategory != null && summary.categorySlug.isNotBlank()) {
+                                                { slug -> onOpenCategory(slug) }
+                                            } else {
+                                                null
+                                            },
+                                        )
+                                    }
+                                }
+
+                                if (uiState.hasMoreServerBookmarks || uiState.isLoadingServerBookmarks) {
+                                    item(key = "bookmarks_load_more") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (uiState.isLoadingServerBookmarks) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(24.dp),
+                                                    strokeWidth = 2.5.dp,
+                                                )
+                                            } else {
+                                                OutlinedButton(
+                                                    onClick = viewModel::loadMoreServerBookmarks,
+                                                    shape = CircleShape,
+                                                ) {
+                                                    Text("加载更多云端收藏")
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    HubCollectionTab.HISTORY -> {
-                        if (uiState.readHistory.isEmpty()) {
-                            item(key = "history_empty") {
-                                Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
-                                    HubEmptyPlaceholderCard(
-                                        icon = Icons.Rounded.History,
-                                        title = "暂无浏览记录",
-                                        subtitle = "您阅读过的主题与上次停留楼层会保存在设备本地，点击即可一键续读。",
+                        HubCollectionTab.HISTORY -> {
+                            if (uiState.readHistory.isEmpty()) {
+                                item(key = "history_empty") {
+                                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                                        HubEmptyPlaceholderCard(
+                                            icon = Icons.Rounded.History,
+                                            title = "暂无浏览记录",
+                                            subtitle = "您阅读过的主题与上次停留楼层会保存在设备本地，点击即可一键续读。",
+                                        )
+                                    }
+                                }
+                            } else if (hasActiveSearch && uiState.filteredReadHistory.isEmpty()) {
+                                item(key = "history_search_empty") {
+                                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                                        HubEmptyPlaceholderCard(
+                                            icon = Icons.Rounded.SearchOff,
+                                            title = "未找到匹配的足迹",
+                                            subtitle = "在 ${uiState.readHistory.size} 条浏览记录中未匹配到「$trimmedSearchQuery」，请尝试更换标题、作者或版块关键词。",
+                                            actionLabel = "清空筛选",
+                                            onAction = onClearSearch,
+                                        )
+                                    }
+                                }
+                            } else {
+                                items(
+                                    items = uiState.filteredReadHistory,
+                                    key = { entry -> "hist_${entry.topicId}" },
+                                ) { entry ->
+                                    val visitedIso = remember(entry.visitedAtEpochMillis) {
+                                        Instant.ofEpochMilli(entry.visitedAtEpochMillis).toString()
+                                    }
+                                    val resumeLabel = if (entry.lastReadFloor > 0) {
+                                        "续读 #${entry.lastReadFloor} 楼"
+                                    } else {
+                                        "重新打开"
+                                    }
+                                    val cardModel = PulseTopicCardModel(
+                                        id = entry.topicId,
+                                        title = entry.title,
+                                        categorySlug = entry.categorySlug,
+                                        categoryName = entry.categoryName,
+                                        authorName = entry.authorName,
+                                        authorAvatarUrl = entry.authorAvatarUrl,
+                                        lastActivityIso = visitedIso,
+                                        isRead = false,
+                                        lastReadFloor = entry.lastReadFloor.takeIf { it > 0 },
+                                        isBookmarked = entry.topicId in bookmarkedIds,
+                                    )
+                                    PulseTopicCard(
+                                        topic = cardModel,
+                                        showCategoryTag = true,
+                                        showEngagementMetrics = false,
+                                        resumeBadgeTextOverride = resumeLabel,
+                                        selectedTopicId = selectedTopicId,
+                                        onClick = {
+                                            onOpenTopic(
+                                                entry.topicId,
+                                                entry.lastReadFloor,
+                                                entry.title,
+                                            )
+                                        },
+                                        onBookmarkToggle = { viewModel.toggleHistoryBookmark(entry) },
+                                        onAuthorClick = if (onOpenAuthorProfile != null && entry.authorName.isNotBlank()) {
+                                            { _ -> onOpenAuthorProfile(0L, entry.authorName) }
+                                        } else {
+                                            null
+                                        },
+                                        onCategoryClick = if (onOpenCategory != null && entry.categorySlug.isNotBlank()) {
+                                            { slug -> onOpenCategory(slug) }
+                                        } else {
+                                            null
+                                        },
                                     )
                                 }
-                            }
-                        } else {
-                            items(
-                                items = uiState.readHistory,
-                                key = { entry -> "hist_${entry.topicId}" },
-                            ) { entry ->
-                                val visitedIso = remember(entry.visitedAtEpochMillis) {
-                                    Instant.ofEpochMilli(entry.visitedAtEpochMillis).toString()
-                                }
-                                val resumeLabel = if (entry.lastReadFloor > 0) {
-                                    "续读 #${entry.lastReadFloor} 楼"
-                                } else {
-                                    "重新打开"
-                                }
-                                val cardModel = PulseTopicCardModel(
-                                    id = entry.topicId,
-                                    title = entry.title,
-                                    categorySlug = entry.categorySlug,
-                                    categoryName = entry.categoryName,
-                                    authorName = entry.authorName,
-                                    authorAvatarUrl = entry.authorAvatarUrl,
-                                    lastActivityIso = visitedIso,
-                                    isRead = false,
-                                    lastReadFloor = entry.lastReadFloor.takeIf { it > 0 },
-                                    isBookmarked = entry.topicId in bookmarkedIds,
-                                )
-                                PulseTopicCard(
-                                    topic = cardModel,
-                                    showCategoryTag = true,
-                                    showEngagementMetrics = false,
-                                    resumeBadgeTextOverride = resumeLabel,
-                                    selectedTopicId = selectedTopicId,
-                                    onClick = {
-                                        onOpenTopic(
-                                            entry.topicId,
-                                            entry.lastReadFloor,
-                                            entry.title,
-                                        )
-                                    },
-                                    onBookmarkToggle = { viewModel.toggleHistoryBookmark(entry) },
-                                    onAuthorClick = if (onOpenAuthorProfile != null && entry.authorName.isNotBlank()) {
-                                        { _ -> onOpenAuthorProfile(0L, entry.authorName) }
-                                    } else {
-                                        null
-                                    },
-                                    onCategoryClick = if (onOpenCategory != null && entry.categorySlug.isNotBlank()) {
-                                        { slug -> onOpenCategory(slug) }
-                                    } else {
-                                        null
-                                    },
-                                )
                             }
                         }
                     }
@@ -738,6 +885,143 @@ fun HubCollectionScreen(
             icon = Icons.Rounded.DeleteSweep,
             tone = PulseDialogTone.DESTRUCTIVE,
         )
+    }
+}
+
+@Composable
+private fun HubCollectionSearchBar(
+    query: String,
+    selectedTab: HubCollectionTab,
+    matchedCount: Int,
+    totalCount: Int,
+    onQueryChange: (String) -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ext = NodePulseThemeTokens.extendedColors
+    val focusManager = LocalFocusManager.current
+    var isFocused by remember { mutableStateOf(false) }
+    val textFieldState = rememberTextFieldState(initialText = query)
+    val latestQuery by rememberUpdatedState(query)
+    val latestOnQueryChange by rememberUpdatedState(onQueryChange)
+
+    LaunchedEffect(query) {
+        if (textFieldState.text.toString() != query) {
+            textFieldState.setTextAndPlaceCursorAtEnd(query)
+        }
+    }
+
+    LaunchedEffect(textFieldState) {
+        snapshotFlow { textFieldState.text.toString() }
+            .distinctUntilChanged()
+            .collect { typed ->
+                if (typed != latestQuery) {
+                    latestOnQueryChange(typed)
+                }
+            }
+    }
+
+    val hasQuery = query.trim().isNotEmpty()
+
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            isFocused || hasQuery -> MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
+            else -> ext.cardBorder
+        },
+        label = "collectionSearchBorder",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (isFocused || hasQuery) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+        },
+        label = "collectionSearchIcon",
+    )
+    val placeholderText = when (selectedTab) {
+        HubCollectionTab.BOOKMARKS -> "搜索收藏（标题 / 作者 / 版块）"
+        HubCollectionTab.HISTORY -> "搜索足迹（标题 / 作者 / 版块）"
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(40.dp)
+            .clip(CircleShape)
+            .background(ext.cardSurface)
+            .border(width = 0.85.dp, color = borderColor, shape = CircleShape)
+            .padding(start = 12.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(17.dp),
+        )
+
+        BasicTextField(
+            state = textFieldState,
+            lineLimits = TextFieldLineLimits.SingleLine,
+            textStyle = MaterialTheme.typography.bodySmall.copy(
+                color = MaterialTheme.colorScheme.onSurface,
+            ),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            onKeyboardAction = { focusManager.clearFocus() },
+            decorator = { innerTextField ->
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (textFieldState.text.isEmpty()) {
+                        Text(
+                            text = placeholderText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    innerTextField()
+                }
+            },
+            modifier = Modifier
+                .weight(1f)
+                .onFocusChanged { isFocused = it.isFocused },
+        )
+
+        if (hasQuery && totalCount > 0) {
+            Text(
+                text = "$matchedCount/$totalCount",
+                style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+
+        if (query.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = "清空搜索关键词",
+                        onClick = onClear,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "清空搜索关键词",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
     }
 }
 

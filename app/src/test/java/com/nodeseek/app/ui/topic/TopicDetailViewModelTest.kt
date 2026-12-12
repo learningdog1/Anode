@@ -48,6 +48,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -57,6 +58,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -1486,6 +1488,204 @@ class TopicDetailViewModelTest {
         assertEquals(listOf(1, 3, 2), requestedPages)
 
         collectJob.cancel()
+    }
+
+    @Test
+    fun `jumpToFloorFromReference records origin floor, returns across pages, skips same-floor and manual jumps`() = runTest {
+        val opAuthor = FloorAuthor(uid = 10L, username = "op_user", isTopicAuthor = true)
+        fun pagedTopic(pageNum: Int): TopicDetailPage {
+            val baseFloor = (pageNum - 1) * 10
+            return TopicDetailPage(
+                topicId = 954L,
+                title = "站内跳楼返回胶囊测试帖",
+                categorySlug = "tech",
+                categoryName = "技术",
+                author = opAuthor,
+                currentPage = pageNum,
+                totalPages = 9,
+                openingFloor = if (pageNum == 1) {
+                    FloorComment(
+                        commentId = 1000L,
+                        floorNumber = 0,
+                        author = opAuthor,
+                        createdAtIso = "2026-11-23T00:00:00Z",
+                        markdownBody = "OP Body",
+                    )
+                } else {
+                    null
+                },
+                replies = (1..10).map { offset ->
+                    val floor = baseFloor + offset
+                    FloorComment(
+                        commentId = 2000L + floor,
+                        floorNumber = floor,
+                        author = FloorAuthor(uid = 100L + floor, username = "u$floor"),
+                        createdAtIso = "2026-11-23T00:01:00Z",
+                        markdownBody = "Reply #$floor",
+                    )
+                },
+            )
+        }
+
+        val forum = FakeTopicForumRepository { _, p -> Result.success(pagedTopic(p)) }
+        val vm = TopicDetailViewModel(
+            container = buildContainer(
+                forum = forum,
+                session = FakeTopicSessionRepository(),
+                bookmarks = FakeTopicBookmarkRepository(),
+                drafts = InMemoryDraftRepository(),
+                users = FakeTopicUserRepository(),
+            ),
+            topicId = 954L,
+            initialFloor = 85,
+        )
+        val collectJob = launch(testDispatcher) { vm.uiState.collect {} }
+        val landedOn85 = vm.uiState.first { it.currentPage == 9 && it.currentVisibleFloor == 85 && !it.isInitialLoading }
+        assertNull("Initial resume jump must not show return capsule", landedOn85.jumpReturnOriginFloor)
+        vm.consumePendingScrollFloor()
+
+        // Same-floor reference jump does not pop capsule
+        vm.jumpToFloorFromReference(floorNumber = 85, sourceFloor = 85)
+        assertNull(vm.uiState.value.jumpReturnOriginFloor)
+
+        // Cross-page reference jump from #85 (page 9) -> #12 (page 2) records #85 and loads page 2
+        vm.jumpToFloorFromReference(floorNumber = 12, sourceFloor = 85)
+        val on12 = vm.uiState.first { it.currentPage == 2 && it.currentVisibleFloor == 12 && !it.isPageSwitching }
+        assertEquals(85, on12.jumpReturnOriginFloor)
+        assertEquals(2, on12.loadedStartPage)
+        assertEquals(2, on12.loadedEndPage)
+        assertEquals(12, on12.pendingScrollFloor)
+        vm.consumePendingScrollFloor()
+
+        // Returning via capsule jumps back across pages to #85 (page 9) and dismisses capsule
+        vm.returnToJumpOriginFloor()
+        val returnedTo85 = vm.uiState.first { it.currentPage == 9 && it.currentVisibleFloor == 85 && !it.isPageSwitching }
+        assertNull(returnedTo85.jumpReturnOriginFloor)
+        assertEquals(9, returnedTo85.loadedStartPage)
+        assertEquals(9, returnedTo85.loadedEndPage)
+        assertEquals(85, returnedTo85.pendingScrollFloor)
+        vm.consumePendingScrollFloor()
+
+        // Omitting sourceFloor falls back to current visibleFloor (#85)
+        vm.jumpToFloorFromReference(floorNumber = 3, sourceFloor = null)
+        val on3 = vm.uiState.first { it.currentPage == 1 && it.currentVisibleFloor == 3 && !it.isPageSwitching }
+        assertEquals(85, on3.jumpReturnOriginFloor)
+        vm.consumePendingScrollFloor()
+
+        // Manual jumpToFloor (e.g. FloorJumpBottomSheet) clears existing capsule and does not pop a new one
+        vm.jumpToFloor(55)
+        val on55 = vm.uiState.first { it.currentPage == 6 && it.currentVisibleFloor == 55 && !it.isPageSwitching }
+        assertNull(on55.jumpReturnOriginFloor)
+        vm.consumePendingScrollFloor()
+
+        // Jumping from OP (#0) to #22 and returning restores page 1 and floor 0
+        vm.jumpToFloor(0)
+        vm.uiState.first { it.currentPage == 1 && it.currentVisibleFloor == 0 && !it.isPageSwitching }
+        vm.consumePendingScrollFloor()
+        vm.jumpToFloorFromReference(floorNumber = 22, sourceFloor = 0)
+        val on22 = vm.uiState.first { it.currentPage == 3 && it.currentVisibleFloor == 22 && !it.isPageSwitching }
+        assertEquals(0, on22.jumpReturnOriginFloor)
+        vm.consumePendingScrollFloor()
+
+        vm.returnToJumpOriginFloor()
+        val backToOp = vm.uiState.first { it.currentPage == 1 && it.currentVisibleFloor == 0 && !it.isPageSwitching }
+        assertNull(backToOp.jumpReturnOriginFloor)
+        assertEquals(0, backToOp.pendingScrollFloor)
+        vm.consumePendingScrollFloor()
+
+        // Cross-page return when origin page is NOT in pagesCache (e.g. uncached page 8) fetches page 8 and lands on #74
+        vm.jumpToFloorFromReference(floorNumber = 4, sourceFloor = 74)
+        assertEquals(74, vm.uiState.value.jumpReturnOriginFloor)
+        vm.consumePendingScrollFloor()
+        vm.returnToJumpOriginFloor()
+        val fetchedOriginPage = vm.uiState.first { it.currentPage == 8 && it.currentVisibleFloor == 74 && !it.isPageSwitching }
+        assertNull(fetchedOriginPage.jumpReturnOriginFloor)
+        assertEquals(8, fetchedOriginPage.loadedStartPage)
+        assertEquals(8, fetchedOriginPage.loadedEndPage)
+        assertEquals(74, fetchedOriginPage.pendingScrollFloor)
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun `jumpReturnOriginFloor auto-dismisses after 8 seconds and resets countdown on consecutive reference jumps`() = runTest {
+        val standardDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(standardDispatcher)
+        try {
+            val opAuthor = FloorAuthor(uid = 10L, username = "op_user", isTopicAuthor = true)
+            val page1 = TopicDetailPage(
+                topicId = 955L,
+                title = "倒计时测试帖",
+                categorySlug = "tech",
+                categoryName = "技术",
+                author = opAuthor,
+                currentPage = 1,
+                totalPages = 1,
+                openingFloor = FloorComment(
+                    commentId = 1000L,
+                    floorNumber = 0,
+                    author = opAuthor,
+                    createdAtIso = "2026-11-23T00:00:00Z",
+                    markdownBody = "OP",
+                ),
+                replies = (1..10).map { f ->
+                    FloorComment(
+                        commentId = 2000L + f,
+                        floorNumber = f,
+                        author = FloorAuthor(uid = 100L + f, username = "u$f"),
+                        createdAtIso = "2026-11-23T00:01:00Z",
+                        markdownBody = "Floor $f",
+                    )
+                },
+            )
+            val forum = FakeTopicForumRepository { _, _ -> Result.success(page1) }
+            val vm = TopicDetailViewModel(
+                container = buildContainer(
+                    forum = forum,
+                    session = FakeTopicSessionRepository(),
+                    bookmarks = FakeTopicBookmarkRepository(),
+                    drafts = InMemoryDraftRepository(),
+                    users = FakeTopicUserRepository(),
+                ),
+                topicId = 955L,
+            )
+            val collectJob = launch(standardDispatcher) { vm.uiState.collect {} }
+            advanceUntilIdle()
+
+            // First reference jump: #9 -> #2
+            vm.jumpToFloorFromReference(floorNumber = 2, sourceFloor = 9)
+            assertEquals(9, vm.uiState.value.jumpReturnOriginFloor)
+
+            // After 5 seconds: still visible
+            advanceTimeBy(5_000L)
+            assertEquals(9, vm.uiState.value.jumpReturnOriginFloor)
+
+            // Consecutive jump at t=5s (#2 -> #5): updates origin to #2 and restarts 8s timer
+            vm.jumpToFloorFromReference(floorNumber = 5, sourceFloor = 2)
+            assertEquals(2, vm.uiState.value.jumpReturnOriginFloor)
+
+            // At t=10s (5s after 2nd jump, past 8s of 1st jump): STILL visible because timer reset!
+            advanceTimeBy(5_000L)
+            assertEquals(2, vm.uiState.value.jumpReturnOriginFloor)
+
+            // At t=12.9s (7.9s after 2nd jump): still visible
+            advanceTimeBy(2_900L)
+            assertEquals(2, vm.uiState.value.jumpReturnOriginFloor)
+
+            // Past 8s after 2nd jump: auto-dismissed!
+            advanceTimeBy(200L)
+            assertNull(vm.uiState.value.jumpReturnOriginFloor)
+
+            // Explicit dismiss works immediately
+            vm.jumpToFloorFromReference(floorNumber = 1, sourceFloor = 5)
+            assertEquals(5, vm.uiState.value.jumpReturnOriginFloor)
+            vm.dismissJumpReturnFloor()
+            assertNull(vm.uiState.value.jumpReturnOriginFloor)
+
+            collectJob.cancel()
+        } finally {
+            Dispatchers.setMain(testDispatcher)
+        }
     }
 
     private class InMemoryDraftRepository : DraftRepository {
