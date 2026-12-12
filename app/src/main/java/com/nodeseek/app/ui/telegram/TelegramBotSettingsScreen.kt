@@ -313,6 +313,18 @@ fun TelegramBotSettingsScreen(
                     }
                 }
 
+                // ── Card 1.5: Recent External Push Delivery Diagnostics Strip / Alert Card ──
+                val diagnosticsModel = uiState.deliveryDiagnosticsCardModel
+                if (diagnosticsModel.visible) {
+                    item(key = "telegram_delivery_diagnostics_card") {
+                        AlertDeliveryDiagnosticsCard(
+                            model = diagnosticsModel,
+                            onRetest = { resolvedViewModel?.retestDeliveryFromDiagnostics() },
+                            onClearDiagnostics = { resolvedViewModel?.clearDeliveryDiagnostics() },
+                        )
+                    }
+                }
+
                 // ── Card 2: 24/7 VPS Telegram Cloud Monitor Hosting Status Card ──
                 item(key = "telegram_cloud_status_card") {
                     PulseStaggeredEntrance(index = 1) {

@@ -4,10 +4,29 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+private val EMPTY_DIAGNOSTICS_FLOW: StateFlow<AlertForwardingDiagnostics> =
+    MutableStateFlow(AlertForwardingDiagnostics()).asStateFlow()
+
 interface AlertForwarder {
     val configFlow: StateFlow<AlertForwardingConfig>
 
+    /**
+     * Observable persisted delivery diagnostics for Telegram Bot, Bark, and Webhook channels.
+     */
+    val diagnosticsFlow: StateFlow<AlertForwardingDiagnostics>
+        get() = EMPTY_DIAGNOSTICS_FLOW
+
+    /**
+     * Ensures persisted configuration and delivery diagnostics are hydrated from disk.
+     */
+    suspend fun ensureLoaded(): AlertForwardingConfig = configFlow.value
+
     suspend fun updateConfig(transform: (AlertForwardingConfig) -> AlertForwardingConfig)
+
+    /**
+     * Clears persisted failure diagnostic alerts for [channel], or for all channels when `null`.
+     */
+    suspend fun clearDeliveryDiagnostics(channel: AlertForwardingChannel? = null) = Unit
 
     /**
      * Forwards a live [event] to configured external channels (Telegram Bot, Bark, Webhook).

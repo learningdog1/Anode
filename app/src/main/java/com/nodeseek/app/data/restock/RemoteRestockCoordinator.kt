@@ -491,6 +491,7 @@ class RemoteRestockCoordinator(
      */
     suspend fun onAppLaunchOrForegroundCheck(
         force: Boolean = false,
+        notifyOfflineFallback: Boolean = true,
     ): Result<RemoteHostHealthCheckResult>? {
         if (!executionPort.isAvailable) return null
         val initialSettings = restockRepository.getSettingsSnapshot()
@@ -513,7 +514,10 @@ class RemoteRestockCoordinator(
         }
 
         return remoteOpMutex.withLock {
-            performHealthCheckLocked(force = force)
+            performHealthCheckLocked(
+                force = force,
+                notifyOfflineFallback = notifyOfflineFallback,
+            )
         }
     }
 
@@ -969,6 +973,7 @@ class RemoteRestockCoordinator(
 
     private suspend fun performHealthCheckLocked(
         force: Boolean,
+        notifyOfflineFallback: Boolean = true,
     ): Result<RemoteHostHealthCheckResult>? {
         val settings = restockRepository.getSettingsSnapshot()
         val cloud = settings.cloudHost
@@ -1039,6 +1044,7 @@ class RemoteRestockCoordinator(
                         markOfflineFallbackLocked(
                             serverAlias = serverAlias,
                             reason = reason,
+                            notifyOfflineFallback = notifyOfflineFallback,
                         )
                         Result.success(health)
                     } else {
@@ -1104,6 +1110,7 @@ class RemoteRestockCoordinator(
                     markOfflineFallbackLocked(
                         serverAlias = serverAlias,
                         reason = reason,
+                        notifyOfflineFallback = notifyOfflineFallback,
                     )
                     Result.failure(error)
                 },
@@ -1151,6 +1158,7 @@ class RemoteRestockCoordinator(
     private suspend fun markOfflineFallbackLocked(
         serverAlias: String,
         reason: String,
+        notifyOfflineFallback: Boolean = true,
     ) {
         val currentSettings = restockRepository.getSettingsSnapshot()
         val cloud = currentSettings.cloudHost
@@ -1169,7 +1177,7 @@ class RemoteRestockCoordinator(
             )
         }
 
-        if (!wasAlreadyFallback) {
+        if (notifyOfflineFallback && !wasAlreadyFallback) {
             notificationHelper?.postCloudHostOfflineFallbackNotification(
                 serverAlias = cleanAlias,
                 reason = cleanReason,

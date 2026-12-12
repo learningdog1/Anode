@@ -570,3 +570,106 @@ data class ChannelDeliveryResult(
     val httpStatus: Int? = null,
     val errorMessage: String? = null,
 )
+
+@Serializable
+enum class AlertForwardingChannel(val displayName: String) {
+    TELEGRAM("Telegram Bot"),
+    BARK("Bark"),
+    WEBHOOK("Webhook"),
+    ;
+
+    companion object {
+        fun fromChannelName(name: String): AlertForwardingChannel? = when (name.trim()) {
+            "Telegram Bot", "Telegram", "TELEGRAM" -> TELEGRAM
+            "Bark", "BARK" -> BARK
+            "Webhook", "WEBHOOK" -> WEBHOOK
+            else -> null
+        }
+    }
+}
+
+/**
+ * Lightweight persisted delivery diagnostic snapshot for a single external alert channel.
+ *
+ * [lastErrorSummary] is strictly sanitized (zero Bot Tokens, Bark keys, or Webhook secrets)
+ * and length-bounded before persistence and UI display.
+ */
+@Immutable
+@Serializable
+data class ChannelDeliveryDiagnostic(
+    val lastSuccessAtEpochMillis: Long = 0L,
+    val lastFailureAtEpochMillis: Long = 0L,
+    val lastErrorSummary: String? = null,
+    val lastEventTitleOrType: String = "",
+) {
+    val hasAnyRecord: Boolean
+        get() = lastSuccessAtEpochMillis > 0L || lastFailureAtEpochMillis > 0L
+
+    /**
+     * `true` when the latest delivery attempt failed (`lastFailureAt > lastSuccessAt`,
+     * or same-millisecond failure carrying a non-blank sanitized error summary).
+     */
+    val hasActiveFailure: Boolean
+        get() = lastFailureAtEpochMillis > lastSuccessAtEpochMillis ||
+            (
+                lastFailureAtEpochMillis > 0L &&
+                    lastFailureAtEpochMillis == lastSuccessAtEpochMillis &&
+                    !lastErrorSummary.isNullOrBlank()
+                )
+
+    fun clearedFailure(): ChannelDeliveryDiagnostic =
+        if (lastSuccessAtEpochMillis > 0L) {
+            copy(
+                lastFailureAtEpochMillis = 0L,
+                lastErrorSummary = null,
+            )
+        } else {
+            ChannelDeliveryDiagnostic()
+        }
+}
+
+/**
+ * Aggregated persisted delivery diagnostics across all external forwarding channels.
+ */
+@Immutable
+@Serializable
+data class AlertForwardingDiagnostics(
+    val telegram: ChannelDeliveryDiagnostic = ChannelDeliveryDiagnostic(),
+    val bark: ChannelDeliveryDiagnostic = ChannelDeliveryDiagnostic(),
+    val webhook: ChannelDeliveryDiagnostic = ChannelDeliveryDiagnostic(),
+) {
+    fun forChannel(channel: AlertForwardingChannel): ChannelDeliveryDiagnostic = when (channel) {
+        AlertForwardingChannel.TELEGRAM -> telegram
+        AlertForwardingChannel.BARK -> bark
+        AlertForwardingChannel.WEBHOOK -> webhook
+    }
+
+    fun withChannel(
+        channel: AlertForwardingChannel,
+        diagnostic: ChannelDeliveryDiagnostic,
+    ): AlertForwardingDiagnostics = when (channel) {
+        AlertForwardingChannel.TELEGRAM -> copy(telegram = diagnostic)
+        AlertForwardingChannel.BARK -> copy(bark = diagnostic)
+        AlertForwardingChannel.WEBHOOK -> copy(webhook = diagnostic)
+    }
+
+    val hasAnyRecord: Boolean
+        get() = telegram.hasAnyRecord || bark.hasAnyRecord || webhook.hasAnyRecord
+
+    val hasAnyActiveFailure: Boolean
+        get() = telegram.hasActiveFailure || bark.hasActiveFailure || webhook.hasActiveFailure
+
+    val latestSuccessAtEpochMillis: Long
+        get() = maxOf(
+            telegram.lastSuccessAtEpochMillis,
+            bark.lastSuccessAtEpochMillis,
+            webhook.lastSuccessAtEpochMillis,
+        )
+
+    val latestFailureAtEpochMillis: Long
+        get() = maxOf(
+            telegram.lastFailureAtEpochMillis,
+            bark.lastFailureAtEpochMillis,
+            webhook.lastFailureAtEpochMillis,
+        )
+}

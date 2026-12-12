@@ -3,9 +3,13 @@ package com.nodeseek.app.data.alerts
 import android.content.Context
 import com.nodeseek.app.data.local.SettingsSecretCipher
 import com.nodeseek.app.data.local.SettingsSecretCipherFactory
+import com.nodeseek.app.domain.alerts.AlertErrorSanitizer
 import com.nodeseek.app.domain.alerts.AlertEventCategory
+import com.nodeseek.app.domain.alerts.AlertForwardingChannel
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
+import com.nodeseek.app.domain.alerts.AlertForwardingDiagnostics
 import com.nodeseek.app.domain.alerts.BarkForwardConfig
+import com.nodeseek.app.domain.alerts.ChannelDeliveryDiagnostic
 import com.nodeseek.app.domain.alerts.TelegramForwardConfig
 import com.nodeseek.app.domain.alerts.TelegramNotificationType
 import com.nodeseek.app.domain.alerts.WebhookForwardConfig
@@ -43,6 +47,9 @@ class AlertForwardingStore(
     private val _configFlow = MutableStateFlow(AlertForwardingConfig())
     val configFlow: StateFlow<AlertForwardingConfig> = _configFlow.asStateFlow()
 
+    private val _diagnosticsFlow = MutableStateFlow(AlertForwardingDiagnostics())
+    val diagnosticsFlow: StateFlow<AlertForwardingDiagnostics> = _diagnosticsFlow.asStateFlow()
+
     @Volatile
     private var loaded: Boolean = false
 
@@ -50,44 +57,118 @@ class AlertForwardingStore(
         if (loaded) return _configFlow.value
         return mutex.withLock {
             if (loaded) return@withLock _configFlow.value
-            val initial = readFromDisk()
-            _configFlow.value = initial
+            val (initialConfig, initialDiagnostics) = readFromDisk()
+            _configFlow.value = initialConfig
+            _diagnosticsFlow.value = initialDiagnostics
             loaded = true
-            initial
+            initialConfig
         }
+    }
+
+    suspend fun ensureDiagnosticsLoaded(): AlertForwardingDiagnostics {
+        ensureLoaded()
+        return _diagnosticsFlow.value
     }
 
     suspend fun updateConfig(transform: (AlertForwardingConfig) -> AlertForwardingConfig): AlertForwardingConfig {
         return mutex.withLock {
-            val current = if (loaded) {
+            val currentConfig = if (loaded) {
                 _configFlow.value
             } else {
-                readFromDisk().also { loaded = true }
+                val (diskConfig, diskDiag) = readFromDisk()
+                _configFlow.value = diskConfig
+                _diagnosticsFlow.value = diskDiag
+                loaded = true
+                diskConfig
             }
-            val updated = transform(current)
-            writeToDisk(updated)
+            val updated = transform(currentConfig)
+            val sanitizedDiagnostics = AlertErrorSanitizer.sanitizeDiagnostics(
+                diagnostics = _diagnosticsFlow.value,
+                config = updated,
+            )
+            writeToDisk(config = updated, diagnostics = sanitizedDiagnostics)
             _configFlow.value = updated
+            _diagnosticsFlow.value = sanitizedDiagnostics
             updated
         }
     }
 
-    private suspend fun readFromDisk(): AlertForwardingConfig = withContext(ioDispatcher) {
-        if (!storeFile.isFile) return@withContext AlertForwardingConfig()
-        val raw = runCatching { storeFile.readText(Charsets.UTF_8) }.getOrNull()
-            ?.takeIf { it.isNotBlank() }
-            ?: return@withContext AlertForwardingConfig()
-        val dto = runCatching { json.decodeFromString<PersistedAlertForwardingDto>(raw) }.getOrNull()
-            ?: return@withContext AlertForwardingConfig()
-        val domain = dto.toDomain(secretCipher)
-        if (dto.webhookCustomHeaders.isNotEmpty()) {
-            // Migrate legacy plaintext custom headers on disk to encrypted values transparently.
-            runCatching { writeToDisk(domain) }
+    suspend fun updateDiagnostics(
+        transform: (AlertForwardingDiagnostics) -> AlertForwardingDiagnostics,
+    ): AlertForwardingDiagnostics {
+        return mutex.withLock {
+            val currentConfig = if (loaded) {
+                _configFlow.value
+            } else {
+                val (diskConfig, diskDiag) = readFromDisk()
+                _configFlow.value = diskConfig
+                _diagnosticsFlow.value = diskDiag
+                loaded = true
+                diskConfig
+            }
+            val currentDiagnostics = _diagnosticsFlow.value
+            val updated = AlertErrorSanitizer.sanitizeDiagnostics(
+                diagnostics = transform(currentDiagnostics),
+                config = currentConfig,
+            )
+            if (updated == currentDiagnostics && storeFile.isFile) {
+                return@withLock updated
+            }
+            writeToDisk(config = currentConfig, diagnostics = updated)
+            _diagnosticsFlow.value = updated
+            updated
         }
-        domain
     }
 
-    private suspend fun writeToDisk(config: AlertForwardingConfig) = withContext(ioDispatcher) {
-        val dto = PersistedAlertForwardingDto.fromDomain(config, secretCipher)
+    suspend fun clearDiagnostics(channel: AlertForwardingChannel? = null): AlertForwardingDiagnostics =
+        updateDiagnostics { current ->
+            if (channel == null) {
+                AlertForwardingDiagnostics(
+                    telegram = current.telegram.clearedFailure(),
+                    bark = current.bark.clearedFailure(),
+                    webhook = current.webhook.clearedFailure(),
+                )
+            } else {
+                current.withChannel(channel, current.forChannel(channel).clearedFailure())
+            }
+        }
+
+    private suspend fun readFromDisk(): Pair<AlertForwardingConfig, AlertForwardingDiagnostics> =
+        withContext(ioDispatcher) {
+            if (!storeFile.isFile) {
+                return@withContext AlertForwardingConfig() to AlertForwardingDiagnostics()
+            }
+            val raw = runCatching { storeFile.readText(Charsets.UTF_8) }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: return@withContext AlertForwardingConfig() to AlertForwardingDiagnostics()
+            val dto = runCatching { json.decodeFromString<PersistedAlertForwardingDto>(raw) }.getOrNull()
+                ?: return@withContext AlertForwardingConfig() to AlertForwardingDiagnostics()
+            val domainConfig = dto.toDomain(secretCipher)
+            val rawDiagnostics = dto.toDiagnostics()
+            val sanitizedDiagnostics = AlertErrorSanitizer.sanitizeDiagnostics(
+                diagnostics = rawDiagnostics,
+                config = domainConfig,
+            )
+            if (dto.webhookCustomHeaders.isNotEmpty() || sanitizedDiagnostics != rawDiagnostics) {
+                // Migrate legacy plaintext custom headers or scrub any unredacted diagnostic entries on disk.
+                runCatching { writeToDisk(config = domainConfig, diagnostics = sanitizedDiagnostics) }
+            }
+            domainConfig to sanitizedDiagnostics
+        }
+
+    private suspend fun writeToDisk(
+        config: AlertForwardingConfig,
+        diagnostics: AlertForwardingDiagnostics = _diagnosticsFlow.value,
+    ) = withContext(ioDispatcher) {
+        val safeDiagnostics = AlertErrorSanitizer.sanitizeDiagnostics(
+            diagnostics = diagnostics,
+            config = config,
+        )
+        val dto = PersistedAlertForwardingDto.fromDomain(
+            config = config,
+            diagnostics = safeDiagnostics,
+            cipher = secretCipher,
+        )
         val encoded = json.encodeToString(dto).toByteArray(Charsets.UTF_8)
         storeFile.parentFile?.mkdirs()
         val tmpFile = File(storeFile.parentFile, "${storeFile.name}.tmp")
@@ -101,6 +182,39 @@ class AlertForwardingStore(
                 fos.fd.sync()
             }
             tmpFile.delete()
+        }
+    }
+
+    @Serializable
+    private data class PersistedChannelDiagnosticDto(
+        val lastSuccessAtEpochMillis: Long = 0L,
+        val lastFailureAtEpochMillis: Long = 0L,
+        val lastErrorSummary: String? = null,
+        val lastEventTitleOrType: String = "",
+    ) {
+        fun toDomain(): ChannelDeliveryDiagnostic = ChannelDeliveryDiagnostic(
+            lastSuccessAtEpochMillis = lastSuccessAtEpochMillis.coerceAtLeast(0L),
+            lastFailureAtEpochMillis = lastFailureAtEpochMillis.coerceAtLeast(0L),
+            lastErrorSummary = lastErrorSummary?.trim()?.takeIf { it.isNotEmpty() },
+            lastEventTitleOrType = lastEventTitleOrType.trim(),
+        )
+
+        companion object {
+            fun fromDomainOrNull(
+                diagnostic: ChannelDeliveryDiagnostic,
+                config: AlertForwardingConfig,
+            ): PersistedChannelDiagnosticDto? {
+                val safe = AlertErrorSanitizer.sanitizeDiagnostic(diagnostic, config = config)
+                if (!safe.hasAnyRecord && safe.lastErrorSummary.isNullOrBlank() && safe.lastEventTitleOrType.isBlank()) {
+                    return null
+                }
+                return PersistedChannelDiagnosticDto(
+                    lastSuccessAtEpochMillis = safe.lastSuccessAtEpochMillis,
+                    lastFailureAtEpochMillis = safe.lastFailureAtEpochMillis,
+                    lastErrorSummary = safe.lastErrorSummary,
+                    lastEventTitleOrType = safe.lastEventTitleOrType,
+                )
+            }
         }
     }
 
@@ -132,7 +246,15 @@ class AlertForwardingStore(
         // Legacy plaintext field retained solely for one-way transparent migration on read; always persisted empty.
         val webhookCustomHeaders: Map<String, String> = emptyMap(),
         val webhookCustomHeadersEncrypted: Map<String, String> = emptyMap(),
+        val telegramDiagnostic: PersistedChannelDiagnosticDto? = null,
+        val barkDiagnostic: PersistedChannelDiagnosticDto? = null,
+        val webhookDiagnostic: PersistedChannelDiagnosticDto? = null,
     ) {
+        fun toDiagnostics(): AlertForwardingDiagnostics = AlertForwardingDiagnostics(
+            telegram = telegramDiagnostic?.toDomain() ?: ChannelDeliveryDiagnostic(),
+            bark = barkDiagnostic?.toDomain() ?: ChannelDeliveryDiagnostic(),
+            webhook = webhookDiagnostic?.toDomain() ?: ChannelDeliveryDiagnostic(),
+        )
         fun toDomain(cipher: SettingsSecretCipher): AlertForwardingConfig {
             val decryptedCustomHeaders = buildMap<String, String> {
                 webhookCustomHeaders.forEach { (k, v) ->
@@ -202,6 +324,7 @@ class AlertForwardingStore(
         companion object {
             fun fromDomain(
                 config: AlertForwardingConfig,
+                diagnostics: AlertForwardingDiagnostics = AlertForwardingDiagnostics(),
                 cipher: SettingsSecretCipher,
             ): PersistedAlertForwardingDto {
                 val normalizedTelegramApiBaseUrl = config.telegram.apiBaseUrl
@@ -247,6 +370,18 @@ class AlertForwardingStore(
                             if (cleanKey.isEmpty() || v.isEmpty()) null else cleanKey to cipher.encrypt(v)
                         }
                         .toMap(),
+                    telegramDiagnostic = PersistedChannelDiagnosticDto.fromDomainOrNull(
+                        diagnostic = diagnostics.telegram,
+                        config = config,
+                    ),
+                    barkDiagnostic = PersistedChannelDiagnosticDto.fromDomainOrNull(
+                        diagnostic = diagnostics.bark,
+                        config = config,
+                    ),
+                    webhookDiagnostic = PersistedChannelDiagnosticDto.fromDomainOrNull(
+                        diagnostic = diagnostics.webhook,
+                        config = config,
+                    ),
                 )
             }
         }

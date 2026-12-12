@@ -1,9 +1,12 @@
 package com.nodeseek.app.data.alerts
 
 import com.nodeseek.app.data.local.SoftwareSettingsSecretCipher
+import com.nodeseek.app.domain.alerts.AlertErrorSanitizer
 import com.nodeseek.app.domain.alerts.AlertEventCategory
+import com.nodeseek.app.domain.alerts.AlertForwardingChannel
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
 import com.nodeseek.app.domain.alerts.BarkForwardConfig
+import com.nodeseek.app.domain.alerts.ChannelDeliveryDiagnostic
 import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.alerts.TelegramForwardConfig
 import com.nodeseek.app.domain.alerts.TelegramNotificationType
@@ -526,5 +529,253 @@ class AlertForwarderImplTest {
         assertTrue(offlineResults.single().success)
 
         assertEquals(listOf("/bot123456:CustomFilterToken/sendMessage", "/push"), paths)
+    }
+
+    @Test
+    fun `AlertForwarderImpl records diagnostics per channel, persists across restart, hides OTP codes, and clears alerts`() = runTest {
+        val storeFile = File(tempDir, "diag_persist.json")
+        val cipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey())
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val store = AlertForwardingStore(
+            storeFile = storeFile,
+            secretCipher = cipher,
+            ioDispatcher = dispatcher,
+        )
+
+        var tgShouldFail = true
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path?.contains("/sendMessage") == true -> if (tgShouldFail) {
+                    MockResponse().setResponseCode(502).setBody("""{"ok":false,"description":"Bad Gateway upstream"}""")
+                } else {
+                    MockResponse().setResponseCode(200).setBody("""{"ok":true,"result":{"message_id":99}}""")
+                }
+                request.path == "/push" -> MockResponse().setResponseCode(500).setBody("""{"code":500,"message":"bark outage"}""")
+                request.path == "/hook" -> MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        var fakeClock = 1_765_000_010_000L
+        val forwarder = AlertForwarderImpl(
+            store = store,
+            baseHttpClient = OkHttpClient(),
+            ioDispatcher = dispatcher,
+            clockMillis = { fakeClock },
+        )
+        val baseUrl = server.url("").toString().trimEnd('/')
+        forwarder.updateConfig {
+            AlertForwardingConfig(
+                enabled = true,
+                enabledEvents = AlertEventCategory.entries.toSet(),
+                telegram = TelegramForwardConfig(
+                    enabled = true,
+                    botToken = "123456:DiagTokenSecret",
+                    chatId = "10086",
+                    apiBaseUrl = baseUrl,
+                    useCustomNotificationTypes = true,
+                    selectedNotificationTypes = TelegramNotificationType.entries.toSet(),
+                ),
+                bark = BarkForwardConfig(
+                    enabled = true,
+                    serverUrl = baseUrl,
+                    deviceKey = "BarkDiagDeviceKey",
+                ),
+                webhook = WebhookForwardConfig(
+                    enabled = true,
+                    url = "$baseUrl/hook",
+                    secretValue = "WebhookDiagSecret",
+                ),
+            )
+        }
+
+        // Dispatch an OTP event -> Telegram fails, Bark fails, Webhook succeeds; OTP code must NEVER hit disk
+        val results = forwarder.forward(
+            ForwardableAlertEvent.SeekMailOtpFound(
+                code = "948271",
+                sender = "security@example.com",
+                subject = "Your login code 948271",
+            ),
+        )
+        assertEquals(3, results.size)
+
+        val diagAfterFail = forwarder.diagnosticsFlow.value
+        assertTrue(diagAfterFail.telegram.hasActiveFailure)
+        assertEquals(fakeClock, diagAfterFail.telegram.lastFailureAtEpochMillis)
+        assertEquals(0L, diagAfterFail.telegram.lastSuccessAtEpochMillis)
+        assertEquals("Bad Gateway upstream", diagAfterFail.telegram.lastErrorSummary)
+        assertEquals("Seek 邮箱验证码", diagAfterFail.telegram.lastEventTitleOrType)
+
+        assertTrue(diagAfterFail.bark.hasActiveFailure)
+        assertEquals("bark outage", diagAfterFail.bark.lastErrorSummary)
+
+        assertFalse(diagAfterFail.webhook.hasActiveFailure)
+        assertEquals(fakeClock, diagAfterFail.webhook.lastSuccessAtEpochMillis)
+        assertNull(diagAfterFail.webhook.lastErrorSummary)
+
+        val rawDisk = storeFile.readText(Charsets.UTF_8)
+        assertFalse("OTP code must never be persisted inside diagnostics", rawDisk.contains("948271"))
+
+        // Cold restart: reload from disk into a fresh AlertForwardingStore instance
+        val reloadedStore = AlertForwardingStore(
+            storeFile = storeFile,
+            secretCipher = cipher,
+            ioDispatcher = dispatcher,
+        )
+        val reloadedDiag = reloadedStore.ensureDiagnosticsLoaded()
+        assertTrue(reloadedDiag.telegram.hasActiveFailure)
+        assertEquals("Bad Gateway upstream", reloadedDiag.telegram.lastErrorSummary)
+        assertTrue(reloadedDiag.bark.hasActiveFailure)
+        assertEquals(fakeClock, reloadedDiag.webhook.lastSuccessAtEpochMillis)
+
+        // Telegram recovers via test notification at a later timestamp -> clears Telegram active failure
+        tgShouldFail = false
+        fakeClock += 60_000L
+        val retestRes = forwarder.sendTelegramTestNotification(sampleType = TelegramNotificationType.FORUM_REPLY)
+        assertTrue(retestRes.success)
+        val diagAfterRecover = forwarder.diagnosticsFlow.value
+        assertFalse(diagAfterRecover.telegram.hasActiveFailure)
+        assertEquals(fakeClock, diagAfterRecover.telegram.lastSuccessAtEpochMillis)
+        assertNull(diagAfterRecover.telegram.lastErrorSummary)
+        assertTrue(diagAfterRecover.telegram.lastEventTitleOrType.contains("帖子回复"))
+        assertTrue("Bark failure must remain until cleared or recovered", diagAfterRecover.bark.hasActiveFailure)
+
+        // Clear Bark alert -> active failure cleared while webhook success stays intact
+        forwarder.clearDeliveryDiagnostics(AlertForwardingChannel.BARK)
+        val diagAfterClear = forwarder.diagnosticsFlow.value
+        assertFalse(diagAfterClear.bark.hasActiveFailure)
+        assertEquals(0L, diagAfterClear.bark.lastFailureAtEpochMillis)
+        assertNull(diagAfterClear.bark.lastErrorSummary)
+        assertEquals(1_765_000_010_000L, diagAfterClear.webhook.lastSuccessAtEpochMillis)
+    }
+
+    @Test
+    fun `AlertForwarderImpl and AlertForwardingStore strictly redact Bot Token, Bark key, Webhook query secrets, and truncate errors`() = runTest {
+        val storeFile = File(tempDir, "diag_redact.json")
+        val cipher = SoftwareSettingsSecretCipher(SoftwareSettingsSecretCipher.randomKey())
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val store = AlertForwardingStore(
+            storeFile = storeFile,
+            secretCipher = cipher,
+            ioDispatcher = dispatcher,
+        )
+
+        val tgSecretHalf = "AAH_VerySecretBotPart99"
+        val tgToken = "888777666:$tgSecretHalf"
+        val barkKey = "SuperSecretBarkDeviceKey42"
+        val webhookQueryToken = "DingTalkAccessTokenSecret88"
+        val webhookSigSecret = "QuerySigSecret77"
+        val webhookPathToken = "DiscordSecretPathToken9988"
+        val webhookHmacSecret = "TopSecretWebhookHmac55"
+        val customBearerSecret = "CustomHeaderBearerToken66"
+        val baseUrl = server.url("").toString().trimEnd('/')
+        val webhookUrl = "$baseUrl/api/webhooks/12345/$webhookPathToken?access_token=$webhookQueryToken&sig=$webhookSigSecret"
+
+        val noisyPadding = "x".repeat(260)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path?.contains("/sendMessage") == true || request.path?.contains("/getMe") == true ->
+                    MockResponse().setResponseCode(500).setBody(
+                        "Proxy error for $baseUrl/bot$tgToken/sendMessage raw=$tgToken $noisyPadding",
+                    )
+                request.path == "/push" ->
+                    MockResponse().setResponseCode(500).setBody(
+                        """{"code":500,"message":"Failed https://api.day.app/$barkKey/title device_key=$barkKey"}""",
+                    )
+                request.path?.startsWith("/api/webhooks/") == true ->
+                    MockResponse().setResponseCode(500).setBody(
+                        "Failed $webhookUrl X-Anode-Secret: $webhookHmacSecret Authorization: Bearer $customBearerSecret",
+                    )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val forwarder = AlertForwarderImpl(
+            store = store,
+            baseHttpClient = OkHttpClient(),
+            ioDispatcher = dispatcher,
+            clockMillis = { 1_765_000_500_000L },
+        )
+        forwarder.updateConfig {
+            AlertForwardingConfig(
+                enabled = true,
+                enabledEvents = setOf(AlertEventCategory.PROBE_OFFLINE),
+                telegram = TelegramForwardConfig(
+                    enabled = true,
+                    botToken = tgToken,
+                    chatId = "-100123",
+                    apiBaseUrl = baseUrl,
+                ),
+                bark = BarkForwardConfig(
+                    enabled = true,
+                    serverUrl = baseUrl,
+                    deviceKey = barkKey,
+                ),
+                webhook = WebhookForwardConfig(
+                    enabled = true,
+                    url = webhookUrl,
+                    secretValue = webhookHmacSecret,
+                    customHeaders = mapOf("Authorization" to "Bearer $customBearerSecret"),
+                ),
+            )
+        }
+
+        val results = forwarder.forward(ForwardableAlertEvent.ProbeOffline("Panel", "HK-1", "p1:1"))
+        assertEquals(3, results.size)
+        assertTrue(results.all { !it.success })
+
+        val verifyFail = forwarder.verifyTelegramBot(botToken = tgToken, apiBaseUrl = baseUrl)
+        assertTrue(verifyFail.isFailure)
+
+        val sensitiveNeedles = listOf(
+            tgToken,
+            tgSecretHalf,
+            barkKey,
+            webhookQueryToken,
+            webhookSigSecret,
+            webhookPathToken,
+            webhookHmacSecret,
+            customBearerSecret,
+        )
+
+        val rawDiskJson = storeFile.readText(Charsets.UTF_8)
+        val diag = forwarder.diagnosticsFlow.value
+        val allSurfacedTexts = buildList {
+            add(rawDiskJson)
+            addAll(results.mapNotNull { it.errorMessage })
+            add(verifyFail.exceptionOrNull()?.message.orEmpty())
+            add(diag.telegram.lastErrorSummary.orEmpty())
+            add(diag.bark.lastErrorSummary.orEmpty())
+            add(diag.webhook.lastErrorSummary.orEmpty())
+        }
+
+        for (needle in sensitiveNeedles) {
+            for (text in allSurfacedTexts) {
+                assertFalse("Sensitive token '$needle' leaked in: $text", text.contains(needle))
+            }
+        }
+
+        assertTrue(
+            "Telegram error summary must be length-bounded, got ${diag.telegram.lastErrorSummary?.length}",
+            (diag.telegram.lastErrorSummary?.length ?: 0) <= AlertErrorSanitizer.MAX_ERROR_SUMMARY_LENGTH,
+        )
+        assertTrue(diag.telegram.lastErrorSummary.orEmpty().contains("***"))
+        assertTrue(diag.bark.lastErrorSummary.orEmpty().contains("***"))
+        assertTrue(diag.webhook.lastErrorSummary.orEmpty().contains("***"))
+
+        // Defense-in-depth: even if direct updateDiagnostics passes a raw secret, store scrubs before writing
+        store.updateDiagnostics {
+            it.withChannel(
+                AlertForwardingChannel.WEBHOOK,
+                ChannelDeliveryDiagnostic(
+                    lastFailureAtEpochMillis = 1_765_000_600_000L,
+                    lastErrorSummary = "POST https://hooks.other.example/hook?token=DirectQueryLeak99 failed",
+                    lastEventTitleOrType = "测试",
+                ),
+            )
+        }
+        val scrubbedDisk = storeFile.readText(Charsets.UTF_8)
+        assertFalse(scrubbedDisk.contains("DirectQueryLeak99"))
+        assertTrue(store.diagnosticsFlow.value.webhook.lastErrorSummary.orEmpty().contains("token=***"))
     }
 }
