@@ -283,6 +283,7 @@ class AppUpdateManagerImpl(
         }
 
         downloadJob = externalScope.launch {
+            val currentJob = coroutineContext[Job]
             try {
                 val apkFile = releaseClient.downloadApkAsset(
                     asset = asset,
@@ -377,7 +378,9 @@ class AppUpdateManagerImpl(
                     )
                 }
             } finally {
-                downloadJob = null
+                if (downloadJob === currentJob) {
+                    downloadJob = null
+                }
             }
         }
     }
@@ -449,6 +452,7 @@ class AppUpdateManagerImpl(
     private fun verifyAndLaunchInstallAsync(apkFile: File) {
         if (installJob?.isActive == true) return
         installJob = externalScope.launch(ioDispatcher) {
+            val currentJob = coroutineContext[Job]
             try {
                 val validationError = validateDownloadedApk(apkFile)
                 if (validationError != null) {
@@ -471,7 +475,9 @@ class AppUpdateManagerImpl(
                     }
                 }
             } finally {
-                installJob = null
+                if (installJob === currentJob) {
+                    installJob = null
+                }
             }
         }
     }

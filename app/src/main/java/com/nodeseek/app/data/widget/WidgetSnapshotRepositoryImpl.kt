@@ -50,7 +50,11 @@ class WidgetSnapshotRepositoryImpl(
     override suspend fun loadDailyPulseSnapshot(): DailyPulseWidgetSnapshot {
         val session = sessionRepository.sessionState.value
         val settings = settingsRepository.awaitLoadedSettings()
-        val checkInStatus = checkInRepository.checkInStatus.value
+        val todayIso = todayProvider().toString()
+        val checkInStatus = checkInRepository.resolvePersistedStatusForDate(
+            uid = session?.uid ?: 0L,
+            todayBeijingIso = todayIso,
+        )
 
         val radarSettings = try {
             radarRepository.pollingSettingsFlow.first()

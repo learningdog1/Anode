@@ -31,6 +31,7 @@ data class BackupRestoreJournalEntry(
     val strategy: RestoreStrategy,
     val preRestoreSnapshot: NodePulseBackupBundle,
     val preRestoreFullSnapshot: NodePulseFullBackupBundle? = null,
+    val blocklistTargetUid: Long? = null,
 ) {
     companion object {
         const val CURRENT_JOURNAL_VERSION: Int = 1
@@ -80,22 +81,37 @@ class FileBackupRestoreJournalStore(
             Files.deleteIfExists(journalFile.toPath())
             return@withContext null
         }
-        val decodedJson = if (journalCipher != null && journalCipher.isEncryptedEnvelope(raw)) {
-            journalCipher.decrypt(raw).trim()
+        val looksEncrypted = raw.startsWith(SettingsSecretCipher.PREFIX_AKS) ||
+            raw.startsWith(SettingsSecretCipher.PREFIX_SW) ||
+            (journalCipher != null && journalCipher.isEncryptedEnvelope(raw))
+        val decodedJson = if (looksEncrypted) {
+            val cipher = journalCipher
+                ?: throw IOException("未提交的加密恢复事务日志缺少解密器，已保留现场文件：${journalFile.name}")
+            val decrypted = try {
+                cipher.decrypt(raw).trim()
+            } catch (t: Throwable) {
+                throw IOException("解密未提交的恢复事务日志失败，已保留现场文件：${t.message.orEmpty()}", t)
+            }
+            if (decrypted.isEmpty()) {
+                throw IOException("无法解密未提交的恢复事务日志（解密结果为空），已保留现场文件以便重试：${journalFile.name}")
+            }
+            decrypted
         } else {
             raw
         }
-        if (decodedJson.isEmpty()) {
-            Files.deleteIfExists(journalFile.toPath())
-            return@withContext null
-        }
         try {
             BackupManagerImpl.backupJson.decodeFromString<BackupRestoreJournalEntry>(decodedJson)
-        } catch (_: SerializationException) {
-            // Quarantine/remove unreadable journal bytes that could not have come from a valid commit.
+        } catch (e: SerializationException) {
+            if (looksEncrypted) {
+                throw IOException("已解密的恢复事务日志格式异常，已保留现场文件：${e.message.orEmpty()}", e)
+            }
+            // Quarantine/remove unreadable plaintext journal bytes that could not have come from a valid commit.
             Files.deleteIfExists(journalFile.toPath())
             null
-        } catch (_: IllegalArgumentException) {
+        } catch (e: IllegalArgumentException) {
+            if (looksEncrypted) {
+                throw IOException("已解密的恢复事务日志参数异常，已保留现场文件：${e.message.orEmpty()}", e)
+            }
             Files.deleteIfExists(journalFile.toPath())
             null
         }

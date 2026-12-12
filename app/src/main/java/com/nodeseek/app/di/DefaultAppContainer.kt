@@ -33,6 +33,7 @@ import com.nodeseek.app.data.local.RadarPreferencesStore
 import com.nodeseek.app.data.local.SettingsRepositoryImpl
 import com.nodeseek.app.data.local.SettingsSecretCipherFactory
 import com.nodeseek.app.data.local.SharedPreferencesAwayDigestStore
+import com.nodeseek.app.data.local.SharedPreferencesCheckInStatusStore
 import com.nodeseek.app.data.mail.SeekMailApiClient
 import com.nodeseek.app.data.mail.SeekMailDiskCache
 import com.nodeseek.app.data.mail.SeekMailRepositoryImpl
@@ -143,10 +144,12 @@ import com.nodeseek.app.notifications.OtpWatchNotificationHelper
 import com.nodeseek.app.notifications.PulseNotificationDispatcher
 import com.nodeseek.app.widget.GlanceWidgetUpdater
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -167,7 +170,9 @@ class DefaultAppContainer(
 ) : AppContainer {
 
     private val appContext: Context = context.applicationContext ?: context
-    private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    override val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val startupRecoveryDone = CompletableDeferred<Unit>()
+    private val foregroundTransitionChannel = Channel<Boolean>(capacity = Channel.UNLIMITED)
 
     val database: NodePulseDatabase by lazy {
         NodePulseDatabase.getInstance(appContext)
@@ -283,6 +288,7 @@ class DefaultAppContainer(
                 applicationScope.launch {
                     runCatching { blockedUsersCache.clearForUid(uid) }
                     runCatching { awayDigestStore.clearForAccount(uid) }
+                    runCatching { checkInRepository.clearPersistedStatusForUid(uid) }
                 }
             }
             sessionRepo.onSignedOutCallback = {
@@ -328,6 +334,7 @@ class DefaultAppContainer(
             bookmarkAndHistoryRepository = bookmarkAndHistoryRepositoryImpl,
             backgroundScope = applicationScope,
             feedDiskCache = feedDiskCache,
+            blockedUsersCache = blockedUsersCache,
         )
     }
 
@@ -352,6 +359,7 @@ class DefaultAppContainer(
             onAccountRemoved = { removedUid ->
                 runCatching { blockedUsersCache.clearForUid(removedUid) }
                 runCatching { awayDigestStore.clearForAccount(removedUid) }
+                runCatching { checkInRepository.clearPersistedStatusForUid(removedUid) }
             },
         )
     }
@@ -369,6 +377,7 @@ class DefaultAppContainer(
         SharedPreferencesAwayDigestStore(
             context = appContext,
             accountUidProvider = { sessionRepositoryImpl.sessionState.value?.uid ?: 0L },
+            blockedUsersCache = blockedUsersCache,
         )
     }
 
@@ -381,6 +390,7 @@ class DefaultAppContainer(
             settingsRepository = settingsRepository,
             contentFilterRepository = contentFilterRepository,
             scope = applicationScope,
+            blockedUsersCache = blockedUsersCache,
         )
     }
 
@@ -388,10 +398,12 @@ class DefaultAppContainer(
         CheckInRepositoryImpl(
             apiClientProvider = { apiClient },
             sessionRepository = sessionRepositoryImpl,
+            statusStore = SharedPreferencesCheckInStatusStore(appContext),
+            backgroundScope = applicationScope,
         )
     }
 
-    private val blockedUsersCache: BlockedUsersCache by lazy {
+    override val blockedUsersCache: BlockedUsersCache by lazy {
         DataStoreBlockedUsersCache(
             context = appContext,
             accountUidProvider = { sessionRepositoryImpl.sessionState.value?.uid ?: 0L },
@@ -698,16 +710,21 @@ class DefaultAppContainer(
     }
 
     init {
-        BackupManagerImpl.scheduleStartupRecoveryIfPresent(
-            scope = applicationScope,
-            journalFile = File(
-                appContext.filesDir,
-                com.nodeseek.app.data.backup.FileBackupRestoreJournalStore.DEFAULT_JOURNAL_FILE_NAME,
-            ),
-            managerProvider = { backupManager },
-        )
         applicationScope.launch {
+            try {
+                if (backupRestoreJournalFile.isFile) {
+                    runCatching { backupManager.recoverPendingRestoreIfNeeded() }
+                }
+            } finally {
+                startupRecoveryDone.complete(Unit)
+            }
             runCatching { multiAccountManager.initializeAndSyncActiveAccount() }
+        }
+        applicationScope.launch {
+            startupRecoveryDone.await()
+            for (inForeground in foregroundTransitionChannel) {
+                runCatching { handleForegroundTransitionLocked(inForeground) }
+            }
         }
     }
 
@@ -986,6 +1003,7 @@ class DefaultAppContainer(
         isForegroundProvider: () -> Boolean,
     ) {
         applicationScope.launch {
+            startupRecoveryDone.await()
             runCatching { notificationDispatcher.ensureChannels() }
             runCatching { otpWatchNotificationHelper.ensureChannel() }
             runCatching { alertForwardingStore.ensureLoaded() }
@@ -1030,37 +1048,39 @@ class DefaultAppContainer(
     }
 
     fun dispatchForegroundTransitionAsync(inForeground: Boolean) {
-        applicationScope.launch {
-            if (inForeground) {
-                onAppEnteredForeground()
-                radarMonitorController.onForegroundChanged(true)
-                restockMonitorController.onForegroundChanged(true)
-                applicationScope.launch {
-                    runCatching { remoteRestockCoordinator.onAppLaunchOrForegroundCheck(force = false) }
-                }
-                overseasPromoMonitorController.onForegroundChanged(true)
-                activityMonitorController.onForegroundChanged(true)
-            } else {
-                radarMonitorController.onForegroundChanged(false)
-                onAppEnteredBackground()
-                restockMonitorController.onForegroundChanged(false)
-                overseasPromoMonitorController.onForegroundChanged(false)
-                runCatching { tgCloudSettingsStore.ensureLoaded() }
-                runCatching { alertForwardingStore.ensureLoaded() }
-                runCatching { overseasPromoPreferencesStore.ensureLoaded() }
-                overseasPromoWorkScheduler.onAppEnteredBackground(
-                    tgCloudCoordinatorImpl.effectiveOverseasPromoSettingsForWorkManager(
-                        overseasPromoMonitorController.settingsFlow.value,
-                    ),
-                )
-                activityMonitorController.onForegroundChanged(false)
-                runCatching { activityPreferencesStore.ensureLoaded() }
-                activityWorkScheduler.onAppEnteredBackground(
-                    tgCloudCoordinatorImpl.effectiveActivitySettingsForWorkManager(
-                        activityMonitorController.settingsFlow.value,
-                    ),
-                )
+        foregroundTransitionChannel.trySend(inForeground)
+    }
+
+    private suspend fun handleForegroundTransitionLocked(inForeground: Boolean) {
+        if (inForeground) {
+            onAppEnteredForeground()
+            radarMonitorController.onForegroundChanged(true)
+            restockMonitorController.onForegroundChanged(true)
+            applicationScope.launch {
+                runCatching { remoteRestockCoordinator.onAppLaunchOrForegroundCheck(force = false) }
             }
+            overseasPromoMonitorController.onForegroundChanged(true)
+            activityMonitorController.onForegroundChanged(true)
+        } else {
+            radarMonitorController.onForegroundChanged(false)
+            onAppEnteredBackground()
+            restockMonitorController.onForegroundChanged(false)
+            overseasPromoMonitorController.onForegroundChanged(false)
+            runCatching { tgCloudSettingsStore.ensureLoaded() }
+            runCatching { alertForwardingStore.ensureLoaded() }
+            runCatching { overseasPromoPreferencesStore.ensureLoaded() }
+            overseasPromoWorkScheduler.onAppEnteredBackground(
+                tgCloudCoordinatorImpl.effectiveOverseasPromoSettingsForWorkManager(
+                    overseasPromoMonitorController.settingsFlow.value,
+                ),
+            )
+            activityMonitorController.onForegroundChanged(false)
+            runCatching { activityPreferencesStore.ensureLoaded() }
+            activityWorkScheduler.onAppEnteredBackground(
+                tgCloudCoordinatorImpl.effectiveActivitySettingsForWorkManager(
+                    activityMonitorController.settingsFlow.value,
+                ),
+            )
         }
     }
 

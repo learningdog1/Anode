@@ -1,5 +1,7 @@
 package com.nodeseek.app.data.repository
 
+import com.nodeseek.app.data.local.CheckInStatusStore
+import com.nodeseek.app.data.local.PersistedCheckInRecord
 import com.nodeseek.app.data.network.AttendanceBoardResponseDto
 import com.nodeseek.app.data.network.NodeSeekApiClient
 import com.nodeseek.app.data.network.NodeSeekApiException
@@ -7,8 +9,9 @@ import com.nodeseek.app.domain.model.CheckInMember
 import com.nodeseek.app.domain.model.CheckInStatus
 import com.nodeseek.app.domain.model.DailyQuotaProgress
 import com.nodeseek.app.domain.repository.CheckInRepository
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +28,8 @@ class CheckInRepositoryImpl(
     private val apiClientProvider: () -> NodeSeekApiClient,
     private val sessionRepository: SessionRepositoryImpl,
     private val clockMillis: () -> Long = System::currentTimeMillis,
+    private val statusStore: CheckInStatusStore? = null,
+    private val backgroundScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) : CheckInRepository {
 
     private data class CachedPageOne(
@@ -37,7 +42,7 @@ class CheckInRepositoryImpl(
     private data class InFlightPageOne(
         val uid: Long,
         val generation: Long,
-        val deferred: CompletableDeferred<Result<CheckInStatus>>,
+        val execution: SingleFlightExecution<CheckInStatus>,
     )
 
     private val checkInMutex = Mutex()
@@ -55,6 +60,81 @@ class CheckInRepositoryImpl(
             cachedPageOne = null
             inFlightPageOne = null
             _checkInStatus.value = null
+        }
+    }
+
+    override fun clearPersistedStatusForUid(uid: Long) {
+        if (uid <= 0L) return
+        statusStore?.clearForUid(uid)
+        synchronized(cacheLock) {
+            if (cachedPageOne?.uid == uid) {
+                cachedPageOne = null
+                _checkInStatus.value = null
+            }
+        }
+    }
+
+    override fun resolvePersistedStatusForDate(uid: Long, todayBeijingIso: String): CheckInStatus? {
+        if (uid <= 0L || todayBeijingIso.isBlank()) return null
+        val inMemory = synchronized(cacheLock) {
+            val cached = cachedPageOne
+            if (cached != null && cached.uid == uid) {
+                if (cached.beijingDate.toString() == todayBeijingIso) {
+                    cached.status
+                } else {
+                    // Beijing midnight rolled over: evict stale yesterday snapshot immediately.
+                    cachedPageOne = null
+                    if ((sessionRepository.sessionState.value?.uid ?: 0L) == uid) {
+                        _checkInStatus.value = null
+                    }
+                    null
+                }
+            } else {
+                null
+            }
+        }
+        if (inMemory != null) return inMemory
+
+        val persisted = statusStore?.readForUid(uid) ?: return null
+        if (persisted.beijingDateIso == todayBeijingIso) {
+            val restored = CheckInStatus(
+                hasCheckedInToday = true,
+                todayGain = persisted.gain,
+                todayOrder = persisted.order,
+            )
+            synchronized(cacheLock) {
+                if ((sessionRepository.sessionState.value?.uid ?: 0L) == uid && _checkInStatus.value == null) {
+                    _checkInStatus.value = restored
+                }
+            }
+            return restored
+        }
+
+        // Persisted snapshot belongs to an earlier Beijing date -> clear so widget resets to pending.
+        statusStore.clearForUid(uid)
+        synchronized(cacheLock) {
+            if ((sessionRepository.sessionState.value?.uid ?: 0L) == uid) {
+                cachedPageOne = null
+                _checkInStatus.value = null
+            }
+        }
+        return null
+    }
+
+    private fun persistCheckInOutcome(uid: Long, beijingDate: LocalDate, status: CheckInStatus) {
+        val store = statusStore ?: return
+        if (uid <= 0L) return
+        if (status.hasCheckedInToday) {
+            store.write(
+                PersistedCheckInRecord(
+                    uid = uid,
+                    beijingDateIso = beijingDate.toString(),
+                    gain = status.todayGain,
+                    order = status.todayOrder,
+                ),
+            )
+        } else {
+            store.clearForUid(uid)
         }
     }
 
@@ -81,10 +161,7 @@ class CheckInRepositoryImpl(
             }
         }
 
-        val myInFlight: InFlightPageOne
-        val isOwner: Boolean
-        val startGeneration: Long
-        synchronized(cacheLock) {
+        val execution: SingleFlightExecution<CheckInStatus> = synchronized(cacheLock) {
             val existingCache = cachedPageOne
             if (existingCache != null &&
                 (existingCache.uid != uid || existingCache.beijingDate != todayBeijing)
@@ -96,7 +173,7 @@ class CheckInRepositoryImpl(
                 _checkInStatus.value = null
             }
             val validCache = cachedPageOne
-            startGeneration = cacheGeneration
+            val startGeneration = cacheGeneration
 
             if (!forceRefresh &&
                 validCache != null &&
@@ -113,70 +190,68 @@ class CheckInRepositoryImpl(
             val existingInFlight = inFlightPageOne
             if (existingInFlight != null &&
                 existingInFlight.uid == uid &&
-                existingInFlight.generation == startGeneration
+                existingInFlight.generation == startGeneration &&
+                existingInFlight.execution.tryAddWaiter()
             ) {
-                myInFlight = existingInFlight
-                isOwner = false
+                existingInFlight.execution
             } else {
-                myInFlight = InFlightPageOne(
-                    uid = uid,
-                    generation = startGeneration,
-                    deferred = CompletableDeferred(),
-                )
-                inFlightPageOne = myInFlight
-                isOwner = true
-            }
-        }
-
-        if (!isOwner) {
-            return myInFlight.deferred.await()
-        }
-
-        return try {
-            val result = runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
-                val board = apiClientProvider().getAttendanceBoard(1)
-                val fetchedAt = clockMillis()
-                val liveUid = sessionRepository.sessionState.value?.uid ?: 0L
-                val parseUid = if (uid > 0L) uid else liveUid
-                val resolvedDate = currentBeijingDate(fetchedAt)
-                board.toDomainStatus(
-                    page = 1,
-                    currentUid = parseUid,
-                    todayBeijing = resolvedDate,
-                    actionMessage = null,
-                ).also { status ->
-                    synchronized(cacheLock) {
-                        val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
-                        val sessionStillMatches = cacheGeneration == startGeneration &&
-                            currentLiveUid == parseUid &&
-                            (uid <= 0L || currentLiveUid == uid)
-                        if (sessionStillMatches) {
-                            cachedPageOne = CachedPageOne(
-                                uid = currentLiveUid,
-                                beijingDate = resolvedDate,
-                                fetchedAtMillis = fetchedAt,
-                                status = status,
-                            )
-                            _checkInStatus.value = if (currentLiveUid > 0L) status else null
+                lateinit var entry: InFlightPageOne
+                val created = SingleFlightExecution(
+                    scope = backgroundScope,
+                    onFinished = {
+                        synchronized(cacheLock) {
+                            if (inFlightPageOne === entry) {
+                                inFlightPageOne = null
+                            }
+                        }
+                    },
+                ) {
+                    runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
+                        val board = apiClientProvider().getAttendanceBoard(1)
+                        val fetchedAt = clockMillis()
+                        val liveUid = sessionRepository.sessionState.value?.uid ?: 0L
+                        val parseUid = if (uid > 0L) uid else liveUid
+                        val resolvedDate = currentBeijingDate(fetchedAt)
+                        board.toDomainStatus(
+                            page = 1,
+                            currentUid = parseUid,
+                            todayBeijing = resolvedDate,
+                            actionMessage = null,
+                        ).also { status ->
+                            var persistedUid: Long? = null
+                            synchronized(cacheLock) {
+                                val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
+                                val sessionStillMatches = cacheGeneration == startGeneration &&
+                                    currentLiveUid == parseUid &&
+                                    (uid <= 0L || currentLiveUid == uid)
+                                if (sessionStillMatches) {
+                                    cachedPageOne = CachedPageOne(
+                                        uid = currentLiveUid,
+                                        beijingDate = resolvedDate,
+                                        fetchedAtMillis = fetchedAt,
+                                        status = status,
+                                    )
+                                    _checkInStatus.value = if (currentLiveUid > 0L) status else null
+                                    if (currentLiveUid > 0L) {
+                                        persistedUid = currentLiveUid
+                                    }
+                                }
+                            }
+                            persistedUid?.let { persistCheckInOutcome(it, resolvedDate, status) }
                         }
                     }
                 }
-            }
-            myInFlight.deferred.complete(result)
-            result
-        } catch (c: CancellationException) {
-            myInFlight.deferred.cancel(c)
-            throw c
-        } catch (t: Throwable) {
-            myInFlight.deferred.completeExceptionally(t)
-            throw t
-        } finally {
-            synchronized(cacheLock) {
-                if (inFlightPageOne === myInFlight) {
-                    inFlightPageOne = null
-                }
+                entry = InFlightPageOne(
+                    uid = uid,
+                    generation = startGeneration,
+                    execution = created,
+                )
+                inFlightPageOne = entry
+                created
             }
         }
+
+        return execution.awaitResult()
     }
 
     override suspend fun checkIn(randomReward: Boolean): Result<CheckInStatus> =
@@ -225,6 +300,7 @@ class CheckInRepositoryImpl(
                                 message = actionMsg?.takeIf { it.isNotBlank() } ?: "今日已完成签到",
                             )
                         }
+                        var persistedUid: Long? = null
                         synchronized(cacheLock) {
                             val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
                             val sessionStillMatches = cacheGeneration == startGeneration &&
@@ -237,8 +313,12 @@ class CheckInRepositoryImpl(
                                     status = syncedStatus,
                                 )
                                 _checkInStatus.value = syncedStatus
+                                if (currentLiveUid > 0L) {
+                                    persistedUid = currentLiveUid
+                                }
                             }
                         }
+                        persistedUid?.let { persistCheckInOutcome(it, resolvedDate, syncedStatus) }
                         return@runDomainCatching syncedStatus
                     }
                     throw apiErr
@@ -285,6 +365,7 @@ class CheckInRepositoryImpl(
                         message = actionResp.message,
                     )
                 }
+                var persistedUid: Long? = null
                 synchronized(cacheLock) {
                     val currentLiveUid = sessionRepository.sessionState.value?.uid ?: 0L
                     val sessionStillMatches = cacheGeneration == startGeneration &&
@@ -297,8 +378,12 @@ class CheckInRepositoryImpl(
                             status = resultStatus,
                         )
                         _checkInStatus.value = resultStatus
+                        if (currentLiveUid > 0L) {
+                            persistedUid = currentLiveUid
+                        }
                     }
                 }
+                persistedUid?.let { persistCheckInOutcome(it, resolvedDate, resultStatus) }
                 resultStatus
             }
         }

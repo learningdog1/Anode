@@ -10,6 +10,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.Jsoup
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -62,7 +63,22 @@ class WebViewCookieBridge internal constructor(
 
     private val inMemoryCookiesLock = Any()
     private val inMemoryCookies = ArrayList<Cookie>()
+    private val cookieMutationLock = Any()
+    private val cookieEpoch = AtomicLong(0L)
+    private val requestCookieEpoch = ThreadLocal<Long?>()
     private val cachedSystemCookieManager = AtomicReference<CookieManager?>(null)
+
+    internal fun currentCookieEpoch(): Long = cookieEpoch.get()
+
+    internal fun beginRequestCookieEpoch(): Long {
+        val epoch = cookieEpoch.get()
+        requestCookieEpoch.set(epoch)
+        return epoch
+    }
+
+    internal fun endRequestCookieEpoch() {
+        requestCookieEpoch.remove()
+    }
 
     /**
      * Resolves `CookieManager.getInstance()` lock-free so an IO thread triggering first-time
@@ -83,22 +99,37 @@ class WebViewCookieBridge internal constructor(
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         val replayable = cookies.filterNot { isUnreplayableCookie(it.name) }
         if (replayable.isEmpty()) return
+        val expectedEpoch = requestCookieEpoch.get()
         val manager = resolveSystemCookieManager()
-        if (manager != null) {
-            val urlString = url.toString()
-            var wroteToSystem = false
-            for (cookie in replayable) {
-                runCatching {
-                    manager.setCookie(urlString, cookie.toString())
-                    wroteToSystem = true
-                }
-            }
-            if (wroteToSystem) {
-                flush()
+        val wroteToSystem = synchronized(cookieMutationLock) {
+            if (expectedEpoch != null && expectedEpoch != cookieEpoch.get()) {
+                // Account session cookies switched/cleared while this request was in flight;
+                // drop stale Set-Cookie headers so old-account tokens never overwrite the new slot.
                 return
             }
+            if (manager != null) {
+                val urlString = url.toString()
+                var wrote = false
+                for (cookie in replayable) {
+                    runCatching {
+                        manager.setCookie(urlString, cookie.toString())
+                        wrote = true
+                    }
+                }
+                if (wrote) {
+                    true
+                } else {
+                    saveInMemory(replayable)
+                    false
+                }
+            } else {
+                saveInMemory(replayable)
+                false
+            }
         }
-        saveInMemory(replayable)
+        if (wroteToSystem) {
+            flush()
+        }
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
@@ -230,60 +261,61 @@ class WebViewCookieBridge internal constructor(
                 !hasUnsafeCookieChars(trimmedName) &&
                 !hasUnsafeCookieChars(trimmedValue)
         }
-        if (validRecords.isEmpty()) {
-            flush()
-            return
-        }
-
         val manager = resolveSystemCookieManager()
-        if (manager != null) {
-            var wroteToSystem = false
-            for (record in validRecords) {
+        synchronized(cookieMutationLock) {
+            cookieEpoch.incrementAndGet()
+            if (validRecords.isEmpty()) {
+                return@synchronized
+            }
+
+            if (manager != null) {
+                var wroteToSystem = false
+                for (record in validRecords) {
+                    val name = record.name.trim()
+                    val value = record.value.trim()
+                    val (targetUrl, header) = when (record.scope) {
+                        CookieHostScope.SHARED_DOT_DOMAIN ->
+                            NodeSeekUrlNormalizer.ORIGIN to
+                                "$name=$value; Domain=.${NodeSeekUrlNormalizer.BARE_HOST}; Max-Age=$RESTORED_COOKIE_MAX_AGE_SECONDS; Path=/; Secure"
+                        CookieHostScope.WWW_ONLY ->
+                            NodeSeekUrlNormalizer.ORIGIN to
+                                "$name=$value; Max-Age=$RESTORED_COOKIE_MAX_AGE_SECONDS; Path=/; Secure"
+                        CookieHostScope.BARE_ONLY ->
+                            "https://${NodeSeekUrlNormalizer.BARE_HOST}" to
+                                "$name=$value; Max-Age=$RESTORED_COOKIE_MAX_AGE_SECONDS; Path=/; Secure"
+                    }
+                    runCatching {
+                        manager.setCookie(targetUrl, header)
+                        wroteToSystem = true
+                    }
+                }
+                if (wroteToSystem) {
+                    return@synchronized
+                }
+            }
+
+            val expiresAt = System.currentTimeMillis() + RESTORED_COOKIE_MAX_AGE_SECONDS * 1000L
+            val okCookies = validRecords.mapNotNull { record ->
                 val name = record.name.trim()
                 val value = record.value.trim()
-                val (targetUrl, header) = when (record.scope) {
-                    CookieHostScope.SHARED_DOT_DOMAIN ->
-                        NodeSeekUrlNormalizer.ORIGIN to
-                            "$name=$value; Domain=.${NodeSeekUrlNormalizer.BARE_HOST}; Max-Age=$RESTORED_COOKIE_MAX_AGE_SECONDS; Path=/; Secure"
-                    CookieHostScope.WWW_ONLY ->
-                        NodeSeekUrlNormalizer.ORIGIN to
-                            "$name=$value; Max-Age=$RESTORED_COOKIE_MAX_AGE_SECONDS; Path=/; Secure"
-                    CookieHostScope.BARE_ONLY ->
-                        "https://${NodeSeekUrlNormalizer.BARE_HOST}" to
-                            "$name=$value; Max-Age=$RESTORED_COOKIE_MAX_AGE_SECONDS; Path=/; Secure"
-                }
                 runCatching {
-                    manager.setCookie(targetUrl, header)
-                    wroteToSystem = true
-                }
+                    val builder = Cookie.Builder()
+                        .name(name)
+                        .value(value)
+                        .path("/")
+                        .secure()
+                        .expiresAt(expiresAt)
+                    when (record.scope) {
+                        CookieHostScope.SHARED_DOT_DOMAIN -> builder.domain(NodeSeekUrlNormalizer.BARE_HOST)
+                        CookieHostScope.WWW_ONLY -> builder.hostOnlyDomain(NodeSeekUrlNormalizer.CANONICAL_HOST)
+                        CookieHostScope.BARE_ONLY -> builder.hostOnlyDomain(NodeSeekUrlNormalizer.BARE_HOST)
+                    }
+                    builder.build()
+                }.getOrNull()
             }
-            if (wroteToSystem) {
-                flush()
-                return
+            if (okCookies.isNotEmpty()) {
+                saveInMemory(okCookies)
             }
-        }
-
-        val expiresAt = System.currentTimeMillis() + RESTORED_COOKIE_MAX_AGE_SECONDS * 1000L
-        val okCookies = validRecords.mapNotNull { record ->
-            val name = record.name.trim()
-            val value = record.value.trim()
-            runCatching {
-                val builder = Cookie.Builder()
-                    .name(name)
-                    .value(value)
-                    .path("/")
-                    .secure()
-                    .expiresAt(expiresAt)
-                when (record.scope) {
-                    CookieHostScope.SHARED_DOT_DOMAIN -> builder.domain(NodeSeekUrlNormalizer.BARE_HOST)
-                    CookieHostScope.WWW_ONLY -> builder.hostOnlyDomain(NodeSeekUrlNormalizer.CANONICAL_HOST)
-                    CookieHostScope.BARE_ONLY -> builder.hostOnlyDomain(NodeSeekUrlNormalizer.BARE_HOST)
-                }
-                builder.build()
-            }.getOrNull()
-        }
-        if (okCookies.isNotEmpty()) {
-            saveInMemory(okCookies)
         }
         flush()
     }
@@ -354,39 +386,47 @@ class WebViewCookieBridge internal constructor(
      * unless [includeClearance] is `true` so guest browsing avoids an immediate challenge loop.
      */
     override fun clearSessionCookies(includeClearance: Boolean) {
-        synchronized(inMemoryCookiesLock) {
-            inMemoryCookies.removeIf { cookie ->
-                includeClearance || !isCloudflarePreservedCookie(cookie.name)
-            }
-        }
-        val manager = resolveSystemCookieManager() ?: return
-        val targetUrls = listOf(
-            NodeSeekUrlNormalizer.ORIGIN.toHttpUrl(),
-            "https://${NodeSeekUrlNormalizer.BARE_HOST}/".toHttpUrl(),
-        )
-        val cookieNamesToClear = LinkedHashSet<String>()
-        for (target in targetUrls) {
-            for (cookie in loadForRequest(target)) {
-                if (includeClearance || !isCloudflarePreservedCookie(cookie.name)) {
-                    cookieNamesToClear.add(cookie.name)
+        val manager = resolveSystemCookieManager()
+        synchronized(cookieMutationLock) {
+            cookieEpoch.incrementAndGet()
+            synchronized(inMemoryCookiesLock) {
+                inMemoryCookies.removeIf { cookie ->
+                    includeClearance || !isCloudflarePreservedCookie(cookie.name)
                 }
             }
-        }
-        for (name in cookieNamesToClear) {
-            expireCookieAcrossNodeSeekHosts(manager, name)
+            if (manager == null) return
+            val targetUrls = listOf(
+                NodeSeekUrlNormalizer.ORIGIN.toHttpUrl(),
+                "https://${NodeSeekUrlNormalizer.BARE_HOST}/".toHttpUrl(),
+            )
+            val cookieNamesToClear = LinkedHashSet<String>()
+            for (target in targetUrls) {
+                for (cookie in loadForRequest(target)) {
+                    if (includeClearance || !isCloudflarePreservedCookie(cookie.name)) {
+                        cookieNamesToClear.add(cookie.name)
+                    }
+                }
+            }
+            for (name in cookieNamesToClear) {
+                expireCookieAcrossNodeSeekHosts(manager, name)
+            }
         }
         flush()
     }
 
     fun clearAllCookies() {
-        synchronized(inMemoryCookiesLock) {
-            inMemoryCookies.clear()
+        val manager = resolveSystemCookieManager()
+        synchronized(cookieMutationLock) {
+            cookieEpoch.incrementAndGet()
+            synchronized(inMemoryCookiesLock) {
+                inMemoryCookies.clear()
+            }
+            if (manager == null) return
+            runCatching {
+                manager.removeAllCookies(null)
+            }
         }
-        val manager = resolveSystemCookieManager() ?: return
-        runCatching {
-            manager.removeAllCookies(null)
-            manager.flush()
-        }
+        runCatching { manager?.flush() }
     }
 
     private fun expireCookieAcrossNodeSeekHosts(manager: CookieManager, name: String) {
@@ -537,10 +577,14 @@ object CloudflareChallengeDetector {
         }
 
         if (requireTempScript && statusCode in 200..299) {
-            val tempScript = doc.selectFirst("script#temp-script[type=application/json]")?.data()?.trim()
+            val tempScript = (
+                doc.selectFirst("script#temp-script[type=application/json]")
+                    ?: doc.selectFirst("script#temp-script")
+                )?.data()?.trim()
             if (tempScript.isNullOrEmpty()) {
-                if (checkingPostAccess && isForumPage) {
-                    // Legitimate forum error/access-restricted page; let NodeSeekHtmlParser inspect `#nsk-body-left`.
+                if (isForumPage && !looksLikeChallengeHtml(htmlBody)) {
+                    // Legitimate forum page (access-restricted post or non-post page missing temp-script);
+                    // let downstream parsers inspect `#nsk-body` instead of triggering an infinite CF loop.
                     return
                 }
                 throw CloudflareChallengeException(statusCode = statusCode, url = url)

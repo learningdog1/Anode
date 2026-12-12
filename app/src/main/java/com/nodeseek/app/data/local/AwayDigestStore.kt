@@ -51,28 +51,20 @@ interface AwayDigestStore {
 class SharedPreferencesAwayDigestStore(
     private val prefs: SharedPreferences,
     private val accountUidProvider: () -> Long = { 0L },
-    private val appContext: Context? = null,
+    private val blockedUsersCache: BlockedUsersCache? = null,
 ) : AwayDigestStore {
 
     constructor(
         context: Context,
         accountUidProvider: () -> Long = { 0L },
+        blockedUsersCache: BlockedUsersCache? = null,
     ) : this(
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
         accountUidProvider = accountUidProvider,
-        appContext = context.applicationContext,
+        blockedUsersCache = blockedUsersCache,
     )
 
-    private val sharedBlockedUsersCache: BlockedUsersCache? by lazy {
-        appContext?.let { ctx ->
-            DataStoreBlockedUsersCache(
-                context = ctx,
-                accountUidProvider = accountUidProvider,
-            )
-        }
-    }
-
-    override fun defaultBlockedUsersCache(): BlockedUsersCache? = sharedBlockedUsersCache
+    override fun defaultBlockedUsersCache(): BlockedUsersCache? = blockedUsersCache
 
     private val lock = Any()
     private val json = Json {

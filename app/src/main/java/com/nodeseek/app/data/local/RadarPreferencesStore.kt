@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.IOException
@@ -23,6 +24,20 @@ val Context.nodePulseRadarDataStore: DataStore<Preferences> by preferencesDataSt
     name = "nodepulse_radar_prefs",
 )
 
+@Serializable
+data class AccountInboxWatermarks(
+    val lastNotifiedReplyId: Long = -1L,
+    val lastNotifiedMentionId: Long = -1L,
+    val dmInitialized: Boolean = false,
+    val lastNotifiedDmMap: Map<Long, Long> = emptyMap(),
+) {
+    fun isBlankBaseline(): Boolean =
+        lastNotifiedReplyId < 0L &&
+            lastNotifiedMentionId < 0L &&
+            !dmInitialized &&
+            lastNotifiedDmMap.isEmpty()
+}
+
 data class RadarWatermarks(
     val lastSeenMaxTopicId: Long = 0L,
     val inboxAccountUid: Long = 0L,
@@ -30,8 +45,88 @@ data class RadarWatermarks(
     val lastNotifiedMentionId: Long = -1L,
     val dmInitialized: Boolean = false,
     val lastNotifiedDmMap: Map<Long, Long> = emptyMap(),
+    val perUid: Map<Long, AccountInboxWatermarks> = emptyMap(),
 ) {
+    fun activeInboxSnapshot(): AccountInboxWatermarks = AccountInboxWatermarks(
+        lastNotifiedReplyId = lastNotifiedReplyId,
+        lastNotifiedMentionId = lastNotifiedMentionId,
+        dmInitialized = dmInitialized,
+        lastNotifiedDmMap = lastNotifiedDmMap,
+    )
+
+    fun inboxSnapshotForUid(uid: Long): AccountInboxWatermarks? {
+        if (uid <= 0L) return null
+        if (inboxAccountUid == uid) {
+            return activeInboxSnapshot()
+        }
+        return perUid[uid]
+    }
+
+    /**
+     * Switches the active top-level inbox watermark slot to [targetUid], saving the previously
+     * active account's snapshot into [perUid] and restoring [targetUid]'s historical snapshot
+     * if present (instead of wiping watermarks back to zero on every account switch).
+     */
+    fun switchToAccount(
+        targetUid: Long,
+        maxAccounts: Int = MAX_PER_UID_ACCOUNTS,
+    ): RadarWatermarks {
+        val cleanTarget = targetUid.coerceAtLeast(0L)
+        val updatedPerUid = LinkedHashMap<Long, AccountInboxWatermarks>(perUid.size + 2)
+        updatedPerUid.putAll(perUid)
+        if (inboxAccountUid > 0L) {
+            updatedPerUid.remove(inboxAccountUid)
+            updatedPerUid[inboxAccountUid] = activeInboxSnapshot()
+        }
+        if (cleanTarget <= 0L) {
+            return copy(
+                inboxAccountUid = 0L,
+                lastNotifiedReplyId = -1L,
+                lastNotifiedMentionId = -1L,
+                dmInitialized = false,
+                lastNotifiedDmMap = emptyMap(),
+                perUid = trimPerUidMap(updatedPerUid, maxAccounts, protectedUid = 0L),
+            )
+        }
+        if (inboxAccountUid == cleanTarget) {
+            return copy(
+                perUid = trimPerUidMap(updatedPerUid, maxAccounts, protectedUid = cleanTarget),
+            )
+        }
+        val restored = updatedPerUid.remove(cleanTarget) ?: AccountInboxWatermarks()
+        updatedPerUid[cleanTarget] = restored
+        return copy(
+            inboxAccountUid = cleanTarget,
+            lastNotifiedReplyId = restored.lastNotifiedReplyId,
+            lastNotifiedMentionId = restored.lastNotifiedMentionId,
+            dmInitialized = restored.dmInitialized,
+            lastNotifiedDmMap = restored.lastNotifiedDmMap,
+            perUid = trimPerUidMap(updatedPerUid, maxAccounts, protectedUid = cleanTarget),
+        )
+    }
+
     companion object {
+        const val MAX_PER_UID_ACCOUNTS = 8
+
+        internal fun trimPerUidMap(
+            map: Map<Long, AccountInboxWatermarks>,
+            maxAccounts: Int = MAX_PER_UID_ACCOUNTS,
+            protectedUid: Long = 0L,
+        ): Map<Long, AccountInboxWatermarks> {
+            val result = LinkedHashMap<Long, AccountInboxWatermarks>()
+            for ((uid, snap) in map) {
+                if (uid > 0L) {
+                    result[uid] = snap
+                }
+            }
+            val limit = maxAccounts.coerceAtLeast(1)
+            while (result.size > limit) {
+                val evictKey = result.keys.firstOrNull { it != protectedUid } ?: break
+                result.remove(evictKey)
+            }
+            return result
+        }
+
         fun buildDmSignature(updatedAtIso: String, previewText: String): String {
             val cleanTime = updatedAtIso.trim()
             val cleanBody = previewText.trim()
@@ -108,27 +203,100 @@ class RadarPreferencesStore(
         dataStore.edit { prefs ->
             val current = prefs.toWatermarks()
             val next = transform(current)
-            val trimmedDmMap = if (next.lastNotifiedDmMap.size > MAX_TRACKED_DM_PEERS) {
-                next.lastNotifiedDmMap.entries
-                    .sortedWith(
-                        compareByDescending<Map.Entry<Long, Long>> { it.value > 0L }
-                            .thenByDescending { if (it.value > 0L) it.value else 0L },
-                    )
-                    .take(MAX_TRACKED_DM_PEERS)
-                    .associate { it.key to it.value }
-            } else {
-                next.lastNotifiedDmMap
-            }
-            val finalState = next.copy(lastNotifiedDmMap = trimmedDmMap)
+            val finalState = normalizeUpdatedWatermarks(previous = current, next = next)
             prefs[Keys.LAST_SEEN_MAX_TOPIC_ID] = finalState.lastSeenMaxTopicId
             prefs[Keys.INBOX_ACCOUNT_UID] = finalState.inboxAccountUid
             prefs[Keys.LAST_NOTIFIED_REPLY_ID] = finalState.lastNotifiedReplyId
             prefs[Keys.LAST_NOTIFIED_MENTION_ID] = finalState.lastNotifiedMentionId
             prefs[Keys.DM_INITIALIZED] = finalState.dmInitialized
             prefs[Keys.LAST_NOTIFIED_DM_MAP_JSON] = encodeDmMap(finalState.lastNotifiedDmMap)
+            prefs[Keys.PER_UID_WATERMARKS_JSON] = encodePerUidMap(finalState.perUid)
             result = finalState
         }
         return result
+    }
+
+    private fun trimDmMap(map: Map<Long, Long>): Map<Long, Long> =
+        if (map.size > MAX_TRACKED_DM_PEERS) {
+            map.entries
+                .sortedWith(
+                    compareByDescending<Map.Entry<Long, Long>> { it.value > 0L }
+                        .thenByDescending { if (it.value > 0L) it.value else 0L },
+                )
+                .take(MAX_TRACKED_DM_PEERS)
+                .associate { it.key to it.value }
+        } else {
+            map
+        }
+
+    private fun normalizeUpdatedWatermarks(
+        previous: RadarWatermarks,
+        next: RadarWatermarks,
+    ): RadarWatermarks {
+        val mergedPerUid = LinkedHashMap<Long, AccountInboxWatermarks>()
+        for ((uid, snap) in previous.perUid) {
+            if (uid > 0L) {
+                mergedPerUid[uid] = snap.copy(lastNotifiedDmMap = trimDmMap(snap.lastNotifiedDmMap))
+            }
+        }
+        for ((uid, snap) in next.perUid) {
+            if (uid > 0L) {
+                mergedPerUid.remove(uid)
+                mergedPerUid[uid] = snap.copy(lastNotifiedDmMap = trimDmMap(snap.lastNotifiedDmMap))
+            }
+        }
+
+        val switchedAccount = previous.inboxAccountUid > 0L &&
+            next.inboxAccountUid != previous.inboxAccountUid
+        if (switchedAccount) {
+            val prevSnap = previous.activeInboxSnapshot().copy(
+                lastNotifiedDmMap = trimDmMap(previous.lastNotifiedDmMap),
+            )
+            // Preserve the departing account's latest snapshot unless the transform explicitly updated it.
+            if (next.perUid[previous.inboxAccountUid] == null) {
+                mergedPerUid.remove(previous.inboxAccountUid)
+                mergedPerUid[previous.inboxAccountUid] = prevSnap
+            }
+        }
+
+        var activeReply = next.lastNotifiedReplyId
+        var activeMention = next.lastNotifiedMentionId
+        var activeDmInit = next.dmInitialized
+        var activeDmMap = trimDmMap(next.lastNotifiedDmMap)
+
+        if (next.inboxAccountUid > 0L) {
+            val nextIsBlankReset = activeReply < 0L &&
+                activeMention < 0L &&
+                !activeDmInit &&
+                activeDmMap.isEmpty()
+            val existingForTarget = mergedPerUid[next.inboxAccountUid]
+            if (switchedAccount && nextIsBlankReset && existingForTarget != null && !existingForTarget.isBlankBaseline()) {
+                activeReply = existingForTarget.lastNotifiedReplyId
+                activeMention = existingForTarget.lastNotifiedMentionId
+                activeDmInit = existingForTarget.dmInitialized
+                activeDmMap = trimDmMap(existingForTarget.lastNotifiedDmMap)
+            }
+            mergedPerUid.remove(next.inboxAccountUid)
+            mergedPerUid[next.inboxAccountUid] = AccountInboxWatermarks(
+                lastNotifiedReplyId = activeReply,
+                lastNotifiedMentionId = activeMention,
+                dmInitialized = activeDmInit,
+                lastNotifiedDmMap = activeDmMap,
+            )
+        }
+
+        val trimmedPerUid = RadarWatermarks.trimPerUidMap(
+            map = mergedPerUid,
+            maxAccounts = RadarWatermarks.MAX_PER_UID_ACCOUNTS,
+            protectedUid = next.inboxAccountUid,
+        )
+        return next.copy(
+            lastNotifiedReplyId = activeReply,
+            lastNotifiedMentionId = activeMention,
+            dmInitialized = activeDmInit,
+            lastNotifiedDmMap = activeDmMap,
+            perUid = trimmedPerUid,
+        )
     }
 
     private fun Preferences.toPollingSettings(): RadarPollingSettings = RadarPollingSettings(
@@ -169,14 +337,59 @@ class RadarPreferencesStore(
     private fun Preferences.toWatermarks(): RadarWatermarks {
         val dmRaw = this[Keys.LAST_NOTIFIED_DM_MAP_JSON]
         val decodedDmMap = decodeDmMap(dmRaw)
+        val decodedPerUid = decodePerUidMap(this[Keys.PER_UID_WATERMARKS_JSON])
+        val activeUid = this[Keys.INBOX_ACCOUNT_UID] ?: 0L
+        val activeReply = this[Keys.LAST_NOTIFIED_REPLY_ID] ?: -1L
+        val activeMention = this[Keys.LAST_NOTIFIED_MENTION_ID] ?: -1L
+        val activeDmInit = this[Keys.DM_INITIALIZED] ?: false
+        val effectivePerUid = if (activeUid > 0L && activeUid !in decodedPerUid) {
+            LinkedHashMap(decodedPerUid).apply {
+                this[activeUid] = AccountInboxWatermarks(
+                    lastNotifiedReplyId = activeReply,
+                    lastNotifiedMentionId = activeMention,
+                    dmInitialized = activeDmInit,
+                    lastNotifiedDmMap = decodedDmMap,
+                )
+            }
+        } else {
+            decodedPerUid
+        }
         return RadarWatermarks(
             lastSeenMaxTopicId = this[Keys.LAST_SEEN_MAX_TOPIC_ID] ?: 0L,
-            inboxAccountUid = this[Keys.INBOX_ACCOUNT_UID] ?: 0L,
-            lastNotifiedReplyId = this[Keys.LAST_NOTIFIED_REPLY_ID] ?: -1L,
-            lastNotifiedMentionId = this[Keys.LAST_NOTIFIED_MENTION_ID] ?: -1L,
-            dmInitialized = this[Keys.DM_INITIALIZED] ?: false,
+            inboxAccountUid = activeUid,
+            lastNotifiedReplyId = activeReply,
+            lastNotifiedMentionId = activeMention,
+            dmInitialized = activeDmInit,
             lastNotifiedDmMap = decodedDmMap,
+            perUid = RadarWatermarks.trimPerUidMap(
+                map = effectivePerUid,
+                maxAccounts = RadarWatermarks.MAX_PER_UID_ACCOUNTS,
+                protectedUid = activeUid,
+            ),
         )
+    }
+
+    private fun encodePerUidMap(map: Map<Long, AccountInboxWatermarks>): String {
+        val stringMap = LinkedHashMap<String, AccountInboxWatermarks>(map.size)
+        for ((uid, snap) in map) {
+            if (uid > 0L) {
+                stringMap[uid.toString()] = snap
+            }
+        }
+        return json.encodeToString(stringMap)
+    }
+
+    private fun decodePerUidMap(raw: String?): Map<Long, AccountInboxWatermarks> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val parsed = runCatching {
+            json.decodeFromString<Map<String, AccountInboxWatermarks>>(raw)
+        }.getOrNull() ?: return emptyMap()
+        val result = LinkedHashMap<Long, AccountInboxWatermarks>(parsed.size)
+        for ((k, v) in parsed) {
+            val uid = k.toLongOrNull()?.takeIf { it > 0L } ?: continue
+            result[uid] = v
+        }
+        return result
     }
 
     private fun encodeDmMap(map: Map<Long, Long>): String {
@@ -215,6 +428,7 @@ class RadarPreferencesStore(
         val LAST_NOTIFIED_MENTION_ID = longPreferencesKey("radar_last_notified_mention_id")
         val DM_INITIALIZED = booleanPreferencesKey("radar_dm_initialized")
         val LAST_NOTIFIED_DM_MAP_JSON = stringPreferencesKey("radar_last_notified_dm_map_json")
+        val PER_UID_WATERMARKS_JSON = stringPreferencesKey("radar_per_uid_watermarks_json")
     }
 
     companion object {

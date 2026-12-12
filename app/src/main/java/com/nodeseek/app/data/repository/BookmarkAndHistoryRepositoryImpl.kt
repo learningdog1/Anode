@@ -9,6 +9,7 @@ import com.nodeseek.app.data.local.ReadHistoryEntity
 import com.nodeseek.app.data.local.toDomain
 import com.nodeseek.app.data.local.toEntity
 import com.nodeseek.app.data.network.NodeSeekApiClient
+import com.nodeseek.app.data.network.NodeSeekApiException
 import com.nodeseek.app.domain.model.BookmarkedTopic
 import com.nodeseek.app.domain.model.ReadHistoryEntry
 import com.nodeseek.app.domain.model.TopicDetailPage
@@ -75,10 +76,14 @@ class BookmarkAndHistoryRepositoryImpl(
     ): Result<Unit> =
         runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
             val uid = currentAccountUid
+            val startGeneration = sessionRepository.currentSessionGeneration()
             val isSignedIn = uid > 0L
 
             if (isSignedIn) {
                 apiClientProvider().setCollection(postId = topicId, collected = bookmarked)
+            }
+            if (currentAccountUid != uid || sessionRepository.currentSessionGeneration() != startGeneration) {
+                throw NodeSeekApiException("账号会话已切换，已取消本地收藏写入")
             }
 
             if (bookmarked) {
@@ -112,7 +117,11 @@ class BookmarkAndHistoryRepositoryImpl(
         runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
             val safePage = page.coerceAtLeast(1)
             val uid = currentAccountUid
+            val startGeneration = sessionRepository.currentSessionGeneration()
             val response = apiClientProvider().listCollections(safePage)
+            if (currentAccountUid != uid || sessionRepository.currentSessionGeneration() != startGeneration) {
+                throw NodeSeekApiException("账号会话已切换，请重新刷新收藏列表")
+            }
             val summaries = response.collections.map { row ->
                 val cached = recentSummaryCache[row.postId]
                 TopicSummary(

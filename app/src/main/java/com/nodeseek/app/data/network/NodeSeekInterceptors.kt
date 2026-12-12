@@ -9,6 +9,7 @@ import okhttp3.Response
 import okio.Buffer
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Computes NodeSeek's `x-dynamic-sign` request header used on `/api/vote/` and `/api/stardust/` routes.
@@ -169,6 +170,8 @@ object NodeSeekUrlNormalizer {
  * (used by `/api/invite/buyOne`).
  */
 class CsrfTokenStore {
+    private val generation = AtomicLong(0L)
+
     @Volatile
     var csrfToken: String? = null
         private set
@@ -176,6 +179,8 @@ class CsrfTokenStore {
     @Volatile
     var securityToken: String? = null
         private set
+
+    fun currentGeneration(): Long = generation.get()
 
     fun captureFromResponse(response: Response) {
         response.header("x-security-token")?.takeIf { it.isNotBlank() }?.let { token ->
@@ -205,6 +210,7 @@ class CsrfTokenStore {
     }
 
     fun clear() {
+        generation.incrementAndGet()
         csrfToken = null
         securityToken = null
     }
@@ -226,6 +232,7 @@ class NodeSeekRequestInterceptor(
     private val csrfTokenStore: CsrfTokenStore = CsrfTokenStore(),
     private val additionalTargetHost: String? = null,
     private val csrfTokenGenerator: () -> String = ::generateEditorCsrfToken,
+    private val cookieBridge: WebViewCookieBridge? = null,
 ) : Interceptor {
 
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -337,11 +344,15 @@ class NodeSeekRequestInterceptor(
             builder.header("x-dynamic-sign", sign)
         }
 
+        val startCsrfGen = csrfTokenStore.currentGeneration()
+        val startCookieEpoch = cookieBridge?.beginRequestCookieEpoch()
         return try {
             val response = chain.proceed(builder.build())
+            val sessionIntact = csrfTokenStore.currentGeneration() == startCsrfGen &&
+                (cookieBridge == null || cookieBridge.currentCookieEpoch() == startCookieEpoch)
             if (path == "/api/account/signOut") {
                 csrfTokenStore.clear()
-            } else {
+            } else if (sessionIntact) {
                 csrfTokenStore.captureFromResponse(response)
             }
             response
@@ -350,6 +361,8 @@ class NodeSeekRequestInterceptor(
                 csrfTokenStore.clear()
             }
             throw err
+        } finally {
+            cookieBridge?.endRequestCookieEpoch()
         }
     }
 

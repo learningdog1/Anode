@@ -19,12 +19,20 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class SameOriginHttpResponse(
     val statusCode: Int,
@@ -81,6 +89,8 @@ class WebViewSameOriginActionRunner(
     private val appContext: Context = context.applicationContext ?: context
     private val mutex = Mutex()
     private val pendingFetchCallbacks = ConcurrentHashMap<String, CompletableDeferred<String>>()
+    private val sessionContextGeneration = AtomicLong(0L)
+    private val pendingStorageClear = AtomicBoolean(false)
 
     @Volatile
     private var verifiedInProcess: Boolean = false
@@ -100,8 +110,15 @@ class WebViewSameOriginActionRunner(
     override fun getCsrfToken(): String? = csrfTokenStore.csrfToken
 
     override fun clearSessionContext() {
+        sessionContextGeneration.incrementAndGet()
         verifiedInProcess = false
+        pendingStorageClear.set(true)
         csrfTokenStore.clear()
+        val inFlight = pendingFetchCallbacks.entries.toList()
+        pendingFetchCallbacks.clear()
+        inFlight.forEach { (_, deferred) ->
+            deferred.completeExceptionally(IOException("账号会话已切换，已取消进行中的同源请求"))
+        }
         val existingWebView = webView ?: return
         existingWebView.post {
             runCatching {
@@ -146,66 +163,87 @@ class WebViewSameOriginActionRunner(
         refererUrl: String,
         headers: Map<String, String>,
         body: String?,
-    ): SameOriginHttpResponse = mutex.withLock {
-        withContext(Dispatchers.Main) {
-            val wv = getOrCreateWebViewOnMain()
-            val bootstrapUrl = normalizeSameOriginBootstrapUrl(refererUrl, fallbackUrl = url)
-            ensureSameOriginReadyOnMain(wv, bootstrapUrl)
-
-            val targetHttpUrl = url.toHttpUrlOrNull()
-                ?: throw IOException("Invalid NodeSeek URL: $url")
-            val pathWithQuery = buildString {
-                append(targetHttpUrl.encodedPath)
-                targetHttpUrl.encodedQuery?.takeIf { it.isNotEmpty() }?.let { q ->
-                    append('?').append(q)
-                }
+    ): SameOriginHttpResponse {
+        val requestGeneration = sessionContextGeneration.get()
+        return mutex.withLock {
+            if (sessionContextGeneration.get() != requestGeneration) {
+                throw IOException("账号会话已切换，已取消同源请求")
             }
-            val refererPath = bootstrapUrl.toHttpUrlOrNull()?.let { ref ->
-                buildString {
-                    append(ref.encodedPath.ifEmpty { "/" })
-                    ref.encodedQuery?.takeIf { it.isNotEmpty() }?.let { q ->
+            withContext(Dispatchers.Main) {
+                val wv = getOrCreateWebViewOnMain()
+                if (pendingStorageClear.getAndSet(false)) {
+                    runCatching {
+                        wv.evaluateJavascript(
+                            "try { window.localStorage && window.localStorage.removeItem('security_token'); } catch (_) {}",
+                            null,
+                        )
+                    }
+                }
+                val bootstrapUrl = normalizeSameOriginBootstrapUrl(refererUrl, fallbackUrl = url)
+                ensureSameOriginReadyOnMain(wv, bootstrapUrl)
+                if (sessionContextGeneration.get() != requestGeneration) {
+                    throw IOException("账号会话已切换，已取消同源请求")
+                }
+
+                val targetHttpUrl = url.toHttpUrlOrNull()
+                    ?: throw IOException("Invalid NodeSeek URL: $url")
+                val pathWithQuery = buildString {
+                    append(targetHttpUrl.encodedPath)
+                    targetHttpUrl.encodedQuery?.takeIf { it.isNotEmpty() }?.let { q ->
                         append('?').append(q)
                     }
                 }
-            } ?: "/"
+                val refererPath = bootstrapUrl.toHttpUrlOrNull()?.let { ref ->
+                    buildString {
+                        append(ref.encodedPath.ifEmpty { "/" })
+                        ref.encodedQuery?.takeIf { it.isNotEmpty() }?.let { q ->
+                            append('?').append(q)
+                        }
+                    }
+                } ?: "/"
 
-            val reqId = createRequestId()
-            val deferred = CompletableDeferred<String>()
-            pendingFetchCallbacks[reqId] = deferred
+                val reqId = createRequestId()
+                val deferred = CompletableDeferred<String>()
+                pendingFetchCallbacks[reqId] = deferred
 
-            val filteredHeadersJson = JSONObject().apply {
-                for ((k, v) in headers) {
-                    val lower = k.lowercase()
-                    if (lower !in BROWSER_MANAGED_HEADER_NAMES) {
-                        put(k, v)
+                val filteredHeadersJson = JSONObject().apply {
+                    for ((k, v) in headers) {
+                        val lower = k.lowercase()
+                        if (lower !in BROWSER_MANAGED_HEADER_NAMES) {
+                            put(k, v)
+                        }
                     }
                 }
-            }
-            val configObj = JSONObject().apply {
-                put("reqId", reqId)
-                put("url", pathWithQuery)
-                put("method", method.uppercase())
-                put("refererPath", refererPath)
-                put("headers", filteredHeadersJson)
-                if (body != null) {
-                    put("body", body)
-                } else {
-                    put("body", JSONObject.NULL)
+                val configObj = JSONObject().apply {
+                    put("reqId", reqId)
+                    put("url", pathWithQuery)
+                    put("method", method.uppercase())
+                    put("refererPath", refererPath)
+                    put("headers", filteredHeadersJson)
+                    if (body != null) {
+                        put("body", body)
+                    } else {
+                        put("body", JSONObject.NULL)
+                    }
                 }
-            }
 
-            val script = buildSameOriginFetchScript(configObj.toString())
-            val rawResultJson = try {
-                wv.evaluateJavascript(script, null)
-                withTimeoutOrNull(FETCH_TIMEOUT_MS) {
-                    deferred.await()
-                } ?: throw IOException("同源网页请求超时，请稍后重试。")
-            } finally {
-                pendingFetchCallbacks.remove(reqId)
-            }
+                val script = buildSameOriginFetchScript(configObj.toString())
+                val rawResultJson = try {
+                    wv.evaluateJavascript(script, null)
+                    withTimeoutOrNull(FETCH_TIMEOUT_MS) {
+                        deferred.await()
+                    } ?: throw IOException("同源网页请求超时，请稍后重试。")
+                } finally {
+                    pendingFetchCallbacks.remove(reqId)
+                }
 
-            cookieBridge.flush()
-            parseBridgeResponse(rawResultJson, url)
+                if (sessionContextGeneration.get() != requestGeneration) {
+                    throw IOException("账号会话已切换，已忽略旧账号同源响应")
+                }
+
+                cookieBridge.flush()
+                parseBridgeResponse(rawResultJson, url, expectedGeneration = requestGeneration)
+            }
         }
     }
 
@@ -352,11 +390,16 @@ class WebViewSameOriginActionRunner(
         }
     }
 
-    private fun parseBridgeResponse(rawJson: String, requestUrl: String): SameOriginHttpResponse =
+    private fun parseBridgeResponse(
+        rawJson: String,
+        requestUrl: String,
+        expectedGeneration: Long,
+    ): SameOriginHttpResponse =
         parseBridgeResponseForTest(
             rawJson = rawJson,
             requestUrl = requestUrl,
             csrfTokenStore = csrfTokenStore,
+            canWriteTokens = { sessionContextGeneration.get() == expectedGeneration },
         )
 
     private fun normalizeSameOriginBootstrapUrl(refererUrl: String, fallbackUrl: String): String {
@@ -400,29 +443,35 @@ class WebViewSameOriginActionRunner(
             rawJson: String,
             requestUrl: String,
             csrfTokenStore: CsrfTokenStore = CsrfTokenStore(),
+            canWriteTokens: () -> Boolean = { true },
         ): SameOriginHttpResponse {
-            val obj = runCatching { JSONObject(rawJson) }.getOrNull()
+            val obj = runCatching { Json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
                 ?: throw IOException("无法解析网页同源响应")
-            if (!obj.optBoolean("ok", false)) {
-                val errMsg = obj.optString("error", "同源请求失败")
+            fun optString(key: String, default: String = ""): String =
+                (obj[key] as? JsonPrimitive)?.contentOrNull ?: default
+            val ok = (obj["ok"] as? JsonPrimitive)?.booleanOrNull ?: false
+            if (!ok) {
+                val errMsg = optString("error", "同源请求失败")
                 if (errMsg.contains("challenge", ignoreCase = true)) {
                     throw CloudflareChallengeException(url = requestUrl)
                 }
                 throw IOException(errMsg)
             }
-            val status = obj.optInt("status", 0)
-            val contentType = obj.optString("contentType", "").takeIf { it.isNotBlank() }
-            val cfMitigated = obj.optString("cfMitigated", "").takeIf { it.isNotBlank() }
-            val retryAfter = obj.optString("retryAfter", "").takeIf { it.isNotBlank() }
-            val respCsrf = obj.optString("csrfToken", "").takeIf { it.isNotBlank() }
-            val respSec = obj.optString("securityToken", "").takeIf { it.isNotBlank() }
-            val body = obj.optString("body", "")
+            val status = (obj["status"] as? JsonPrimitive)?.intOrNull ?: 0
+            val contentType = optString("contentType").takeIf { it.isNotBlank() }
+            val cfMitigated = optString("cfMitigated").takeIf { it.isNotBlank() }
+            val retryAfter = optString("retryAfter").takeIf { it.isNotBlank() }
+            val respCsrf = optString("csrfToken").takeIf { it.isNotBlank() }
+            val respSec = optString("securityToken").takeIf { it.isNotBlank() }
+            val body = optString("body")
 
-            if (!respSec.isNullOrBlank()) {
-                csrfTokenStore.seedSecurityToken(respSec)
-            }
-            if (!respCsrf.isNullOrBlank()) {
-                csrfTokenStore.seedCsrfToken(respCsrf)
+            if (canWriteTokens()) {
+                if (!respSec.isNullOrBlank()) {
+                    csrfTokenStore.seedSecurityToken(respSec)
+                }
+                if (!respCsrf.isNullOrBlank()) {
+                    csrfTokenStore.seedCsrfToken(respCsrf)
+                }
             }
 
             val headersBuilder = Headers.Builder()

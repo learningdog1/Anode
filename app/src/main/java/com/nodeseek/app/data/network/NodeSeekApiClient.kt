@@ -183,7 +183,19 @@ class NodeSeekApiClient(
         val safePage = page.coerceAtLeast(1)
         val path = if (safePage == 1) "/award" else "/award/page-$safePage"
         val url = NodeSeekUrlNormalizer.buildUrl(path = path, baseOrigin = baseOrigin)
-        val html = executeHtmlGet(url = url, checkingPostAccess = false, requireTempScript = true)
+        val html = try {
+            executeHtmlGet(url = url, checkingPostAccess = false, requireTempScript = true)
+        } catch (err: NodeSeekApiException) {
+            if (safePage > 1 && err.statusCode == 404) {
+                return ParsedFeedPageDto(
+                    pinnedTopics = emptyList(),
+                    topics = emptyList(),
+                    currentPage = safePage,
+                    hasNextPage = false,
+                )
+            }
+            throw err
+        }
         return withContext(Dispatchers.Default) {
             NodeSeekHtmlParser.parseFeedPage(
                 html = html,
@@ -2047,6 +2059,7 @@ class NodeSeekApiClient(
                         userAgentProvider = userAgentProvider,
                         csrfTokenStore = csrfTokenStore,
                         additionalTargetHost = additionalTargetHost,
+                        cookieBridge = cookieBridge,
                     ),
                 )
                 .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)

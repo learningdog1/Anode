@@ -649,6 +649,7 @@ data class EncryptedBackupPreviewSummary(
     val baselineCount: Int = 0,
     val alertForwardingChannelCount: Int = 0,
     val restockRemotePushOverrideChannelCount: Int = 0,
+    val hasTgCloudMonitorConfig: Boolean = false,
 )
 
 data class EncryptedBackupRestoreSummary(
@@ -678,6 +679,7 @@ data class EncryptedBackupRestoreSummary(
     val baselinesImported: Int = 0,
     val alertForwardingChannelsImported: Int = 0,
     val restockRemotePushOverrideChannelsImported: Int = 0,
+    val tgCloudMonitorImported: Boolean = false,
 ) {
     val hasPendingRemoteBlockSync: Boolean
         get() = pendingRemoteBlockUsers.isNotEmpty()

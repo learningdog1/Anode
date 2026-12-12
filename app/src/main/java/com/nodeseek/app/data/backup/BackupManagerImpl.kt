@@ -5,6 +5,7 @@ import com.nodeseek.app.data.local.BlockedUsersCache
 import com.nodeseek.app.data.local.SettingsRepositoryImpl
 import com.nodeseek.app.data.local.normalizeBlockedUserList
 import com.nodeseek.app.data.netbench.NetBenchReportPreferences
+import com.nodeseek.app.data.repository.RadarRepositoryImpl
 import com.nodeseek.app.data.restock.RemotePushOverrideStore
 import com.nodeseek.app.data.tgcloud.TgCloudBackupDto
 import com.nodeseek.app.data.tgcloud.TgCloudSettingsStore
@@ -232,8 +233,9 @@ class BackupManagerImpl(
             }
 
             // 3. Snapshot all current local stores and durably write rollback journal BEFORE mutating anything.
+            val blocklistTargetUid = currentBlocklistSlotUid()
             val preRestoreSnapshot = try {
-                captureLocalSnapshotLocked()
+                captureLocalSnapshotLocked(blocklistTargetUid = blocklistTargetUid)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -245,6 +247,7 @@ class BackupManagerImpl(
                 createdAtEpochMillis = now,
                 strategy = strategy,
                 preRestoreSnapshot = preRestoreSnapshot,
+                blocklistTargetUid = blocklistTargetUid,
             )
             try {
                 restoreJournalStore.writePending(journalEntry)
@@ -261,64 +264,16 @@ class BackupManagerImpl(
 
             val merge = (strategy == RestoreStrategy.MERGE)
             val replaceExisting = (strategy == RestoreStrategy.OVERWRITE)
-
-            var reachedSettings = false
-            var reachedContentFilter = false
-            var reachedBlockedUsers = false
-            var reachedRadar = false
-            var reachedBookmarks = false
-            var reachedDrafts = false
+            val reachedCore = LinkedHashSet<CoreStoreStage>()
 
             val radarResult = try {
-                coroutineContext.ensureActive()
-
-                reachedSettings = true
-                settingsRepository.restoreSettingsFromBackup(
-                    backup = prepared.settings,
+                val dbResult = applyCoreRestoreLocked(
+                    prepared = prepared,
                     merge = merge,
+                    replaceExisting = replaceExisting,
+                    blocklistTargetUid = blocklistTargetUid,
+                    reachedCore = reachedCore,
                 )
-
-                coroutineContext.ensureActive()
-                reachedContentFilter = true
-                contentFilterBackupBridge.restore(
-                    dto = prepared.contentFilterDto,
-                    merge = merge,
-                )
-
-                coroutineContext.ensureActive()
-                reachedBlockedUsers = true
-                if (replaceExisting) {
-                    blockedUsersCache.replaceAll(prepared.blockedUsers)
-                } else {
-                    blockedUsersCache.mergeAll(prepared.blockedUsers)
-                }
-
-                coroutineContext.ensureActive()
-                val dbResult = transactionRunner.runInTransaction {
-                    coroutineContext.ensureActive()
-                    reachedRadar = true
-                    val r = radarRepository.restoreFromBackup(
-                        pollingSettings = prepared.radarPollingSettings,
-                        keywordRules = prepared.radarKeywordRules,
-                        trackedTopics = prepared.radarTrackedTopics,
-                        replaceExisting = replaceExisting,
-                    )
-
-                    coroutineContext.ensureActive()
-                    reachedBookmarks = true
-                    bookmarkAndHistoryRepository.restoreBookmarks(
-                        items = prepared.bookmarks,
-                        replaceExisting = replaceExisting,
-                    )
-
-                    coroutineContext.ensureActive()
-                    reachedDrafts = true
-                    draftRepository.restoreDrafts(
-                        items = prepared.drafts,
-                        replaceExisting = replaceExisting,
-                    )
-                    r
-                }
 
                 // Commit point: remove the rollback journal now that all local stores have succeeded.
                 withContext(NonCancellable) {
@@ -329,12 +284,8 @@ class BackupManagerImpl(
                 withContext(NonCancellable) {
                     rollbackLocalStateLocked(
                         snapshot = preRestoreSnapshot,
-                        rollbackSettings = reachedSettings,
-                        rollbackContentFilter = reachedContentFilter,
-                        rollbackBlockedUsers = reachedBlockedUsers,
-                        rollbackRadar = reachedRadar,
-                        rollbackBookmarks = reachedBookmarks,
-                        rollbackDrafts = reachedDrafts,
+                        reachedCore = reachedCore,
+                        blocklistTargetUid = blocklistTargetUid,
                         primaryError = t,
                     )
                 }
@@ -487,6 +438,7 @@ class BackupManagerImpl(
                     baselineCount = bundle.benchmarkBaselines.size,
                     alertForwardingChannelCount = bundle.alertForwarding.configuredChannelCount(),
                     restockRemotePushOverrideChannelCount = bundle.restock.remotePushOverride?.configuredChannelCount() ?: 0,
+                    hasTgCloudMonitorConfig = prepared.tgCloudBackup.hasConfiguredData(),
                 ),
             )
         } catch (ce: CancellationException) {
@@ -519,8 +471,12 @@ class BackupManagerImpl(
             }
 
             // 3. Snapshot all current local stores (v1 + v2) and persist WAL journal BEFORE mutating anything.
+            val blocklistTargetUid = currentBlocklistSlotUid()
             val preRestoreFullSnapshot = try {
-                captureFullLocalSnapshotLocked(resolveRemoteBlockedUsers = false)
+                captureFullLocalSnapshotLocked(
+                    resolveRemoteBlockedUsers = false,
+                    blocklistTargetUid = blocklistTargetUid,
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -541,6 +497,7 @@ class BackupManagerImpl(
                 strategy = strategy,
                 preRestoreSnapshot = preRestoreFullSnapshot.toCoreV1Bundle(),
                 preRestoreFullSnapshot = preRestoreFullSnapshot,
+                blocklistTargetUid = blocklistTargetUid,
             )
             try {
                 fullBackupStores.tgCloudSettingsStore?.writeRollbackSnapshot(preRestoreTgCloud)
@@ -566,217 +523,27 @@ class BackupManagerImpl(
             val replaceExisting = (strategy == RestoreStrategy.OVERWRITE)
             val core = prepared.core
             val bundle = prepared.fullBundle
-
-            var reachedSettings = false
-            var reachedContentFilter = false
-            var reachedBlockedUsers = false
-            var reachedRadar = false
-            var reachedBookmarks = false
-            var reachedDrafts = false
-            var reachedFleet = false
-            var reachedRestock = false
-            var reachedSshVault = false
-            var reachedSeekMail = false
-            var reachedOverseasIntel = false
-            var reachedOverseasPromo = false
-            var reachedActivity = false
-            var reachedSellerTrust = false
-            var reachedOfficialTrade = false
-            var reachedNetBench = false
-            var reachedValuation = false
-            var reachedBaselines = false
-            var reachedAlertForwarding = false
-            var reachedRemotePushOverride = false
-            var reachedTgCloud = false
+            val reachedCore = LinkedHashSet<CoreStoreStage>()
+            val extendedAdapters = buildExtendedV2Adapters()
+            val reachedExtendedAdapters = ArrayList<BackupStoreAdapter>(extendedAdapters.size)
 
             val radarResult = try {
                 // ── Core v1 stores ──
-                coroutineContext.ensureActive()
-                reachedSettings = true
-                settingsRepository.restoreSettingsFromBackup(
-                    backup = core.settings,
+                val dbResult = applyCoreRestoreLocked(
+                    prepared = core,
                     merge = merge,
+                    replaceExisting = replaceExisting,
+                    blocklistTargetUid = blocklistTargetUid,
+                    reachedCore = reachedCore,
                 )
-
-                coroutineContext.ensureActive()
-                reachedContentFilter = true
-                contentFilterBackupBridge.restore(
-                    dto = core.contentFilterDto,
-                    merge = merge,
-                )
-
-                coroutineContext.ensureActive()
-                reachedBlockedUsers = true
-                if (replaceExisting) {
-                    blockedUsersCache.replaceAll(core.blockedUsers)
-                } else {
-                    blockedUsersCache.mergeAll(core.blockedUsers)
-                }
-
-                coroutineContext.ensureActive()
-                val dbResult = transactionRunner.runInTransaction {
-                    coroutineContext.ensureActive()
-                    reachedRadar = true
-                    val r = radarRepository.restoreFromBackup(
-                        pollingSettings = core.radarPollingSettings,
-                        keywordRules = core.radarKeywordRules,
-                        trackedTopics = core.radarTrackedTopics,
-                        replaceExisting = replaceExisting,
-                    )
-
-                    coroutineContext.ensureActive()
-                    reachedBookmarks = true
-                    bookmarkAndHistoryRepository.restoreBookmarks(
-                        items = core.bookmarks,
-                        replaceExisting = replaceExisting,
-                    )
-
-                    coroutineContext.ensureActive()
-                    reachedDrafts = true
-                    draftRepository.restoreDrafts(
-                        items = core.drafts,
-                        replaceExisting = replaceExisting,
-                    )
-                    r
-                }
 
                 // ── Extended v2 stores ──
-                fullBackupStores.fleetRepository?.let { repo ->
+                for (adapter in extendedAdapters) {
                     coroutineContext.ensureActive()
-                    reachedFleet = true
-                    repo.restoreFromBackup(
-                        backup = bundle.fleet,
-                        replaceExisting = replaceExisting,
-                    )
-                }
-
-                fullBackupStores.restockRepository?.let { repo ->
-                    coroutineContext.ensureActive()
-                    reachedRestock = true
-                    repo.restoreFromBackup(
-                        backup = bundle.restock,
-                        replaceExisting = replaceExisting,
-                    )
-                }
-
-                remotePushOverrideStore?.let { store ->
-                    coroutineContext.ensureActive()
-                    reachedRemotePushOverride = true
-                    store.restoreFromBackup(
-                        backup = bundle.restock.remotePushOverride,
-                        replaceExisting = replaceExisting,
-                    )
-                }
-
-                fullBackupStores.sshVaultRepository?.let { repo ->
-                    coroutineContext.ensureActive()
-                    reachedSshVault = true
-                    repo.restoreFromBackup(
-                        backup = bundle.sshVault,
-                        replaceExisting = replaceExisting,
-                    )
-                }
-
-                fullBackupStores.seekMailRepository?.let { repo ->
-                    coroutineContext.ensureActive()
-                    reachedSeekMail = true
-                    repo.restoreFromBackup(
-                        backup = bundle.seekMail,
-                        replaceExisting = replaceExisting,
-                    )
-                }
-
-                fullBackupStores.overseasIntelRepository?.let { repo ->
-                    coroutineContext.ensureActive()
-                    reachedOverseasIntel = true
-                    repo.restoreFilterConfigFromBackup(
-                        config = bundle.overseasIntel.filterConfig.toDomain(),
+                    reachedExtendedAdapters.add(adapter)
+                    adapter.restore(
+                        prepared = prepared,
                         merge = merge,
-                    )
-                }
-
-                fullBackupStores.overseasPromoPreferencesStore?.let { store ->
-                    coroutineContext.ensureActive()
-                    reachedOverseasPromo = true
-                    store.restoreSettingsFromBackup(bundle.overseasIntel.promoMonitorSettings)
-                }
-
-                fullBackupStores.activityPreferencesStore?.let { store ->
-                    coroutineContext.ensureActive()
-                    reachedActivity = true
-                    store.restoreSettingsFromBackup(bundle.activity.monitorSettings)
-                }
-
-                fullBackupStores.sellerTrustRepository?.let { repo ->
-                    coroutineContext.ensureActive()
-                    reachedSellerTrust = true
-                    repo.restoreLocalNotesFromBackup(
-                        notes = bundle.trust.sellerNotes,
-                        replaceExisting = replaceExisting,
-                    )
-                }
-
-                fullBackupStores.officialTradeRepository?.let { repo ->
-                    coroutineContext.ensureActive()
-                    reachedOfficialTrade = true
-                    repo.restoreApiKeyFromBackup(
-                        apiKey = bundle.trust.officialTradeApiKey,
-                        merge = merge,
-                    )
-                }
-
-                fullBackupStores.netBenchHistoryStore?.let { store ->
-                    coroutineContext.ensureActive()
-                    reachedNetBench = true
-                    store.restorePreferencesFromBackup(
-                        NetBenchReportPreferences(
-                            maskTargetIp = bundle.netBench.maskTargetIp,
-                            includeClientNetwork = bundle.netBench.includeClientNetwork,
-                            markdownStyle = bundle.netBench.markdownStyle,
-                            includeReportImages = bundle.netBench.includeReportImages,
-                        ),
-                    )
-                }
-
-                fullBackupStores.exchangeRateRepository?.let { repo ->
-                    coroutineContext.ensureActive()
-                    reachedValuation = true
-                    repo.restoreManualOverridesFromBackup(
-                        overrides = bundle.valuation.manualFxOverridesToCny,
-                        merge = merge,
-                    )
-                }
-
-                fullBackupStores.benchmarkBaselineRepository?.let { repo ->
-                    coroutineContext.ensureActive()
-                    reachedBaselines = true
-                    repo.restoreFromBackup(
-                        items = bundle.benchmarkBaselines,
-                        replaceExisting = replaceExisting,
-                    )
-                }
-
-                fullBackupStores.alertForwardingStore?.let { store ->
-                    coroutineContext.ensureActive()
-                    reachedAlertForwarding = true
-                    val incomingAlertConfig = bundle.alertForwarding.toDomain()
-                    store.updateConfig { current ->
-                        if (replaceExisting) {
-                            incomingAlertConfig
-                        } else {
-                            mergeAlertForwardingConfig(
-                                current = current,
-                                incoming = incomingAlertConfig,
-                            )
-                        }
-                    }
-                }
-
-                fullBackupStores.tgCloudSettingsStore?.let { store ->
-                    coroutineContext.ensureActive()
-                    reachedTgCloud = true
-                    store.restoreFromBackup(
-                        backup = prepared.tgCloudBackup,
                         replaceExisting = replaceExisting,
                     )
                 }
@@ -791,27 +558,10 @@ class BackupManagerImpl(
                 withContext(NonCancellable) {
                     rollbackFullLocalStateLocked(
                         snapshot = preRestoreFullSnapshot,
-                        rollbackCoreSettings = reachedSettings,
-                        rollbackCoreContentFilter = reachedContentFilter,
-                        rollbackCoreBlockedUsers = reachedBlockedUsers,
-                        rollbackCoreRadar = reachedRadar,
-                        rollbackCoreBookmarks = reachedBookmarks,
-                        rollbackCoreDrafts = reachedDrafts,
-                        rollbackFleet = reachedFleet,
-                        rollbackRestock = reachedRestock,
-                        rollbackSshVault = reachedSshVault,
-                        rollbackSeekMail = reachedSeekMail,
-                        rollbackOverseasIntel = reachedOverseasIntel,
-                        rollbackOverseasPromo = reachedOverseasPromo,
-                        rollbackActivity = reachedActivity,
-                        rollbackSellerTrust = reachedSellerTrust,
-                        rollbackOfficialTrade = reachedOfficialTrade,
-                        rollbackNetBench = reachedNetBench,
-                        rollbackValuation = reachedValuation,
-                        rollbackBaselines = reachedBaselines,
-                        rollbackAlertForwarding = reachedAlertForwarding,
-                        rollbackRemotePushOverride = reachedRemotePushOverride,
-                        rollbackTgCloud = reachedTgCloud,
+                        reachedCore = reachedCore,
+                        reachedExtendedAdapters = reachedExtendedAdapters,
+                        blocklistTargetUid = blocklistTargetUid,
+                        rollbackTgCloudFromSidecar = false,
                         preRestoreTgCloud = preRestoreTgCloud,
                         primaryError = t,
                     )
@@ -869,6 +619,8 @@ class BackupManagerImpl(
                     baselinesImported = bundle.benchmarkBaselines.size,
                     alertForwardingChannelsImported = bundle.alertForwarding.configuredChannelCount(),
                     restockRemotePushOverrideChannelsImported = bundle.restock.remotePushOverride?.configuredChannelCount() ?: 0,
+                    tgCloudMonitorImported = fullBackupStores.tgCloudSettingsStore != null &&
+                        prepared.tgCloudBackup.hasConfiguredData(),
                 ),
             )
         }
@@ -1069,17 +821,390 @@ class BackupManagerImpl(
         )
     }
 
+    private enum class CoreStoreStage {
+        SETTINGS,
+        CONTENT_FILTER,
+        BLOCKED_USERS,
+        RADAR_POLLING,
+        RADAR_DB,
+        BOOKMARKS,
+        DRAFTS,
+    }
+
+    private interface BackupStoreAdapter {
+        val name: String
+        suspend fun restore(
+            prepared: PreparedFullBackupPlan,
+            merge: Boolean,
+            replaceExisting: Boolean,
+        )
+
+        suspend fun rollback(
+            snapshot: NodePulseFullBackupBundle,
+            preRestoreTgCloud: TgCloudBackupDto?,
+            fromSidecar: Boolean,
+        )
+    }
+
+    private fun buildExtendedV2Adapters(): List<BackupStoreAdapter> = buildList {
+        fullBackupStores.fleetRepository?.let { repo ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "fleet"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        repo.restoreFromBackup(backup = prepared.fullBundle.fleet, replaceExisting = replaceExisting)
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        repo.restoreFromBackup(snapshot.fleet, replaceExisting = true)
+                    }
+                },
+            )
+        }
+        fullBackupStores.restockRepository?.let { repo ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "restock"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        repo.restoreFromBackup(backup = prepared.fullBundle.restock, replaceExisting = replaceExisting)
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        repo.restoreFromBackup(snapshot.restock, replaceExisting = true)
+                    }
+                },
+            )
+        }
+        remotePushOverrideStore?.let { store ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "remotePushOverride"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        store.restoreFromBackup(backup = prepared.fullBundle.restock.remotePushOverride, replaceExisting = replaceExisting)
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        store.restoreFromBackup(backup = snapshot.restock.remotePushOverride, replaceExisting = true)
+                    }
+                },
+            )
+        }
+        fullBackupStores.sshVaultRepository?.let { repo ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "sshVault"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        repo.restoreFromBackup(backup = prepared.fullBundle.sshVault, replaceExisting = replaceExisting)
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        repo.restoreFromBackup(snapshot.sshVault, replaceExisting = true)
+                    }
+                },
+            )
+        }
+        fullBackupStores.seekMailRepository?.let { repo ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "seekMail"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        repo.restoreFromBackup(backup = prepared.fullBundle.seekMail, replaceExisting = replaceExisting)
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        repo.restoreFromBackup(snapshot.seekMail, replaceExisting = true)
+                    }
+                },
+            )
+        }
+        fullBackupStores.overseasIntelRepository?.let { repo ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "overseasIntel"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        repo.restoreFilterConfigFromBackup(
+                            config = prepared.fullBundle.overseasIntel.filterConfig.toDomain(),
+                            merge = merge,
+                        )
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        repo.restoreFilterConfigFromBackup(
+                            config = snapshot.overseasIntel.filterConfig.toDomain(),
+                            merge = false,
+                        )
+                    }
+                },
+            )
+        }
+        fullBackupStores.overseasPromoPreferencesStore?.let { store ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "overseasPromo"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        store.restoreSettingsFromBackup(prepared.fullBundle.overseasIntel.promoMonitorSettings)
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        store.restoreSettingsFromBackup(snapshot.overseasIntel.promoMonitorSettings)
+                    }
+                },
+            )
+        }
+        fullBackupStores.activityPreferencesStore?.let { store ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "activity"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        store.restoreSettingsFromBackup(prepared.fullBundle.activity.monitorSettings)
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        store.restoreSettingsFromBackup(snapshot.activity.monitorSettings)
+                    }
+                },
+            )
+        }
+        fullBackupStores.sellerTrustRepository?.let { repo ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "sellerTrust"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        repo.restoreLocalNotesFromBackup(
+                            notes = prepared.fullBundle.trust.sellerNotes,
+                            replaceExisting = replaceExisting,
+                        )
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        repo.restoreLocalNotesFromBackup(notes = snapshot.trust.sellerNotes, replaceExisting = true)
+                    }
+                },
+            )
+        }
+        fullBackupStores.officialTradeRepository?.let { repo ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "officialTrade"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        repo.restoreApiKeyFromBackup(
+                            apiKey = prepared.fullBundle.trust.officialTradeApiKey,
+                            merge = merge,
+                        )
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        repo.restoreApiKeyFromBackup(apiKey = snapshot.trust.officialTradeApiKey, merge = false)
+                    }
+                },
+            )
+        }
+        fullBackupStores.netBenchHistoryStore?.let { store ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "netBench"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        val nb = prepared.fullBundle.netBench
+                        store.restorePreferencesFromBackup(
+                            NetBenchReportPreferences(
+                                maskTargetIp = nb.maskTargetIp,
+                                includeClientNetwork = nb.includeClientNetwork,
+                                markdownStyle = nb.markdownStyle,
+                                includeReportImages = nb.includeReportImages,
+                            ),
+                        )
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        store.restorePreferencesFromBackup(
+                            NetBenchReportPreferences(
+                                maskTargetIp = snapshot.netBench.maskTargetIp,
+                                includeClientNetwork = snapshot.netBench.includeClientNetwork,
+                                markdownStyle = snapshot.netBench.markdownStyle,
+                                includeReportImages = snapshot.netBench.includeReportImages,
+                            ),
+                        )
+                    }
+                },
+            )
+        }
+        fullBackupStores.exchangeRateRepository?.let { repo ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "valuation"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        repo.restoreManualOverridesFromBackup(
+                            overrides = prepared.fullBundle.valuation.manualFxOverridesToCny,
+                            merge = merge,
+                        )
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        repo.restoreManualOverridesFromBackup(
+                            overrides = snapshot.valuation.manualFxOverridesToCny,
+                            merge = false,
+                        )
+                    }
+                },
+            )
+        }
+        fullBackupStores.benchmarkBaselineRepository?.let { repo ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "baselines"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        repo.restoreFromBackup(
+                            items = prepared.fullBundle.benchmarkBaselines,
+                            replaceExisting = replaceExisting,
+                        )
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        repo.restoreFromBackup(items = snapshot.benchmarkBaselines, replaceExisting = true)
+                    }
+                },
+            )
+        }
+        fullBackupStores.alertForwardingStore?.let { store ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "alertForwarding"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        val incomingAlertConfig = prepared.fullBundle.alertForwarding.toDomain()
+                        store.updateConfig { current ->
+                            if (replaceExisting) {
+                                incomingAlertConfig
+                            } else {
+                                mergeAlertForwardingConfig(current = current, incoming = incomingAlertConfig)
+                            }
+                        }
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        val restoredAlertConfig = snapshot.alertForwarding.toDomain()
+                        store.updateConfig { restoredAlertConfig }
+                    }
+                },
+            )
+        }
+        fullBackupStores.tgCloudSettingsStore?.let { store ->
+            add(
+                object : BackupStoreAdapter {
+                    override val name: String = "tgCloud"
+                    override suspend fun restore(prepared: PreparedFullBackupPlan, merge: Boolean, replaceExisting: Boolean) {
+                        store.restoreFromBackup(backup = prepared.tgCloudBackup, replaceExisting = replaceExisting)
+                    }
+
+                    override suspend fun rollback(snapshot: NodePulseFullBackupBundle, preRestoreTgCloud: TgCloudBackupDto?, fromSidecar: Boolean) {
+                        if (fromSidecar) {
+                            store.recoverRollbackSnapshotIfPresent()
+                        } else {
+                            store.restoreFromBackup(backup = preRestoreTgCloud, replaceExisting = true)
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    private fun currentBlocklistSlotUid(): Long =
+        blockedUsersCache.currentSlotUid().coerceAtLeast(0L)
+
+    private fun TgCloudBackupDto?.hasConfiguredData(): Boolean {
+        if (this == null) return false
+        return settings.enabled ||
+            !settings.hostedServerId.isNullOrBlank() ||
+            settings.boundAccountUid != null ||
+            secrets.manualCookieHeader.isNotBlank() ||
+            secrets.outboundProxyUrl.isNotBlank()
+    }
+
+    private suspend fun applyCoreRestoreLocked(
+        prepared: PreparedBackupPlan,
+        merge: Boolean,
+        replaceExisting: Boolean,
+        blocklistTargetUid: Long,
+        reachedCore: MutableSet<CoreStoreStage>,
+    ): com.nodeseek.app.domain.radar.RadarBackupRestoreResult {
+        coroutineContext.ensureActive()
+        reachedCore.add(CoreStoreStage.SETTINGS)
+        settingsRepository.restoreSettingsFromBackup(
+            backup = prepared.settings,
+            merge = merge,
+        )
+
+        coroutineContext.ensureActive()
+        reachedCore.add(CoreStoreStage.CONTENT_FILTER)
+        contentFilterBackupBridge.restore(
+            dto = prepared.contentFilterDto,
+            merge = merge,
+        )
+
+        coroutineContext.ensureActive()
+        reachedCore.add(CoreStoreStage.BLOCKED_USERS)
+        if (replaceExisting) {
+            blockedUsersCache.replaceAllForUid(blocklistTargetUid, prepared.blockedUsers)
+        } else {
+            blockedUsersCache.mergeAllForUid(blocklistTargetUid, prepared.blockedUsers)
+        }
+
+        // Keep DataStore polling-settings writes outside Room's SQLite write transaction.
+        val radarImpl = radarRepository as? RadarRepositoryImpl
+        if (radarImpl != null) {
+            coroutineContext.ensureActive()
+            reachedCore.add(CoreStoreStage.RADAR_POLLING)
+            radarImpl.updatePollingSettings { prepared.radarPollingSettings }
+        }
+
+        coroutineContext.ensureActive()
+        return transactionRunner.runInTransaction {
+            coroutineContext.ensureActive()
+            reachedCore.add(CoreStoreStage.RADAR_DB)
+            val r = if (radarImpl != null) {
+                radarImpl.restoreDatabaseFromBackup(
+                    keywordRules = prepared.radarKeywordRules,
+                    trackedTopics = prepared.radarTrackedTopics,
+                    replaceExisting = replaceExisting,
+                )
+            } else {
+                reachedCore.add(CoreStoreStage.RADAR_POLLING)
+                radarRepository.restoreFromBackup(
+                    pollingSettings = prepared.radarPollingSettings,
+                    keywordRules = prepared.radarKeywordRules,
+                    trackedTopics = prepared.radarTrackedTopics,
+                    replaceExisting = replaceExisting,
+                )
+            }
+
+            coroutineContext.ensureActive()
+            reachedCore.add(CoreStoreStage.BOOKMARKS)
+            bookmarkAndHistoryRepository.restoreBookmarks(
+                items = prepared.bookmarks,
+                replaceExisting = replaceExisting,
+            )
+
+            coroutineContext.ensureActive()
+            reachedCore.add(CoreStoreStage.DRAFTS)
+            draftRepository.restoreDrafts(
+                items = prepared.drafts,
+                replaceExisting = replaceExisting,
+            )
+            r
+        }
+    }
+
     private suspend fun captureFullLocalSnapshotLocked(
         resolveRemoteBlockedUsers: Boolean,
+        blocklistTargetUid: Long = currentBlocklistSlotUid(),
     ): NodePulseFullBackupBundle {
         val settingsDto = settingsRepository.exportSettingsForBackup(includeApiKeys = true)
         val pollingSettings = radarRepository.getPollingSettings().toBackupDto()
         val keywordRules = radarRepository.getKeywordRulesForBackup().map { it.toBackupDto() }
         val trackedTopics = radarRepository.getTrackedTopicsForBackup().map { it.toBackupDto() }
         val blockedUsers = if (resolveRemoteBlockedUsers) {
-            resolveBlockedUsersForExport()
+            resolveBlockedUsersForExport(blocklistTargetUid)
         } else {
-            blockedUsersCache.getBlockedUsers().map { it.toBlockedUserBackupDto() }
+            blockedUsersCache.getBlockedUsersForUid(blocklistTargetUid).map { it.toBlockedUserBackupDto() }
         }
         val contentFilterDto = contentFilterBackupBridge.export()
         val bookmarks = bookmarkAndHistoryRepository.getAllBookmarksForBackup()
@@ -1168,239 +1293,44 @@ class BackupManagerImpl(
      * Rolls back every core v1 and extended v2 local store reached during an interrupted full restore
      * back to [snapshot]. Clears [restoreJournalStore] iff ALL stores roll back cleanly.
      *
-     * Note: Core settings (including `seekMailApiKey`) are rolled back BEFORE `seekMailRepository`
+     * Note: Core settings (including `seekMailApiKey`) are rolled back BEFORE extended v2 adapters
      * so key-partitioned SeekMail local tags/archives are restored under the pre-restore API key.
      */
     private suspend fun rollbackFullLocalStateLocked(
         snapshot: NodePulseFullBackupBundle,
-        rollbackCoreSettings: Boolean,
-        rollbackCoreContentFilter: Boolean,
-        rollbackCoreBlockedUsers: Boolean,
-        rollbackCoreRadar: Boolean,
-        rollbackCoreBookmarks: Boolean,
-        rollbackCoreDrafts: Boolean,
-        rollbackFleet: Boolean,
-        rollbackRestock: Boolean,
-        rollbackSshVault: Boolean,
-        rollbackSeekMail: Boolean,
-        rollbackOverseasIntel: Boolean,
-        rollbackOverseasPromo: Boolean,
-        rollbackActivity: Boolean,
-        rollbackSellerTrust: Boolean,
-        rollbackOfficialTrade: Boolean,
-        rollbackNetBench: Boolean,
-        rollbackValuation: Boolean,
-        rollbackBaselines: Boolean = false,
-        rollbackAlertForwarding: Boolean = false,
-        rollbackRemotePushOverride: Boolean = false,
-        rollbackTgCloud: Boolean = false,
+        reachedCore: Set<CoreStoreStage>,
+        reachedExtendedAdapters: List<BackupStoreAdapter>,
+        blocklistTargetUid: Long,
         rollbackTgCloudFromSidecar: Boolean = false,
         preRestoreTgCloud: TgCloudBackupDto? = null,
         primaryError: Throwable?,
     ): Boolean {
         val coreClean = rollbackCoreStoresOnlyLocked(
             snapshot = snapshot.toCoreV1Bundle(),
-            rollbackSettings = rollbackCoreSettings,
-            rollbackContentFilter = rollbackCoreContentFilter,
-            rollbackBlockedUsers = rollbackCoreBlockedUsers,
-            rollbackRadar = rollbackCoreRadar,
-            rollbackBookmarks = rollbackCoreBookmarks,
-            rollbackDrafts = rollbackCoreDrafts,
+            reachedCore = reachedCore,
+            blocklistTargetUid = blocklistTargetUid,
             primaryError = primaryError,
         )
 
-        val fleetRepo = fullBackupStores.fleetRepository
-        val fleetClean = if (!rollbackFleet || fleetRepo == null) {
-            true
-        } else {
-            runCatching {
-                fleetRepo.restoreFromBackup(snapshot.fleet, replaceExisting = true)
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val restockRepo = fullBackupStores.restockRepository
-        val restockClean = if (!rollbackRestock || restockRepo == null) {
-            true
-        } else {
-            runCatching {
-                restockRepo.restoreFromBackup(snapshot.restock, replaceExisting = true)
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val sshVaultRepo = fullBackupStores.sshVaultRepository
-        val sshVaultClean = if (!rollbackSshVault || sshVaultRepo == null) {
-            true
-        } else {
-            runCatching {
-                sshVaultRepo.restoreFromBackup(snapshot.sshVault, replaceExisting = true)
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val seekMailRepo = fullBackupStores.seekMailRepository
-        val seekMailClean = if (!rollbackSeekMail || seekMailRepo == null) {
-            true
-        } else {
-            runCatching {
-                seekMailRepo.restoreFromBackup(snapshot.seekMail, replaceExisting = true)
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val overseasIntelRepo = fullBackupStores.overseasIntelRepository
-        val overseasIntelClean = if (!rollbackOverseasIntel || overseasIntelRepo == null) {
-            true
-        } else {
-            runCatching {
-                overseasIntelRepo.restoreFilterConfigFromBackup(
-                    config = snapshot.overseasIntel.filterConfig.toDomain(),
-                    merge = false,
+        var extendedClean = true
+        for (adapter in reachedExtendedAdapters.asReversed()) {
+            val adapterOk = runCatching {
+                adapter.rollback(
+                    snapshot = snapshot,
+                    preRestoreTgCloud = preRestoreTgCloud,
+                    fromSidecar = rollbackTgCloudFromSidecar,
                 )
             }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
+            if (!adapterOk) {
+                extendedClean = false
+            }
         }
 
-        val overseasPromoStore = fullBackupStores.overseasPromoPreferencesStore
-        val overseasPromoClean = if (!rollbackOverseasPromo || overseasPromoStore == null) {
-            true
-        } else {
-            runCatching {
-                overseasPromoStore.restoreSettingsFromBackup(
-                    snapshot.overseasIntel.promoMonitorSettings,
-                )
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val activityStore = fullBackupStores.activityPreferencesStore
-        val activityClean = if (!rollbackActivity || activityStore == null) {
-            true
-        } else {
-            runCatching {
-                activityStore.restoreSettingsFromBackup(
-                    snapshot.activity.monitorSettings,
-                )
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val sellerTrustRepo = fullBackupStores.sellerTrustRepository
-        val sellerTrustClean = if (!rollbackSellerTrust || sellerTrustRepo == null) {
-            true
-        } else {
-            runCatching {
-                sellerTrustRepo.restoreLocalNotesFromBackup(
-                    notes = snapshot.trust.sellerNotes,
-                    replaceExisting = true,
-                )
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val officialTradeRepo = fullBackupStores.officialTradeRepository
-        val officialTradeClean = if (!rollbackOfficialTrade || officialTradeRepo == null) {
-            true
-        } else {
-            runCatching {
-                officialTradeRepo.restoreApiKeyFromBackup(
-                    apiKey = snapshot.trust.officialTradeApiKey,
-                    merge = false,
-                )
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val netBenchStore = fullBackupStores.netBenchHistoryStore
-        val netBenchClean = if (!rollbackNetBench || netBenchStore == null) {
-            true
-        } else {
-            runCatching {
-                netBenchStore.restorePreferencesFromBackup(
-                    NetBenchReportPreferences(
-                        maskTargetIp = snapshot.netBench.maskTargetIp,
-                        includeClientNetwork = snapshot.netBench.includeClientNetwork,
-                        markdownStyle = snapshot.netBench.markdownStyle,
-                        includeReportImages = snapshot.netBench.includeReportImages,
-                    ),
-                )
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val exchangeRateRepo = fullBackupStores.exchangeRateRepository
-        val valuationClean = if (!rollbackValuation || exchangeRateRepo == null) {
-            true
-        } else {
-            runCatching {
-                exchangeRateRepo.restoreManualOverridesFromBackup(
-                    overrides = snapshot.valuation.manualFxOverridesToCny,
-                    merge = false,
-                )
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val baselineRepo = fullBackupStores.benchmarkBaselineRepository
-        val baselinesClean = if (!rollbackBaselines || baselineRepo == null) {
-            true
-        } else {
-            runCatching {
-                baselineRepo.restoreFromBackup(
-                    items = snapshot.benchmarkBaselines,
-                    replaceExisting = true,
-                )
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val alertStore = fullBackupStores.alertForwardingStore
-        val alertForwardingClean = if (!rollbackAlertForwarding || alertStore == null) {
-            true
-        } else {
-            runCatching {
-                val restoredAlertConfig = snapshot.alertForwarding.toDomain()
-                alertStore.updateConfig { restoredAlertConfig }
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val pushOverrideStore = remotePushOverrideStore
-        val remotePushOverrideClean = if (!rollbackRemotePushOverride || pushOverrideStore == null) {
-            true
-        } else {
-            runCatching {
-                pushOverrideStore.restoreFromBackup(
-                    backup = snapshot.restock.remotePushOverride,
-                    replaceExisting = true,
-                )
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-        }
-
-        val tgCloudStore = fullBackupStores.tgCloudSettingsStore
-        val tgCloudClean = when {
-            tgCloudStore == null -> true
-            rollbackTgCloudFromSidecar -> runCatching {
-                tgCloudStore.recoverRollbackSnapshotIfPresent()
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-            rollbackTgCloud -> runCatching {
-                tgCloudStore.restoreFromBackup(
-                    backup = preRestoreTgCloud,
-                    replaceExisting = true,
-                )
-            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
-            else -> true
-        }
-
-        val allClean = coreClean &&
-            fleetClean &&
-            restockClean &&
-            sshVaultClean &&
-            seekMailClean &&
-            overseasIntelClean &&
-            overseasPromoClean &&
-            activityClean &&
-            sellerTrustClean &&
-            officialTradeClean &&
-            netBenchClean &&
-            valuationClean &&
-            baselinesClean &&
-            alertForwardingClean &&
-            remotePushOverrideClean &&
-            tgCloudClean
-
+        val allClean = coreClean && extendedClean
         if (allClean) {
             runCatching { restoreJournalStore.clear() }
                 .onFailure { primaryError?.addSuppressed(it) }
-            runCatching { tgCloudStore?.clearRollbackSnapshot() }
+            runCatching { fullBackupStores.tgCloudSettingsStore?.clearRollbackSnapshot() }
                 .onFailure { primaryError?.addSuppressed(it) }
         }
         return allClean
@@ -1428,8 +1358,12 @@ class BackupManagerImpl(
             return Result.failure(error)
         }
 
+        val activeSlotUid = currentBlocklistSlotUid()
         val candidates = normalizeBlockedUserList(
-            users ?: _pendingRemoteBlocklistSyncState.value?.users ?: blockedUsersCache.getBlockedUsers(),
+            users
+                ?: _pendingRemoteBlocklistSyncState.value?.users
+                ?: blockedUsersCache.getBlockedUsersForUid(activeSlotUid)
+                    .ifEmpty { blockedUsersCache.getBlockedUsersForUid(0L) },
         )
         if (candidates.isEmpty()) {
             _pendingRemoteBlocklistSyncState.value = null
@@ -1442,6 +1376,10 @@ class BackupManagerImpl(
                 ),
             )
         }
+
+        // Ensure explicitly confirmed target account also holds these users in its local slot
+        // (covers backups restored while signed out / in guest slot 0 before signing in).
+        runCatching { blockedUsersCache.mergeAllForUid(activeSlotUid, candidates) }
 
         var syncedCount = 0
         val failedUsers = ArrayList<FloorAuthor>()
@@ -1530,12 +1468,14 @@ class BackupManagerImpl(
         )
     }
 
-    private suspend fun captureLocalSnapshotLocked(): NodePulseBackupBundle {
+    private suspend fun captureLocalSnapshotLocked(
+        blocklistTargetUid: Long = currentBlocklistSlotUid(),
+    ): NodePulseBackupBundle {
         val settingsDto = settingsRepository.exportSettingsForBackup(includeApiKeys = true)
         val pollingSettings = radarRepository.getPollingSettings().toBackupDto()
         val keywordRules = radarRepository.getKeywordRulesForBackup().map { it.toBackupDto() }
         val trackedTopics = radarRepository.getTrackedTopicsForBackup().map { it.toBackupDto() }
-        val blockedUsers = blockedUsersCache.getBlockedUsers().map { it.toBlockedUserBackupDto() }
+        val blockedUsers = blockedUsersCache.getBlockedUsersForUid(blocklistTargetUid).map { it.toBlockedUserBackupDto() }
         val contentFilterDto = contentFilterBackupBridge.export()
         val bookmarks = bookmarkAndHistoryRepository.getAllBookmarksForBackup()
         val drafts = draftRepository.getAllDrafts()
@@ -1578,43 +1518,24 @@ class BackupManagerImpl(
 
         val snapshot = pending.preRestoreSnapshot
         val fullSnapshot = pending.preRestoreFullSnapshot
+        val recoveryBlocklistUid = (pending.blocklistTargetUid ?: currentBlocklistSlotUid()).coerceAtLeast(0L)
+        val allCoreStages = CoreStoreStage.entries.toSet()
         return try {
             withContext(NonCancellable) {
                 val cleanlyRolledBack = if (fullSnapshot != null) {
                     rollbackFullLocalStateLocked(
                         snapshot = fullSnapshot,
-                        rollbackCoreSettings = true,
-                        rollbackCoreContentFilter = true,
-                        rollbackCoreBlockedUsers = true,
-                        rollbackCoreRadar = true,
-                        rollbackCoreBookmarks = true,
-                        rollbackCoreDrafts = true,
-                        rollbackFleet = true,
-                        rollbackRestock = true,
-                        rollbackSshVault = true,
-                        rollbackSeekMail = true,
-                        rollbackOverseasIntel = true,
-                        rollbackOverseasPromo = true,
-                        rollbackActivity = true,
-                        rollbackSellerTrust = true,
-                        rollbackOfficialTrade = true,
-                        rollbackNetBench = true,
-                        rollbackValuation = true,
-                        rollbackBaselines = true,
-                        rollbackAlertForwarding = true,
-                        rollbackRemotePushOverride = true,
+                        reachedCore = allCoreStages,
+                        reachedExtendedAdapters = buildExtendedV2Adapters(),
+                        blocklistTargetUid = recoveryBlocklistUid,
                         rollbackTgCloudFromSidecar = true,
                         primaryError = null,
                     )
                 } else {
                     rollbackLocalStateLocked(
                         snapshot = snapshot,
-                        rollbackSettings = true,
-                        rollbackContentFilter = true,
-                        rollbackBlockedUsers = true,
-                        rollbackRadar = true,
-                        rollbackBookmarks = true,
-                        rollbackDrafts = true,
+                        reachedCore = allCoreStages,
+                        blocklistTargetUid = recoveryBlocklistUid,
                         primaryError = null,
                     )
                 }
@@ -1639,22 +1560,14 @@ class BackupManagerImpl(
      */
     private suspend fun rollbackLocalStateLocked(
         snapshot: NodePulseBackupBundle,
-        rollbackSettings: Boolean,
-        rollbackContentFilter: Boolean,
-        rollbackBlockedUsers: Boolean,
-        rollbackRadar: Boolean,
-        rollbackBookmarks: Boolean,
-        rollbackDrafts: Boolean,
+        reachedCore: Set<CoreStoreStage>,
+        blocklistTargetUid: Long,
         primaryError: Throwable?,
     ): Boolean {
         val allClean = rollbackCoreStoresOnlyLocked(
             snapshot = snapshot,
-            rollbackSettings = rollbackSettings,
-            rollbackContentFilter = rollbackContentFilter,
-            rollbackBlockedUsers = rollbackBlockedUsers,
-            rollbackRadar = rollbackRadar,
-            rollbackBookmarks = rollbackBookmarks,
-            rollbackDrafts = rollbackDrafts,
+            reachedCore = reachedCore,
+            blocklistTargetUid = blocklistTargetUid,
             primaryError = primaryError,
         )
         if (allClean) {
@@ -1666,19 +1579,24 @@ class BackupManagerImpl(
 
     private suspend fun rollbackCoreStoresOnlyLocked(
         snapshot: NodePulseBackupBundle,
-        rollbackSettings: Boolean,
-        rollbackContentFilter: Boolean,
-        rollbackBlockedUsers: Boolean,
-        rollbackRadar: Boolean,
-        rollbackBookmarks: Boolean,
-        rollbackDrafts: Boolean,
+        reachedCore: Set<CoreStoreStage>,
+        blocklistTargetUid: Long,
         primaryError: Throwable?,
     ): Boolean {
+        val rollbackSettings = CoreStoreStage.SETTINGS in reachedCore
+        val rollbackContentFilter = CoreStoreStage.CONTENT_FILTER in reachedCore
+        val rollbackBlockedUsers = CoreStoreStage.BLOCKED_USERS in reachedCore
+        val rollbackRadarPolling = CoreStoreStage.RADAR_POLLING in reachedCore
+        val rollbackRadarDb = CoreStoreStage.RADAR_DB in reachedCore
+        val rollbackBookmarks = CoreStoreStage.BOOKMARKS in reachedCore
+        val rollbackDrafts = CoreStoreStage.DRAFTS in reachedCore
+
+        val radarImpl = radarRepository as? RadarRepositoryImpl
         var draftsClean = !rollbackDrafts
         var bookmarksClean = !rollbackBookmarks
-        var radarClean = !rollbackRadar
+        var radarDbClean = !rollbackRadarDb
 
-        if (rollbackDrafts || rollbackBookmarks || rollbackRadar) {
+        if (rollbackDrafts || rollbackBookmarks || rollbackRadarDb) {
             val txRollback = runCatching {
                 transactionRunner.runInTransaction {
                     if (rollbackDrafts) {
@@ -1695,13 +1613,20 @@ class BackupManagerImpl(
                         )
                         bookmarksClean = true
                     }
-                    if (rollbackRadar) {
-                        radarRepository.restoreExactSnapshot(
-                            pollingSettings = snapshot.radar.pollingSettings.toDomain(),
-                            keywordRules = snapshot.radar.keywordRules.map { it.toDomain() },
-                            trackedTopics = snapshot.radar.trackedTopics.map { it.toDomain() },
-                        )
-                        radarClean = true
+                    if (rollbackRadarDb) {
+                        if (radarImpl != null) {
+                            radarImpl.restoreExactDatabaseSnapshot(
+                                keywordRules = snapshot.radar.keywordRules.map { it.toDomain() },
+                                trackedTopics = snapshot.radar.trackedTopics.map { it.toDomain() },
+                            )
+                        } else {
+                            radarRepository.restoreExactSnapshot(
+                                pollingSettings = snapshot.radar.pollingSettings.toDomain(),
+                                keywordRules = snapshot.radar.keywordRules.map { it.toDomain() },
+                                trackedTopics = snapshot.radar.trackedTopics.map { it.toDomain() },
+                            )
+                        }
+                        radarDbClean = true
                     }
                 }
             }
@@ -1721,16 +1646,32 @@ class BackupManagerImpl(
                             bookmarkAndHistoryRepository.getAllBookmarksForBackup() == snapshot.bookmarks
                         }.getOrDefault(false)
                 }
-                if (rollbackRadar && !radarClean) {
-                    radarClean = runCatching {
-                        radarRepository.restoreExactSnapshot(
-                            pollingSettings = snapshot.radar.pollingSettings.toDomain(),
-                            keywordRules = snapshot.radar.keywordRules.map { it.toDomain() },
-                            trackedTopics = snapshot.radar.trackedTopics.map { it.toDomain() },
-                        )
+                if (rollbackRadarDb && !radarDbClean) {
+                    radarDbClean = runCatching {
+                        if (radarImpl != null) {
+                            radarImpl.restoreExactDatabaseSnapshot(
+                                keywordRules = snapshot.radar.keywordRules.map { it.toDomain() },
+                                trackedTopics = snapshot.radar.trackedTopics.map { it.toDomain() },
+                            )
+                        } else {
+                            radarRepository.restoreExactSnapshot(
+                                pollingSettings = snapshot.radar.pollingSettings.toDomain(),
+                                keywordRules = snapshot.radar.keywordRules.map { it.toDomain() },
+                                trackedTopics = snapshot.radar.trackedTopics.map { it.toDomain() },
+                            )
+                        }
                     }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
                 }
             }
+        }
+
+        // Roll back DataStore polling settings strictly outside Room's SQLite write transaction.
+        val radarPollingClean = if (!rollbackRadarPolling || radarImpl == null) {
+            true
+        } else {
+            runCatching {
+                radarImpl.updatePollingSettings { snapshot.radar.pollingSettings.toDomain() }
+            }.onFailure { primaryError?.addSuppressed(it) }.isSuccess
         }
 
         val expectedBlockedUsers = normalizeBlockedUserList(
@@ -1740,9 +1681,11 @@ class BackupManagerImpl(
             true
         } else {
             runCatching {
-                blockedUsersCache.replaceAll(expectedBlockedUsers)
+                blockedUsersCache.replaceAllForUid(blocklistTargetUid, expectedBlockedUsers)
             }.onFailure { primaryError?.addSuppressed(it) }.isSuccess ||
-                runCatching { blockedUsersCache.getBlockedUsers() == expectedBlockedUsers }.getOrDefault(false)
+                runCatching {
+                    blockedUsersCache.getBlockedUsersForUid(blocklistTargetUid) == expectedBlockedUsers
+                }.getOrDefault(false)
         }
 
         val contentFilterClean = if (!rollbackContentFilter) {
@@ -1769,13 +1712,16 @@ class BackupManagerImpl(
 
         return draftsClean &&
             bookmarksClean &&
-            radarClean &&
+            radarDbClean &&
+            radarPollingClean &&
             blockedUsersClean &&
             contentFilterClean &&
             settingsClean
     }
 
-    private suspend fun resolveBlockedUsersForExport(): List<BlockedUserBackupDto> {
+    private suspend fun resolveBlockedUsersForExport(
+        targetUid: Long = currentBlocklistSlotUid(),
+    ): List<BlockedUserBackupDto> {
         val remoteResult = try {
             userRepository.getBlockedUsers()
         } catch (ce: CancellationException) {
@@ -1786,10 +1732,10 @@ class BackupManagerImpl(
 
         val resolved = remoteResult.getOrNull()
         val finalUsers = if (resolved != null) {
-            blockedUsersCache.replaceAll(resolved)
+            blockedUsersCache.replaceAllForUid(targetUid, resolved)
             resolved
         } else {
-            blockedUsersCache.getBlockedUsers()
+            blockedUsersCache.getBlockedUsersForUid(targetUid)
         }
         return finalUsers.map { it.toBlockedUserBackupDto() }
     }

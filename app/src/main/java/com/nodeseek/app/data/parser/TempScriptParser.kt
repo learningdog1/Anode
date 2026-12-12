@@ -30,12 +30,11 @@ import java.util.Base64
 import kotlin.math.sqrt
 
 /**
- * Deserializes NodeSeek's mixed boolean / SQL `0`/`1` flag fields.
+ * Deserializes NodeSeek's mixed boolean / SQL `0`/`1` flag fields with resilient fallback.
  *
- * - `true` / `1` / `"1"` / `"true"` -> `true`
- * - `false` / `0` / `"0"` / `"false"` -> `false`
- * - `null` / `""` -> `null` (preserves unknown state when field is omitted)
- * - Other numbers (e.g. `2`, `-1`) -> throws [SerializationException]
+ * - `true` / `1` / `"1"` / `"true"` / `"yes"` -> `true`
+ * - `false` / `0` / `"0"` / `"false"` / `"no"` -> `false`
+ * - `null` / `""` / unrecognized values -> `null` (never crashes the entire `temp-script` payload)
  */
 object WebsiteFlagSerializer : KSerializer<Boolean?> {
     override val descriptor: SerialDescriptor =
@@ -47,7 +46,7 @@ object WebsiteFlagSerializer : KSerializer<Boolean?> {
         return when (val element = jsonDecoder.decodeJsonElement()) {
             is JsonNull -> null
             is JsonPrimitive -> parsePrimitive(element)
-            else -> throw SerializationException("Expected boolean or 0/1 flag, got: $element")
+            else -> null
         }
     }
 
@@ -66,15 +65,15 @@ object WebsiteFlagSerializer : KSerializer<Boolean?> {
                 return when (intVal) {
                     1 -> true
                     0 -> false
-                    else -> throw SerializationException("Invalid WebsiteFlag integer: $intVal")
+                    else -> null
                 }
             }
         }
-        return when (val text = primitive.content.trim().lowercase()) {
-            "" -> null
-            "true", "1" -> true
-            "false", "0" -> false
-            else -> throw SerializationException("Invalid WebsiteFlag value: '${primitive.content}'")
+        return when (primitive.content.trim().lowercase()) {
+            "", "null" -> null
+            "true", "1", "yes" -> true
+            "false", "0", "no" -> false
+            else -> null
         }
     }
 }
@@ -119,14 +118,14 @@ object FlexibleNullableIntSerializer : KSerializer<Int?> {
             is JsonNull -> null
             is JsonPrimitive -> {
                 if (!element.isString) {
-                    element.intOrNull ?: element.doubleOrNull?.toInt()
+                    element.intOrNull ?: element.doubleOrNull?.takeIf { it.isFinite() }?.toInt()
                 } else {
-                    val cleaned = element.content.replace(",", "").trim()
-                    if (cleaned.isEmpty()) null else cleaned.toIntOrNull()
-                        ?: throw SerializationException("Invalid integer value: '${element.content}'")
+                    parseFlexibleNumericString(element.content)
+                        ?.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                        ?.toInt()
                 }
             }
-            else -> throw SerializationException("Expected integer or numeric string, got: $element")
+            else -> null
         }
     }
 
@@ -157,20 +156,34 @@ object FlexibleNullableLongSerializer : KSerializer<Long?> {
             is JsonNull -> null
             is JsonPrimitive -> {
                 if (!element.isString) {
-                    element.longOrNull ?: element.doubleOrNull?.toLong()
+                    element.longOrNull ?: element.doubleOrNull?.takeIf { it.isFinite() }?.toLong()
                 } else {
-                    val cleaned = element.content.replace(",", "").trim()
-                    if (cleaned.isEmpty()) null else cleaned.toLongOrNull()
-                        ?: throw SerializationException("Invalid long value: '${element.content}'")
+                    parseFlexibleNumericString(element.content)
                 }
             }
-            else -> throw SerializationException("Expected long or numeric string, got: $element")
+            else -> null
         }
     }
 
     override fun serialize(encoder: Encoder, value: Long?) {
         if (value == null) encoder.encodeNull() else encoder.encodeLong(value)
     }
+}
+
+internal fun parseFlexibleNumericString(raw: String): Long? {
+    val cleaned = raw.replace(",", "").trim().lowercase()
+    if (cleaned.isEmpty()) return null
+    cleaned.toLongOrNull()?.let { return it }
+    cleaned.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { return it.toLong() }
+    val multiplier = when {
+        cleaned.endsWith("k") -> 1_000.0
+        cleaned.endsWith("w") || cleaned.endsWith("万") -> 10_000.0
+        cleaned.endsWith("m") -> 1_000_000.0
+        else -> return null
+    }
+    val numericPart = cleaned.dropLast(1).trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+        ?: return null
+    return (numericPart * multiplier).toLong()
 }
 
 object FlexibleStringSerializer : KSerializer<String?> {

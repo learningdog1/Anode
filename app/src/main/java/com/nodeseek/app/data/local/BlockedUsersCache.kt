@@ -33,12 +33,16 @@ val Context.nodePulseBlockedUsersDataStore: DataStore<Preferences> by preference
  * and updated whenever [com.nodeseek.app.domain.repository.UserRepository] fetches or mutates blocks.
  */
 interface BlockedUsersCache {
+    fun currentSlotUid(): Long = 0L
     suspend fun getBlockedUsers(): List<FloorAuthor>
+    suspend fun getBlockedUsersForUid(uid: Long): List<FloorAuthor> = getBlockedUsers()
     fun observeBlockedUsers(): Flow<List<FloorAuthor>> = flowOf(emptyList())
     fun observeBlockedUsersForUid(uid: Long): Flow<List<FloorAuthor>> = observeBlockedUsers()
     fun peekBlockedUsersForUid(uid: Long): List<FloorAuthor> = emptyList()
     suspend fun replaceAll(users: List<FloorAuthor>)
+    suspend fun replaceAllForUid(uid: Long, users: List<FloorAuthor>) = replaceAll(users)
     suspend fun mergeAll(users: List<FloorAuthor>)
+    suspend fun mergeAllForUid(uid: Long, users: List<FloorAuthor>) = mergeAll(users)
     suspend fun recordBlockedByName(username: String)
     suspend fun removeByUid(uid: Long)
     suspend fun clear() {}
@@ -74,6 +78,8 @@ class DataStoreBlockedUsersCache(
 
     private fun currentUid(): Long = accountUidProvider().coerceAtLeast(0L)
 
+    override fun currentSlotUid(): Long = currentUid()
+
     private fun keyForUid(uid: Long): Preferences.Key<String> =
         stringPreferencesKey("${KEY_BLOCKED_USERS_PREFIX}$uid")
 
@@ -94,9 +100,12 @@ class DataStoreBlockedUsersCache(
     override fun peekBlockedUsersForUid(uid: Long): List<FloorAuthor> =
         memoryCache[uid.coerceAtLeast(0L)].orEmpty()
 
-    override suspend fun getBlockedUsers(): List<FloorAuthor> {
-        val uid = currentUid()
-        return readScopedUsers(safePreferencesFlow.first(), uid)
+    override suspend fun getBlockedUsers(): List<FloorAuthor> =
+        getBlockedUsersForUid(currentUid())
+
+    override suspend fun getBlockedUsersForUid(uid: Long): List<FloorAuthor> {
+        val targetUid = uid.coerceAtLeast(0L)
+        return readScopedUsers(safePreferencesFlow.first(), targetUid)
     }
 
     override fun observeBlockedUsers(): Flow<List<FloorAuthor>> =
@@ -112,32 +121,40 @@ class DataStoreBlockedUsersCache(
     }
 
     override suspend fun replaceAll(users: List<FloorAuthor>) {
-        val uid = currentUid()
+        replaceAllForUid(currentUid(), users)
+    }
+
+    override suspend fun replaceAllForUid(uid: Long, users: List<FloorAuthor>) {
+        val targetUid = uid.coerceAtLeast(0L)
         val normalized = normalizeBlockedUserList(users)
         dataStore.edit { prefs ->
-            prefs[keyForUid(uid)] = encodeUsers(normalized)
-            if (uid == 0L) {
+            prefs[keyForUid(targetUid)] = encodeUsers(normalized)
+            if (targetUid == 0L) {
                 prefs.remove(KEY_LEGACY_BLOCKED_USERS_JSON)
             }
         }
-        memoryCache[uid] = normalized
+        memoryCache[targetUid] = normalized
     }
 
     override suspend fun mergeAll(users: List<FloorAuthor>) {
+        mergeAllForUid(currentUid(), users)
+    }
+
+    override suspend fun mergeAllForUid(uid: Long, users: List<FloorAuthor>) {
         val incoming = normalizeBlockedUserList(users)
         if (incoming.isEmpty()) return
-        val uid = currentUid()
+        val targetUid = uid.coerceAtLeast(0L)
         var mergedResult: List<FloorAuthor>? = null
         dataStore.edit { prefs ->
-            val current = readScopedUsers(prefs, uid)
+            val current = readScopedUsers(prefs, targetUid)
             val merged = mergeBlockedUserLists(existing = current, incoming = incoming)
             mergedResult = merged
-            prefs[keyForUid(uid)] = encodeUsers(merged)
-            if (uid == 0L) {
+            prefs[keyForUid(targetUid)] = encodeUsers(merged)
+            if (targetUid == 0L) {
                 prefs.remove(KEY_LEGACY_BLOCKED_USERS_JSON)
             }
         }
-        mergedResult?.let { memoryCache[uid] = it }
+        mergedResult?.let { memoryCache[targetUid] = it }
     }
 
     override suspend fun recordBlockedByName(username: String) {

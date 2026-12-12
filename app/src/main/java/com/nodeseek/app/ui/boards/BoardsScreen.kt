@@ -79,9 +79,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
@@ -95,9 +93,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.nodeseek.app.data.local.BlockedUsersCache
-import com.nodeseek.app.data.local.DataStoreBlockedUsersCache
-import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.model.FeedSort
 import com.nodeseek.app.domain.model.FloorAuthor
@@ -173,7 +168,7 @@ fun BoardsScreen(
     viewModel: BoardsViewModel = viewModel(
         factory = BoardsViewModel.factory(
             container = LocalAppContainer.current,
-            blockedUsersCache = rememberBoardsBlockedUsersCache(LocalAppContainer.current),
+            blockedUsersCache = LocalAppContainer.current.blockedUsersCache,
         )
     ),
 ) {
@@ -1417,17 +1412,6 @@ private fun ExpressiveStateCard(
             ) {
                 actions()
             }
-        }
-    }
-}
-
-@Composable
-private fun rememberBoardsBlockedUsersCache(container: AppContainer): BlockedUsersCache? {
-    if (LocalInspectionMode.current) return null
-    val appContext = LocalContext.current.applicationContext ?: return null
-    return remember(appContext, container) {
-        DataStoreBlockedUsersCache(appContext) {
-            container.sessionRepository.sessionState.value?.uid ?: 0L
         }
     }
 }

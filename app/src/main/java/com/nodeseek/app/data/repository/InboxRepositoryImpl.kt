@@ -1,5 +1,6 @@
 package com.nodeseek.app.data.repository
 
+import com.nodeseek.app.data.local.AccountInboxWatermarks
 import com.nodeseek.app.data.local.RadarWatermarkStore
 import com.nodeseek.app.data.local.RadarWatermarks
 import com.nodeseek.app.data.network.CloudflareChallengeException
@@ -2160,7 +2161,7 @@ class InboxRepositoryImpl(
     }
 
     private fun applyPersistedWatermarksMonotonicallyLocked(
-        persisted: RadarWatermarks,
+        persisted: AccountInboxWatermarks,
         onlyIfBaselineUninitialized: Boolean,
     ) {
         if ((!onlyIfBaselineUninitialized || !repliesLedger.popupBaselineInitialized) &&
@@ -2223,9 +2224,10 @@ class InboxRepositoryImpl(
                 return@synchronized
             }
             syncedNonEmittingGeneration = maxOf(syncedNonEmittingGeneration, observedGen)
-            if (persisted != null && persisted.inboxAccountUid == requestToken.uid) {
+            val snapshot = persisted?.inboxSnapshotForUid(requestToken.uid)
+            if (snapshot != null) {
                 applyPersistedWatermarksMonotonicallyLocked(
-                    persisted = persisted,
+                    persisted = snapshot,
                     onlyIfBaselineUninitialized = false,
                 )
             }
@@ -2263,9 +2265,10 @@ class InboxRepositoryImpl(
             }
             persistedBaselineCheckedForUid = viewerUid
             persistedBaselineCheckedForEpoch = requestToken.sessionEpoch
-            if (persisted != null && persisted.inboxAccountUid == viewerUid) {
+            val snapshot = persisted?.inboxSnapshotForUid(viewerUid)
+            if (snapshot != null) {
                 applyPersistedWatermarksMonotonicallyLocked(
-                    persisted = persisted,
+                    persisted = snapshot,
                     onlyIfBaselineUninitialized = true,
                 )
             }
@@ -2292,17 +2295,7 @@ class InboxRepositoryImpl(
                 if (!stillValid) {
                     return@updateWatermarks current
                 }
-                val base = if (current.inboxAccountUid != 0L && current.inboxAccountUid != viewerUid) {
-                    current.copy(
-                        inboxAccountUid = viewerUid,
-                        lastNotifiedReplyId = -1L,
-                        lastNotifiedMentionId = -1L,
-                        dmInitialized = false,
-                        lastNotifiedDmMap = emptyMap(),
-                    )
-                } else {
-                    current.copy(inboxAccountUid = viewerUid)
-                }
+                val base = current.switchToAccount(viewerUid)
                 val nextReply = if (replyWatermark != null) {
                     maxOf(base.lastNotifiedReplyId, replyWatermark)
                 } else {
@@ -2331,11 +2324,24 @@ class InboxRepositoryImpl(
                         }
                     }
                 }
+                val updatedPerUid = LinkedHashMap(base.perUid).apply {
+                    remove(viewerUid)
+                    this[viewerUid] = AccountInboxWatermarks(
+                        lastNotifiedReplyId = nextReply,
+                        lastNotifiedMentionId = nextMention,
+                        dmInitialized = nextDmInit,
+                        lastNotifiedDmMap = nextDmMap,
+                    )
+                }
                 base.copy(
                     lastNotifiedReplyId = nextReply,
                     lastNotifiedMentionId = nextMention,
                     dmInitialized = nextDmInit,
                     lastNotifiedDmMap = nextDmMap,
+                    perUid = RadarWatermarks.trimPerUidMap(
+                        map = updatedPerUid,
+                        protectedUid = viewerUid,
+                    ),
                 )
             }
         }

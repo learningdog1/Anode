@@ -86,12 +86,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -124,6 +126,7 @@ import com.nodeseek.app.domain.radar.InboxTargetResolver
 import com.nodeseek.app.domain.radar.NotificationTapTarget
 import com.nodeseek.app.domain.radar.RadarPollingSettings
 import com.nodeseek.app.domain.ssh.LiteSshExecutor
+import com.nodeseek.app.domain.update.AppUpdateManager
 import com.nodeseek.app.notifications.CopyOtpBroadcastReceiver
 import com.nodeseek.app.ui.adaptive.AdaptivePostureTransition
 import com.nodeseek.app.ui.adaptive.DualPaneDestinationKind
@@ -185,12 +188,16 @@ import com.nodeseek.app.ui.theme.pulseCard
 import com.nodeseek.app.ui.topic.TopicDetailScreen
 import com.nodeseek.app.ui.trust.LocalSellerTrustRepository
 import com.nodeseek.app.ui.update.AppUpdateDialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val SIGN_IN_URL = "https://www.nodeseek.com/signIn.html"
 private const val CHALLENGE_VERIFY_URL = "https://www.nodeseek.com/"
@@ -313,7 +320,11 @@ fun NodePulseNavHost(
         initialValue = RadarPollingSettings(),
     )
     val sharedCheckInStatus by container.checkInRepository.checkInStatus.collectAsStateWithLifecycle()
-    val updateState by container.appUpdateManager.state.collectAsStateWithLifecycle()
+    val isUpdateDialogVisible by remember(container.appUpdateManager) {
+        container.appUpdateManager.state
+            .map { it.showUpdatePrompt && it.latestRelease != null }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
 
     // Top-level 3-tab shell state
     val adaptiveLayout = LocalPulseAdaptiveLayout.current
@@ -1084,73 +1095,81 @@ fun NodePulseNavHost(
         }
     }
 
+    // Shared notification & in-app message popup routing dispatcher
+    val dispatchNotificationTapTarget: (NotificationTapTarget) -> Unit = { target ->
+        when (target) {
+            is NotificationTapTarget.OpenTopic -> {
+                val dedupKey = target.alertDedupKey
+                if (!dedupKey.isNullOrBlank()) {
+                    appScope.launch {
+                        container.radarRepository.markAlertReadByDedupKey(dedupKey)
+                    }
+                }
+                val nKind = target.notificationKind
+                val nId = target.notificationId
+                if (nKind != null && nId > 0L) {
+                    appScope.launch {
+                        container.inboxRepository.markNotificationsRead(nKind, ids = listOf(nId))
+                    }
+                }
+                openTopicFromExternal(target.topicId, target.initialFloor, target.titleHint)
+            }
+
+            is NotificationTapTarget.OpenDirectMessage -> {
+                isDetailPaneMaximized = false
+                inAppPopupState.removeWhere {
+                    it.kind == InAppMessageKind.DIRECT_MESSAGE && it.peerUid == target.peerUid
+                }
+                appScope.launch {
+                    container.inboxRepository.markThreadRead(target.peerUid)
+                }
+                navController.navigate(
+                    DirectMessageRoute(
+                        peerUid = target.peerUid,
+                        peerName = target.peerName,
+                    )
+                ) {
+                    launchSingleTop = true
+                }
+            }
+
+            NotificationTapTarget.OpenRadarAlerts -> {
+                isDetailPaneMaximized = false
+                openRadar(0)
+            }
+
+            NotificationTapTarget.OpenLiteSsh -> {
+                isDetailPaneMaximized = false
+                openLiteSsh()
+            }
+
+            is NotificationTapTarget.OpenSeekMailOtp -> {
+                isDetailPaneMaximized = false
+                if (target.otpCode.isNotBlank()) {
+                    CopyOtpBroadcastReceiver.copyOtpToClipboard(context, target.otpCode)
+                    appScope.launch {
+                        rootSnackbarHostState.showSnackbar("已复制验证码：${target.otpCode}")
+                    }
+                }
+                openSeekMail(0L, target.mailId)
+            }
+
+            is NotificationTapTarget.OpenRestockMonitor -> {
+                isDetailPaneMaximized = false
+                if (target.eventId.isNotBlank()) {
+                    appScope.launch {
+                        container.restockRepository.markEventRead(target.eventId)
+                    }
+                }
+                openRestockMonitor("", "", 1)
+            }
+        }
+    }
+
     // Native notification tap deep-link handling
     LaunchedEffect(notificationTapFlow, navController) {
         notificationTapFlow?.collect { target ->
-            when (target) {
-                is NotificationTapTarget.OpenTopic -> {
-                    val dedupKey = target.alertDedupKey
-                    if (!dedupKey.isNullOrBlank()) {
-                        appScope.launch {
-                            container.radarRepository.markAlertReadByDedupKey(dedupKey)
-                        }
-                    }
-                    val nKind = target.notificationKind
-                    val nId = target.notificationId
-                    if (nKind != null && nId > 0L) {
-                        appScope.launch {
-                            container.inboxRepository.markNotificationsRead(nKind, ids = listOf(nId))
-                        }
-                    }
-                    openTopicFromExternal(target.topicId, target.initialFloor, target.titleHint)
-                }
-
-                is NotificationTapTarget.OpenDirectMessage -> {
-                    isDetailPaneMaximized = false
-                    appScope.launch {
-                        container.inboxRepository.markThreadRead(target.peerUid)
-                    }
-                    navController.navigate(
-                        DirectMessageRoute(
-                            peerUid = target.peerUid,
-                            peerName = target.peerName,
-                        )
-                    ) {
-                        launchSingleTop = true
-                    }
-                }
-
-                NotificationTapTarget.OpenRadarAlerts -> {
-                    isDetailPaneMaximized = false
-                    openRadar(0)
-                }
-
-                NotificationTapTarget.OpenLiteSsh -> {
-                    isDetailPaneMaximized = false
-                    openLiteSsh()
-                }
-
-                is NotificationTapTarget.OpenSeekMailOtp -> {
-                    isDetailPaneMaximized = false
-                    if (target.otpCode.isNotBlank()) {
-                        CopyOtpBroadcastReceiver.copyOtpToClipboard(context, target.otpCode)
-                        appScope.launch {
-                            rootSnackbarHostState.showSnackbar("已复制验证码：${target.otpCode}")
-                        }
-                    }
-                    openSeekMail(0L, target.mailId)
-                }
-
-                is NotificationTapTarget.OpenRestockMonitor -> {
-                    isDetailPaneMaximized = false
-                    if (target.eventId.isNotBlank()) {
-                        appScope.launch {
-                            container.restockRepository.markEventRead(target.eventId)
-                        }
-                    }
-                    openRestockMonitor("", "", 1)
-                }
-            }
+            dispatchNotificationTapTarget(target)
         }
     }
 
@@ -2162,7 +2181,7 @@ fun NodePulseNavHost(
         val isPopupOverlayPaused = resolveInAppPopupOverlayPaused(
             explicitPaused = activeWebViewRequest != null ||
                 pendingLuckyDrawSpec != null ||
-                (updateState.showUpdatePrompt && updateState.latestRelease != null),
+                isUpdateDialogVisible,
             hasObservedHostWindowFocus = hasObservedHostWindowFocus,
             isHostWindowFocused = isHostWindowFocused,
         )
@@ -2171,77 +2190,7 @@ fun NodePulseNavHost(
             paused = isPopupOverlayPaused,
             onPopupClick = { popup ->
                 inAppPopupState.removeCurrentAndMatching(popup)
-                when (val target = InboxTargetResolver.toTapTarget(popup)) {
-                    is NotificationTapTarget.OpenTopic -> {
-                        val dedupKey = target.alertDedupKey
-                        if (!dedupKey.isNullOrBlank()) {
-                            appScope.launch {
-                                container.radarRepository.markAlertReadByDedupKey(dedupKey)
-                            }
-                        }
-                        val nKind = target.notificationKind
-                        val nId = target.notificationId
-                        if (nKind != null && nId > 0L) {
-                            appScope.launch {
-                                container.inboxRepository.markNotificationsRead(
-                                    kind = nKind,
-                                    ids = listOf(nId),
-                                )
-                            }
-                        }
-                        openTopicFromExternal(target.topicId, target.initialFloor, target.titleHint)
-                    }
-
-                    is NotificationTapTarget.OpenDirectMessage -> {
-                        inAppPopupState.removeWhere {
-                            it.kind == InAppMessageKind.DIRECT_MESSAGE && it.peerUid == target.peerUid
-                        }
-                        appScope.launch {
-                            container.inboxRepository.markThreadRead(target.peerUid)
-                        }
-                        navController.navigate(
-                            DirectMessageRoute(
-                                peerUid = target.peerUid,
-                                peerName = target.peerName,
-                            )
-                        ) {
-                            launchSingleTop = true
-                        }
-                    }
-
-                    NotificationTapTarget.OpenLiteSsh -> {
-                        isDetailPaneMaximized = false
-                        openLiteSsh()
-                    }
-
-                    NotificationTapTarget.OpenRadarAlerts -> {
-                        isDetailPaneMaximized = false
-                        openRadar(0)
-                    }
-
-                    is NotificationTapTarget.OpenSeekMailOtp -> {
-                        isDetailPaneMaximized = false
-                        if (target.otpCode.isNotBlank()) {
-                            CopyOtpBroadcastReceiver.copyOtpToClipboard(context, target.otpCode)
-                            appScope.launch {
-                                rootSnackbarHostState.showSnackbar("已复制验证码：${target.otpCode}")
-                            }
-                        }
-                        openSeekMail(0L, target.mailId)
-                    }
-
-                    is NotificationTapTarget.OpenRestockMonitor -> {
-                        isDetailPaneMaximized = false
-                        if (target.eventId.isNotBlank()) {
-                            appScope.launch {
-                                container.restockRepository.markEventRead(target.eventId)
-                            }
-                        }
-                        openRestockMonitor("", "", 1)
-                    }
-
-                    null -> Unit
-                }
+                InboxTargetResolver.toTapTarget(popup)?.let(dispatchNotificationTapTarget)
             },
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -2327,7 +2276,8 @@ fun NodePulseNavHost(
                     navController.currentBackStackEntry
                         ?.savedStateHandle
                         ?.set(EDITED_TOPIC_REFRESH_KEY, System.currentTimeMillis())
-                    appScope.launch {
+                    val persistentScope = container.applicationScope ?: appScope
+                    persistentScope.launch {
                         val updatedSession = container.sessionRepository.onWebViewDismissed().getOrNull()
                         if (updatedSession != null) {
                             container.inboxRepository.refreshUnreadCount()
@@ -2354,18 +2304,23 @@ fun NodePulseNavHost(
                     navController.currentBackStackEntry
                         ?.savedStateHandle
                         ?.set(EDITED_TOPIC_REFRESH_KEY, System.currentTimeMillis())
-                    appScope.launch {
+                    val persistentScope = container.applicationScope ?: appScope
+                    persistentScope.launch {
                         val refreshedSession = container.sessionRepository.onWebViewAuthCompleted().getOrNull()
                         container.forumRepository.refreshCategories(force = false)
                         if (refreshedSession != null || status.isAuthenticated) {
                             container.inboxRepository.refreshUnreadCount()
-                            if (composerSlug != null) {
-                                navController.navigate(
-                                    ComposerRoute(
-                                        editTopicId = null,
-                                        initialCategorySlug = composerSlug,
-                                    )
-                                )
+                            if (composerSlug != null && appScope.isActive) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    if (appScope.isActive) {
+                                        navController.navigate(
+                                            ComposerRoute(
+                                                editTopicId = null,
+                                                initialCategorySlug = composerSlug,
+                                            )
+                                        )
+                                    }
+                                }
                             }
                         } else if (hadPendingAddAccount && container.sessionRepository.sessionState.value == null) {
                             runCatching {
@@ -2377,44 +2332,57 @@ fun NodePulseNavHost(
             )
         }
 
-        // In-app GitHub Release update prompt dialog
-        if (activeWebViewRequest == null &&
-            updateState.showUpdatePrompt &&
-            updateState.latestRelease != null
-        ) {
-            AppUpdateDialog(
-                state = updateState,
-                onDismiss = container.appUpdateManager::dismissUpdatePrompt,
-                onIgnoreVersion = container.appUpdateManager::ignoreRelease,
-                onStartDownload = container.appUpdateManager::startDownloadAndInstall,
-                onCancelDownload = container.appUpdateManager::cancelDownload,
-                onInstallReadyApk = {
-                    val launched = container.appUpdateManager.installReadyApk()
-                    if (!launched) {
-                        appScope.launch {
-                            rootSnackbarHostState.showSnackbar("请先确认「安装未知应用」权限后重试")
-                        }
-                    }
-                },
-                onOpenUnknownSourcesSettings = {
-                    val opened = container.appUpdateManager.openUnknownSourcesSettings()
-                    if (!opened) {
-                        appScope.launch {
-                            rootSnackbarHostState.showSnackbar("无法打开系统安装权限设置，请在系统设置中手动授权")
-                        }
-                    }
-                },
-                onOpenBrowserUrl = { url ->
-                    runCatching {
-                        uriHandler.openUri(url)
-                    }.onFailure {
-                        appScope.launch {
-                            rootSnackbarHostState.showSnackbar("无法打开浏览器，请访问 $url")
-                        }
-                    }
-                },
-            )
-        }
+        // In-app GitHub Release update prompt dialog isolated into its own subscription scope
+        // so 100ms APK download progress updates never recompose the root NavHost shell.
+        AppUpdateDialogHost(
+            appUpdateManager = container.appUpdateManager,
+            suppressedByOverlay = activeWebViewRequest != null,
+            uriHandler = uriHandler,
+            onShowFeedback = { msg ->
+                appScope.launch { rootSnackbarHostState.showSnackbar(msg) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun AppUpdateDialogHost(
+    appUpdateManager: AppUpdateManager,
+    suppressedByOverlay: Boolean,
+    uriHandler: UriHandler,
+    onShowFeedback: (String) -> Unit,
+) {
+    val updateState by appUpdateManager.state.collectAsStateWithLifecycle()
+    if (!suppressedByOverlay &&
+        updateState.showUpdatePrompt &&
+        updateState.latestRelease != null
+    ) {
+        AppUpdateDialog(
+            state = updateState,
+            onDismiss = appUpdateManager::dismissUpdatePrompt,
+            onIgnoreVersion = appUpdateManager::ignoreRelease,
+            onStartDownload = appUpdateManager::startDownloadAndInstall,
+            onCancelDownload = appUpdateManager::cancelDownload,
+            onInstallReadyApk = {
+                val launched = appUpdateManager.installReadyApk()
+                if (!launched) {
+                    onShowFeedback("请先确认「安装未知应用」权限后重试")
+                }
+            },
+            onOpenUnknownSourcesSettings = {
+                val opened = appUpdateManager.openUnknownSourcesSettings()
+                if (!opened) {
+                    onShowFeedback("无法打开系统安装权限设置，请在系统设置中手动授权")
+                }
+            },
+            onOpenBrowserUrl = { url ->
+                runCatching {
+                    uriHandler.openUri(url)
+                }.onFailure {
+                    onShowFeedback("无法打开浏览器，请访问 $url")
+                }
+            },
+        )
     }
 }
 
@@ -2499,6 +2467,38 @@ private fun ChallengeVerificationBanner(
     }
 }
 
+internal class DualPaneTopicViewModelStoreHolder : ViewModel() {
+    private var activeTopicId: Long? = null
+    private var activeStore: ViewModelStore? = null
+
+    fun ownerFor(topicId: Long): ViewModelStoreOwner {
+        if (activeTopicId != topicId || activeStore == null) {
+            activeStore?.clear()
+            activeTopicId = topicId
+            activeStore = ViewModelStore()
+        }
+        val store = activeStore!!
+        return object : ViewModelStoreOwner {
+            override val viewModelStore: ViewModelStore = store
+        }
+    }
+
+    fun clearIfInactive(currentTopicId: Long?) {
+        if (currentTopicId == null || activeTopicId != currentTopicId) {
+            activeStore?.clear()
+            activeStore = null
+            activeTopicId = null
+        }
+    }
+
+    override fun onCleared() {
+        activeStore?.clear()
+        activeStore = null
+        activeTopicId = null
+        super.onCleared()
+    }
+}
+
 @Composable
 private fun AdaptiveMasterDetailContainer(
     adaptiveLayout: PulseAdaptiveLayoutInfo,
@@ -2520,6 +2520,10 @@ private fun AdaptiveMasterDetailContainer(
     onPublishSshToComposer: ((suggestedTitle: String, markdownContent: String) -> Unit)? = null,
     listContent: @Composable () -> Unit,
 ) {
+    val storeHolder: DualPaneTopicViewModelStoreHolder = viewModel()
+    LaunchedEffect(selectedPaneTopic?.topicId) {
+        storeHolder.clearIfInactive(selectedPaneTopic?.topicId)
+    }
     val movableList = remember {
         movableContentOf { render: @Composable () -> Unit ->
             render()
@@ -2542,15 +2546,8 @@ private fun AdaptiveMasterDetailContainer(
             detailPane = {
                 if (selectedPaneTopic != null) {
                     key(selectedPaneTopic.topicId) {
-                        val paneStoreOwner = remember(selectedPaneTopic.topicId) {
-                            object : ViewModelStoreOwner {
-                                override val viewModelStore: ViewModelStore = ViewModelStore()
-                            }
-                        }
-                        DisposableEffect(paneStoreOwner) {
-                            onDispose {
-                                paneStoreOwner.viewModelStore.clear()
-                            }
+                        val paneStoreOwner = remember(storeHolder, selectedPaneTopic.topicId) {
+                            storeHolder.ownerFor(selectedPaneTopic.topicId)
                         }
                         CompositionLocalProvider(LocalViewModelStoreOwner provides paneStoreOwner) {
                             TopicDetailScreen(

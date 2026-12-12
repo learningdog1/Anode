@@ -31,7 +31,6 @@ import com.nodeseek.app.domain.model.TopicSummary
 import com.nodeseek.app.domain.repository.ForumRepository
 import com.nodeseek.app.domain.repository.SettingsRepository
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -76,10 +75,10 @@ class ForumRepositoryImpl(
     )
 
     private val memoryFeedSnapshots = ConcurrentHashMap<String, CachedFeedSnapshot>()
-    private val feedInFlightMutex = Mutex()
-    private val inFlightFeedRequests = HashMap<FeedRequestKey, CompletableDeferred<Result<FeedPageResult>>>()
-    private val categoryRefreshMutex = Mutex()
-    private var inFlightCategoryRefresh: CompletableDeferred<Result<List<Category>>>? = null
+    private val feedInFlightLock = Any()
+    private val inFlightFeedRequests = HashMap<FeedRequestKey, SingleFlightExecution<FeedPageResult>>()
+    private val categoryRefreshLock = Any()
+    private var inFlightCategoryRefresh: SingleFlightExecution<List<Category>>? = null
     private var inFlightCategoryRefreshUid: Long? = null
     private val categoryMutationMutex = Mutex()
     private val categoryAuthorityEpoch = AtomicLong(0L)
@@ -198,69 +197,57 @@ class ForumRepositoryImpl(
             }
         }
 
-        val deferred: CompletableDeferred<Result<List<Category>>>
-        val isOwner: Boolean
-        categoryRefreshMutex.withLock {
+        val flight: SingleFlightExecution<List<Category>> = synchronized(categoryRefreshLock) {
             val existing = inFlightCategoryRefresh
-            if (existing != null && inFlightCategoryRefreshUid == uid) {
-                deferred = existing
-                isOwner = false
+            if (existing != null && inFlightCategoryRefreshUid == uid && existing.tryAddWaiter()) {
+                existing
             } else {
-                deferred = CompletableDeferred()
-                inFlightCategoryRefresh = deferred
+                val created = SingleFlightExecution(
+                    scope = backgroundScope,
+                    onFinished = { finished ->
+                        synchronized(categoryRefreshLock) {
+                            if (inFlightCategoryRefresh === finished) {
+                                inFlightCategoryRefresh = null
+                                inFlightCategoryRefreshUid = null
+                            }
+                        }
+                    },
+                ) {
+                    runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
+                        val targetUid = uid
+                        val startGeneration = sessionRepository.currentSessionGeneration()
+                        val response = apiClientProvider().listCategories()
+                        categoryMutationMutex.withLock {
+                            if (targetUid != currentUid || startGeneration != sessionRepository.currentSessionGeneration()) {
+                                throw NodeSeekApiException("账号会话已切换，请重试")
+                            }
+                            if (!response.success || response.data.isEmpty()) {
+                                val fallback = categoryDao.getCategories(targetUid).map(CategoryEntity::toDomain)
+                                return@withLock fallback.ifEmpty { Category.DEFAULT_CATEGORIES }
+                            }
+
+                            val existingBySlug = categoryDao.getCategories(targetUid).associateBy { it.slug }
+                            val merged = mergeWithAllCategory(response.data, existingBySlug = existingBySlug)
+                            val ordered = resolveCategoryOrder(
+                                categories = merged,
+                                customOrder = settingsRepository.getHomepageCategoryOrder(targetUid),
+                                existingBySlug = existingBySlug,
+                            )
+                            val now = clockMillis()
+                            val entities = ordered.mapIndexed { index, cat ->
+                                cat.toEntity(accountUid = targetUid, sortOrder = index, syncedAtEpochMillis = now)
+                            }
+                            categoryDao.replaceForAccount(targetUid, entities)
+                            ordered
+                        }
+                    }
+                }
+                inFlightCategoryRefresh = created
                 inFlightCategoryRefreshUid = uid
-                isOwner = true
+                created
             }
         }
-        if (!isOwner) {
-            return deferred.await()
-        }
-
-        return try {
-            val result = runDomainCatching(onChallengeDetected = sessionRepository::reportChallengeRequired) {
-                val targetUid = uid
-                val startGeneration = sessionRepository.currentSessionGeneration()
-                val response = apiClientProvider().listCategories()
-                categoryMutationMutex.withLock {
-                    if (targetUid != currentUid || startGeneration != sessionRepository.currentSessionGeneration()) {
-                        throw NodeSeekApiException("账号会话已切换，请重试")
-                    }
-                    if (!response.success || response.data.isEmpty()) {
-                        val fallback = categoryDao.getCategories(targetUid).map(CategoryEntity::toDomain)
-                        return@withLock fallback.ifEmpty { Category.DEFAULT_CATEGORIES }
-                    }
-
-                    val existingBySlug = categoryDao.getCategories(targetUid).associateBy { it.slug }
-                    val merged = mergeWithAllCategory(response.data, existingBySlug = existingBySlug)
-                    val ordered = resolveCategoryOrder(
-                        categories = merged,
-                        customOrder = settingsRepository.getHomepageCategoryOrder(targetUid),
-                        existingBySlug = existingBySlug,
-                    )
-                    val now = clockMillis()
-                    val entities = ordered.mapIndexed { index, cat ->
-                        cat.toEntity(accountUid = targetUid, sortOrder = index, syncedAtEpochMillis = now)
-                    }
-                    categoryDao.replaceForAccount(targetUid, entities)
-                    ordered
-                }
-            }
-            deferred.complete(result)
-            result
-        } catch (c: CancellationException) {
-            deferred.cancel(c)
-            throw c
-        } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
-            throw t
-        } finally {
-            categoryRefreshMutex.withLock {
-                if (inFlightCategoryRefresh === deferred) {
-                    inFlightCategoryRefresh = null
-                    inFlightCategoryRefreshUid = null
-                }
-            }
-        }
+        return flight.awaitResult()
     }
 
     override suspend fun syncHomepageCategories(): Result<List<Category>> =
@@ -943,6 +930,8 @@ class ForumRepositoryImpl(
     ): Result<TopicDetailPage> {
         val safePage = page.coerceAtLeast(1)
         val effectiveIncludeBlocked = includeBlocked || settingsRepository.settings.value.includeBlockedTopics
+        val startUid = currentUid
+        val startGeneration = sessionRepository.currentSessionGeneration()
         return try {
             val parsed = apiClientProvider().fetchThreadPage(
                 postId = topicId,
@@ -952,13 +941,17 @@ class ForumRepositoryImpl(
             val detail = parsed.toDomainDetailPage()
             detail.openingFloor?.let { commentIdToTopicId[it.commentId] = topicId }
             detail.replies.forEach { commentIdToTopicId[it.commentId] = topicId }
-            cacheDetailAsSummary(detail)
-            if (detail.isBookmarked == true && safePage == 1) {
-                bookmarkAndHistoryRepository?.saveOfflineBookmark(
-                    summary = detail.toTopicSummary(),
-                    detailSnapshot = detail,
-                    syncedWithServer = true,
-                )
+            val sessionStillMatches = currentUid == startUid &&
+                sessionRepository.currentSessionGeneration() == startGeneration
+            if (sessionStillMatches) {
+                cacheDetailAsSummary(detail)
+                if (detail.isBookmarked == true && safePage == 1) {
+                    bookmarkAndHistoryRepository?.saveOfflineBookmark(
+                        summary = detail.toTopicSummary(),
+                        detailSnapshot = detail,
+                        syncedWithServer = true,
+                    )
+                }
             }
             Result.success(detail)
         } catch (c: CancellationException) {
@@ -1116,39 +1109,27 @@ class ForumRepositoryImpl(
         requestKey: FeedRequestKey,
         block: suspend () -> Result<FeedPageResult>,
     ): Result<FeedPageResult> {
-        val deferred: CompletableDeferred<Result<FeedPageResult>>
-        val isOwner: Boolean
-        feedInFlightMutex.withLock {
+        val flight: SingleFlightExecution<FeedPageResult> = synchronized(feedInFlightLock) {
             val existing = inFlightFeedRequests[requestKey]
-            if (existing != null) {
-                deferred = existing
-                isOwner = false
+            if (existing != null && existing.tryAddWaiter()) {
+                existing
             } else {
-                deferred = CompletableDeferred()
-                inFlightFeedRequests[requestKey] = deferred
-                isOwner = true
+                val created = SingleFlightExecution(
+                    scope = backgroundScope,
+                    onFinished = { finished ->
+                        synchronized(feedInFlightLock) {
+                            if (inFlightFeedRequests[requestKey] === finished) {
+                                inFlightFeedRequests.remove(requestKey)
+                            }
+                        }
+                    },
+                    block = block,
+                )
+                inFlightFeedRequests[requestKey] = created
+                created
             }
         }
-        if (!isOwner) {
-            return deferred.await()
-        }
-        return try {
-            val result = block()
-            deferred.complete(result)
-            result
-        } catch (c: CancellationException) {
-            deferred.cancel(c)
-            throw c
-        } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
-            throw t
-        } finally {
-            feedInFlightMutex.withLock {
-                if (inFlightFeedRequests[requestKey] === deferred) {
-                    inFlightFeedRequests.remove(requestKey)
-                }
-            }
-        }
+        return flight.awaitResult()
     }
 
     private fun getMemorySnapshot(

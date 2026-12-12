@@ -236,7 +236,18 @@ class RadarRepositoryImpl(
         replaceExisting: Boolean,
     ): RadarBackupRestoreResult {
         preferencesStore.updatePollingSettings { pollingSettings }
+        return restoreDatabaseFromBackup(
+            keywordRules = keywordRules,
+            trackedTopics = trackedTopics,
+            replaceExisting = replaceExisting,
+        )
+    }
 
+    internal suspend fun restoreDatabaseFromBackup(
+        keywordRules: List<KeywordWatchRule>,
+        trackedTopics: List<TrackedTopic>,
+        replaceExisting: Boolean,
+    ): RadarBackupRestoreResult {
         val now = clockMillis()
         val existingRules = if (replaceExisting) {
             emptyList()
@@ -310,6 +321,16 @@ class RadarRepositoryImpl(
         trackedTopics: List<TrackedTopic>,
     ) {
         preferencesStore.updatePollingSettings { pollingSettings }
+        restoreExactDatabaseSnapshot(
+            keywordRules = keywordRules,
+            trackedTopics = trackedTopics,
+        )
+    }
+
+    internal suspend fun restoreExactDatabaseSnapshot(
+        keywordRules: List<KeywordWatchRule>,
+        trackedTopics: List<TrackedTopic>,
+    ) {
         radarDao.replaceAllKeywordRules(keywordRules.map { it.toEntity() })
         radarDao.replaceAllTrackedTopics(trackedTopics.map { it.toEntity() })
     }

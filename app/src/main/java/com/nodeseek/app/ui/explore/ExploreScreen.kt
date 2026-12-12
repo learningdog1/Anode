@@ -80,8 +80,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -93,9 +91,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.nodeseek.app.data.local.BlockedUsersCache
-import com.nodeseek.app.data.local.DataStoreBlockedUsersCache
-import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.di.LocalAppContainer
 import com.nodeseek.app.domain.digest.AwayDigestState
 import com.nodeseek.app.domain.model.Category
@@ -169,7 +164,7 @@ fun ExploreScreen(
         factory = ExploreViewModel.factory(
             container = LocalAppContainer.current,
             initialCategorySlug = externalCategorySlug.orEmpty(),
-            blockedUsersCache = rememberExploreBlockedUsersCache(LocalAppContainer.current),
+            blockedUsersCache = LocalAppContainer.current.blockedUsersCache,
         )
     ),
 ) {
@@ -1472,17 +1467,6 @@ private fun ExploreRssFallbackCard(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun rememberExploreBlockedUsersCache(container: AppContainer): BlockedUsersCache? {
-    if (LocalInspectionMode.current) return null
-    val appContext = LocalContext.current.applicationContext ?: return null
-    return remember(appContext, container) {
-        DataStoreBlockedUsersCache(appContext) {
-            container.sessionRepository.sessionState.value?.uid ?: 0L
         }
     }
 }

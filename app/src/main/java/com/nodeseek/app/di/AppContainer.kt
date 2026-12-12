@@ -4,6 +4,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import com.nodeseek.app.data.fleet.DomainRdapClient
 import com.nodeseek.app.data.fleet.FleetWorkScheduler
 import com.nodeseek.app.data.fleet.JvmTlsCertificateInspector
+import com.nodeseek.app.data.local.BlockedUsersCache
 import com.nodeseek.app.data.netbench.NetBenchHistoryStore
 import com.nodeseek.app.data.network.AvatarCacheCoordinator
 import com.nodeseek.app.data.restock.FlareSolverrClient
@@ -67,6 +68,7 @@ import com.nodeseek.app.domain.valuation.TradeMarketReferenceRepository
 import com.nodeseek.app.domain.widget.NoOpWidgetSnapshotRepository
 import com.nodeseek.app.domain.widget.WidgetSnapshotRepository
 import com.nodeseek.app.notifications.PulseNotificationDispatcher
+import kotlinx.coroutines.CoroutineScope
 import okhttp3.CookieJar
 import okhttp3.OkHttpClient
 
@@ -142,6 +144,10 @@ interface AppContainer {
         get() = DefaultAvatarCacheCoordinatorHolder.instance
     val multiAccountManager: MultiAccountManager
         get() = NoOpMultiAccountManager
+    val blockedUsersCache: BlockedUsersCache?
+        get() = null
+    val applicationScope: CoroutineScope?
+        get() = null
 }
 
 private object DefaultAvatarCacheCoordinatorHolder {

@@ -123,17 +123,44 @@ class TempScriptParserTest {
         assertEquals(true, reply.hot)
     }
 
-    @Test(expected = SerializationException::class)
-    fun `WebsiteFlagSerializer rejects out-of-range integers`() {
-        val badJson = """
+    @Test
+    fun `WebsiteFlagSerializer and flexible numeric serializers degrade gracefully without crashing entire page`() {
+        val messyJson = """
             {
+              "user": {
+                "member_id": 101,
+                "member_name": "ResilientUser",
+                "coin": "1.6k",
+                "nPost": "--",
+                "nComment": {"unexpected": true}
+              },
               "allCategory": [
-                { "key": "daily", "cn_text": "日常", "adminOnly": 2 }
-              ]
+                { "key": "daily", "cn_text": "日常", "adminOnly": 2, "customizable": "yes", "showInIndex": "no" }
+              ],
+              "postData": {
+                "postId": 999,
+                "title": "容错解析测试",
+                "views": "2.5k",
+                "locked": "unexpected_flag",
+                "collected": {"nested": 1},
+                "comments": []
+              }
             }
         """.trimIndent()
-        val encoded = Base64.getEncoder().encodeToString(badJson.toByteArray(Charsets.UTF_8))
-        TempScriptParser.decodeBase64Config(encoded)
+        val encoded = Base64.getEncoder().encodeToString(messyJson.toByteArray(Charsets.UTF_8))
+        val parsed = TempScriptParser.decodeBase64Config(encoded)
+
+        assertEquals(1600, parsed.user?.coin)
+        assertEquals(0, parsed.user?.nPost)
+        assertEquals(0, parsed.user?.nComment)
+        val daily = parsed.allCategory!!.single()
+        assertEquals("daily", daily.key)
+        assertNull(daily.adminOnly)
+        assertEquals(true, daily.customizable)
+        assertEquals(false, daily.showInIndex)
+        assertEquals(2500, parsed.postData?.views)
+        assertNull(parsed.postData?.locked)
+        assertNull(parsed.postData?.collected)
     }
 
     @Test

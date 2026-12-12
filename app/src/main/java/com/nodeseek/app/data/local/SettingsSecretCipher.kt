@@ -5,9 +5,15 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -166,41 +172,92 @@ class SoftwareSettingsSecretCipher(
 
         @Synchronized
         fun loadOrCreateFromFile(keyFile: File): SoftwareSettingsSecretCipher {
-            val existing = runCatching {
-                if (keyFile.isFile) {
-                    val decoded = Base64.getDecoder().decode(keyFile.readText(Charsets.UTF_8).trim())
-                    if (decoded.size == 32) decoded else null
-                } else {
-                    null
+            if (keyFile.exists()) {
+                if (!keyFile.isFile) {
+                    throw IOException("Fallback secret key path is not a regular file: ${keyFile.absolutePath}")
                 }
-            }.getOrNull()
-            if (existing != null) {
-                return SoftwareSettingsSecretCipher(existing)
+                val rawText = try {
+                    keyFile.readText(Charsets.UTF_8).trim()
+                } catch (e: IOException) {
+                    throw IOException("Failed to read existing fallback secret key file: ${keyFile.absolutePath}", e)
+                }
+                val decoded = try {
+                    Base64.getDecoder().decode(rawText)
+                } catch (e: IllegalArgumentException) {
+                    throw IOException("Existing fallback secret key file is not valid Base64: ${keyFile.absolutePath}", e)
+                }
+                if (decoded.size != 32) {
+                    throw IOException(
+                        "Existing fallback secret key file has invalid length (${decoded.size} bytes): ${keyFile.absolutePath}",
+                    )
+                }
+                return SoftwareSettingsSecretCipher(decoded)
             }
+
             val fresh = randomKey()
-            keyFile.parentFile?.mkdirs()
-            val encoded = Base64.getEncoder().encodeToString(fresh).toByteArray(Charsets.UTF_8)
-            val tmpFile = File(keyFile.parentFile, "${keyFile.name}.tmp")
-            FileOutputStream(tmpFile).use { fos ->
-                fos.write(encoded)
-                fos.fd.sync()
+            val parent = keyFile.parentFile
+            if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
+                throw IOException("Failed to create fallback secret key directory: ${parent.absolutePath}")
             }
-            if (!tmpFile.renameTo(keyFile)) {
-                FileOutputStream(keyFile).use { fos ->
+            val encoded = Base64.getEncoder().encodeToString(fresh).toByteArray(Charsets.UTF_8)
+            val tmpFile = File(parent ?: File("."), "${keyFile.name}.tmp")
+            try {
+                FileOutputStream(tmpFile).use { fos ->
                     fos.write(encoded)
                     fos.fd.sync()
                 }
-                tmpFile.delete()
+                if (keyFile.exists()) {
+                    runCatching { tmpFile.delete() }
+                    return loadOrCreateFromFile(keyFile)
+                }
+                try {
+                    Files.move(
+                        tmpFile.toPath(),
+                        keyFile.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: FileAlreadyExistsException) {
+                    runCatching { tmpFile.delete() }
+                    return loadOrCreateFromFile(keyFile)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    if (keyFile.exists()) {
+                        runCatching { tmpFile.delete() }
+                        return loadOrCreateFromFile(keyFile)
+                    }
+                    try {
+                        Files.move(tmpFile.toPath(), keyFile.toPath())
+                    } catch (_: FileAlreadyExistsException) {
+                        runCatching { tmpFile.delete() }
+                        return loadOrCreateFromFile(keyFile)
+                    }
+                }
+            } catch (t: Throwable) {
+                runCatching { tmpFile.delete() }
+                if (t is IOException) throw t
+                throw IOException("Failed to persist fallback secret key file: ${keyFile.absolutePath}", t)
             }
             return SoftwareSettingsSecretCipher(fresh)
         }
     }
 }
 
-private class CompositeSettingsSecretCipher(
-    private val keystoreCipher: AndroidKeystoreSettingsCipher?,
-    private val softwareCipher: SoftwareSettingsSecretCipher?,
+internal class CompositeSettingsSecretCipher(
+    private val keystoreCipher: SettingsSecretCipher?,
+    private val softwareCipherResolver: () -> SettingsSecretCipher,
 ) : SettingsSecretCipher {
+
+    @Volatile
+    private var cachedSoftwareCipher: SettingsSecretCipher? = null
+
+    private fun resolveSoftwareCipher(): SettingsSecretCipher {
+        cachedSoftwareCipher?.let { return it }
+        synchronized(this) {
+            cachedSoftwareCipher?.let { return it }
+            val loaded = softwareCipherResolver()
+            cachedSoftwareCipher = loaded
+            return loaded
+        }
+    }
 
     override fun encrypt(plainText: String): String {
         val trimmed = plainText.trim()
@@ -209,8 +266,11 @@ private class CompositeSettingsSecretCipher(
             val encrypted = runCatching { aks.encrypt(trimmed) }.getOrNull()
             if (!encrypted.isNullOrBlank()) return encrypted
         }
-        val sw = softwareCipher
-            ?: throw IllegalStateException("No available cipher to encrypt settings API key")
+        val sw = try {
+            resolveSoftwareCipher()
+        } catch (t: Throwable) {
+            throw IllegalStateException("No available persistent cipher to encrypt secret: ${t.message}", t)
+        }
         return sw.encrypt(trimmed)
     }
 
@@ -219,30 +279,52 @@ private class CompositeSettingsSecretCipher(
         if (trimmed.isEmpty()) return ""
         return when {
             trimmed.startsWith(SettingsSecretCipher.PREFIX_AKS) ->
-                keystoreCipher?.decrypt(trimmed).orEmpty()
+                runCatching { keystoreCipher?.decrypt(trimmed).orEmpty() }.getOrDefault("")
             trimmed.startsWith(SettingsSecretCipher.PREFIX_SW) ->
-                softwareCipher?.decrypt(trimmed).orEmpty()
+                runCatching { resolveSoftwareCipher().decrypt(trimmed) }.getOrDefault("")
             else -> trimmed
         }
     }
 }
 
 object SettingsSecretCipherFactory {
-    private const val FALLBACK_KEY_FILE_NAME = ".anode_settings_secret_sw.key"
+    internal const val FALLBACK_KEY_FILE_NAME = ".anode_settings_secret_sw.key"
 
-    fun createDefault(context: Context? = null): SettingsSecretCipher {
-        val aks = AndroidKeystoreSettingsCipher().takeIf { it.isAvailable() }
-        val sw = if (context != null) {
-            val baseDir = runCatching { context.noBackupFilesDir }.getOrNull() ?: context.filesDir
-            runCatching {
-                SoftwareSettingsSecretCipher.loadOrCreateFromFile(File(baseDir, FALLBACK_KEY_FILE_NAME))
-            }.getOrNull()
-        } else {
-            SoftwareSettingsSecretCipher.defaultJvmCipher()
-        }
-        return CompositeSettingsSecretCipher(
-            keystoreCipher = aks,
-            softwareCipher = sw ?: SoftwareSettingsSecretCipher.defaultJvmCipher(),
+    private val cachedByKeyPath = ConcurrentHashMap<String, SettingsSecretCipher>()
+    private val jvmDefaultCipher: SettingsSecretCipher by lazy {
+        CompositeSettingsSecretCipher(
+            keystoreCipher = AndroidKeystoreSettingsCipher(),
+            softwareCipherResolver = { SoftwareSettingsSecretCipher.defaultJvmCipher() },
         )
     }
+
+    fun createDefault(context: Context? = null): SettingsSecretCipher {
+        if (context == null) {
+            return jvmDefaultCipher
+        }
+        val appContext = context.applicationContext ?: context
+        val baseDir = runCatching { appContext.noBackupFilesDir }.getOrNull()
+            ?: runCatching { appContext.filesDir }.getOrNull()
+        val keyFile = baseDir?.let { File(it, FALLBACK_KEY_FILE_NAME) }
+        if (keyFile == null) {
+            return CompositeSettingsSecretCipher(
+                keystoreCipher = AndroidKeystoreSettingsCipher(),
+                softwareCipherResolver = {
+                    throw IOException("Persistent files directory is unavailable for fallback secret key")
+                },
+            )
+        }
+        val cacheKey = runCatching { keyFile.canonicalPath }.getOrDefault(keyFile.absolutePath)
+        return cachedByKeyPath.computeIfAbsent(cacheKey) {
+            createForFallbackKeyFile(keyFile)
+        }
+    }
+
+    internal fun createForFallbackKeyFile(
+        keyFile: File,
+        keystoreCipher: SettingsSecretCipher? = AndroidKeystoreSettingsCipher(),
+    ): SettingsSecretCipher = CompositeSettingsSecretCipher(
+        keystoreCipher = keystoreCipher,
+        softwareCipherResolver = { SoftwareSettingsSecretCipher.loadOrCreateFromFile(keyFile) },
+    )
 }
