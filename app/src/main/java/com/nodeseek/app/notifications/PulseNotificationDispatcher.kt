@@ -25,6 +25,8 @@ import com.nodeseek.app.navigation.ActivityRoute
 import com.nodeseek.app.navigation.AppDestination
 import com.nodeseek.app.navigation.OverseasIntelDetailRoute
 import com.nodeseek.app.navigation.OverseasIntelRoute
+import com.nodeseek.app.navigation.RestockMonitorRoute
+import com.nodeseek.app.navigation.TelegramBotRoute
 import com.nodeseek.app.navigation.TopicDetailRoute
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -119,6 +121,15 @@ open class PulseNotificationDispatcher(
                     description = "开启「新活动通知」后，发现新的社区抽奖、福利与专题活动时推送提醒"
                     enableVibration(true)
                     setShowBadge(true)
+                },
+                NotificationChannel(
+                    CHANNEL_CLOUD_HOST_HEALTH,
+                    CHANNEL_CLOUD_HOST_HEALTH_NAME,
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = "当 7×24 云端监控或补货托管 VPS 失联并自动切换本机兜底巡检时通知"
+                    enableVibration(false)
+                    setShowBadge(false)
                 },
             )
             manager.createNotificationChannels(channels)
@@ -644,6 +655,62 @@ open class PulseNotificationDispatcher(
         notifySafely(ID_COMMUNITY_ACTIVITY_SUMMARY, notification)
     }
 
+    /**
+     * Posts a deduplicated status notification when a background health check detects that
+     * a 24/7 cloud-hosted daemon (Telegram Cloud Monitor and/or VPS Restock Cloud) has entered
+     * `OFFLINE_FALLBACK` and local Android WorkManager fallback polling has automatically resumed.
+     */
+    open fun postCloudHostOfflineFallbackNotification(
+        notificationId: Int,
+        title: String,
+        summaryLine: String,
+        bigText: String,
+        openTelegramBotSettings: Boolean = true,
+    ) {
+        if (title.isBlank() || !canPostNotification()) return
+        ensureChannels()
+
+        val tapIntent = createCloudHostFallbackTapIntent(
+            context = appContext,
+            openTelegramBotSettings = openTelegramBotSettings,
+        )
+        val pendingIntent = PendingIntent.getActivity(
+            appContext,
+            notificationId,
+            tapIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_CLOUD_HOST_HEALTH)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle(title)
+            .setContentText(summaryLine)
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .setBigContentTitle(title)
+                    .bigText(bigText.ifBlank { summaryLine }),
+            )
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        notifySafely(notificationId, notification)
+    }
+
+    /**
+     * Dismisses an active cloud-host offline fallback notification once the remote VPS recovers
+     * or cloud hosting is disabled/unbound.
+     */
+    open fun cancelCloudHostOfflineFallbackNotification(notificationId: Int) {
+        runCatching {
+            NotificationManagerCompat.from(appContext).cancel(notificationId)
+        }
+    }
+
     private fun canPostNotification(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -693,6 +760,13 @@ open class PulseNotificationDispatcher(
         const val CHANNEL_OVERSEAS_PROMOS_NAME = "海外情报促销推送"
         const val CHANNEL_COMMUNITY_ACTIVITIES = "pulse_community_activities"
         const val CHANNEL_COMMUNITY_ACTIVITIES_NAME = "社区活动提醒"
+        const val CHANNEL_CLOUD_HOST_HEALTH = "pulse_cloud_host_health"
+        const val CHANNEL_CLOUD_HOST_HEALTH_NAME = "云端托管主机状态提醒"
+
+        const val ACTION_OPEN_CLOUD_HOST_FALLBACK = "com.nodeseek.app.action.OPEN_CLOUD_HOST_FALLBACK"
+        private const val EXTRA_CLOUD_HOST_TARGET = "com.nodeseek.app.extra.CLOUD_HOST_TARGET"
+        const val TARGET_CLOUD_TELEGRAM_BOT = "telegram_bot"
+        const val TARGET_CLOUD_RESTOCK_MONITOR = "restock_monitor"
 
         private val LEGACY_LOW_IMPORTANCE_CHANNEL_IDS = listOf(
             "pulse_keyword_alerts",
@@ -750,6 +824,11 @@ open class PulseNotificationDispatcher(
         const val ID_OVERSEAS_PROMO_SUMMARY = 79_100
         internal const val BASE_ID_COMMUNITY_ACTIVITY = 80_000
         const val ID_COMMUNITY_ACTIVITY_SUMMARY = 89_100
+        // Keep cloud-host fallback status IDs strictly in the 100_000+ band to avoid
+        // colliding with OtpWatchNotificationHelper (90_100..98_999).
+        const val ID_CLOUD_HOST_TG_OFFLINE = 100_100
+        const val ID_CLOUD_HOST_RESTOCK_OFFLINE = 100_101
+        const val ID_CLOUD_HOST_SHARED_OFFLINE = 100_102
 
         internal fun notificationIdForKey(key: String, baseOffset: Int): Int {
             val masked = key.hashCode() and 0x00FF_FFFF
@@ -1242,6 +1321,34 @@ open class PulseNotificationDispatcher(
                 }
                 else -> null
             }
+        }
+
+        fun createCloudHostFallbackTapIntent(
+            context: Context,
+            openTelegramBotSettings: Boolean,
+        ): Intent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_CLOUD_HOST_FALLBACK
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(
+                EXTRA_CLOUD_HOST_TARGET,
+                if (openTelegramBotSettings) TARGET_CLOUD_TELEGRAM_BOT else TARGET_CLOUD_RESTOCK_MONITOR,
+            )
+        }
+
+        fun parseCloudHostFallbackDestination(intent: Intent?): AppDestination? {
+            if (intent == null || intent.action != ACTION_OPEN_CLOUD_HOST_FALLBACK) return null
+            return when (intent.getStringExtra(EXTRA_CLOUD_HOST_TARGET)?.trim()) {
+                TARGET_CLOUD_RESTOCK_MONITOR -> RestockMonitorRoute(initialTab = 0)
+                else -> TelegramBotRoute
+            }
+        }
+
+        fun clearCloudHostFallbackExtras(intent: Intent?) {
+            if (intent == null) return
+            if (intent.action == ACTION_OPEN_CLOUD_HOST_FALLBACK) {
+                intent.action = null
+            }
+            intent.removeExtra(EXTRA_CLOUD_HOST_TARGET)
         }
     }
 }

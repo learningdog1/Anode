@@ -1,8 +1,11 @@
 package com.nodeseek.app.ui.telegram
 
 import com.nodeseek.app.domain.alerts.AlertForwarder
+import com.nodeseek.app.domain.alerts.AlertForwardingChannel
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
+import com.nodeseek.app.domain.alerts.AlertForwardingDiagnostics
 import com.nodeseek.app.domain.alerts.BarkForwardConfig
+import com.nodeseek.app.domain.alerts.ChannelDeliveryDiagnostic
 import com.nodeseek.app.domain.alerts.ChannelDeliveryResult
 import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.alerts.TelegramBotProfile
@@ -411,11 +414,106 @@ class TelegramBotViewModelTest {
         assertEquals("会话", formatTelegramChatTypeLabel(""))
     }
 
+    @Test
+    fun `delivery diagnostics banner reflects hidden, idle, healthy, failure, clear alert, and one-tap retest`() =
+        runTest(testDispatcher) {
+            val fake = FakeAlertForwarder(AlertForwardingConfig())
+            val viewModel = TelegramBotViewModel(fake)
+            advanceUntilIdle()
+
+            // 1. Unconfigured + no diagnostic records -> hidden
+            val initialModel = viewModel.uiState.value.deliveryDiagnosticsCardModel
+            assertFalse(initialModel.visible)
+            assertEquals(AlertDeliveryDiagnosticsTone.HIDDEN, initialModel.tone)
+
+            // 2. Configured Telegram Bot with no records yet -> visible IDLE strip
+            fake.emitConfig(
+                AlertForwardingConfig(
+                    enabled = true,
+                    telegram = TelegramForwardConfig(
+                        enabled = true,
+                        botToken = "123456:SuperSecretBotToken99",
+                        chatId = "10086",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            val idleModel = viewModel.uiState.value.deliveryDiagnosticsCardModel
+            assertTrue(idleModel.visible)
+            assertEquals(AlertDeliveryDiagnosticsTone.IDLE_NO_RECORDS, idleModel.tone)
+            assertTrue(idleModel.canRetest)
+
+            // 3. Background delivery failure (lastFailureAt > lastSuccessAt) -> FAILURE card with redacted summary
+            fake.emitDiagnostics(
+                AlertForwardingDiagnostics(
+                    telegram = ChannelDeliveryDiagnostic(
+                        lastSuccessAtEpochMillis = 1_765_000_000_000L,
+                        lastFailureAtEpochMillis = 1_765_000_120_000L,
+                        lastErrorSummary = "HTTP 401 https://api.telegram.org/bot123456:SuperSecretBotToken99/sendMessage",
+                        lastEventTitleOrType = "帖子回复",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            val failModel = viewModel.uiState.value.deliveryDiagnosticsCardModel
+            assertTrue(failModel.visible)
+            assertEquals(AlertDeliveryDiagnosticsTone.FAILURE, failModel.tone)
+            assertEquals(1, failModel.failingItems.size)
+            assertFalse(
+                "UI diagnostic summary must never expose raw bot token",
+                failModel.failingItems.single().sanitizedErrorSummary.orEmpty().contains("SuperSecretBotToken99"),
+            )
+
+            // 4. One-tap clear diagnostics resets failure alert and falls back to HEALTHY (preserving prior success)
+            viewModel.clearDeliveryDiagnostics()
+            advanceUntilIdle()
+            val clearedModel = viewModel.uiState.value.deliveryDiagnosticsCardModel
+            assertEquals(AlertDeliveryDiagnosticsTone.HEALTHY, clearedModel.tone)
+            assertTrue(clearedModel.failingItems.isEmpty())
+            assertEquals(1, clearedModel.healthyItems.size)
+
+            // 5. Retest from Telegram failure invokes sendTelegramTestNotification
+            fake.emitDiagnostics(
+                AlertForwardingDiagnostics(
+                    telegram = ChannelDeliveryDiagnostic(
+                        lastFailureAtEpochMillis = 1_765_000_200_000L,
+                        lastErrorSummary = "Timeout",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            viewModel.retestDeliveryFromDiagnostics()
+            advanceUntilIdle()
+            assertEquals(1, fake.testNotificationCalls.size)
+
+            // 6. Bark failure with Bark enabled triggers sendTestAlert() instead of Telegram-only test
+            fake.emitConfig(
+                fake.configFlow.value.copy(
+                    bark = BarkForwardConfig(enabled = true, deviceKey = "bark-key-1"),
+                ),
+            )
+            fake.emitDiagnostics(
+                AlertForwardingDiagnostics(
+                    bark = ChannelDeliveryDiagnostic(
+                        lastFailureAtEpochMillis = 1_765_000_300_000L,
+                        lastErrorSummary = "HTTP 502",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            viewModel.retestDeliveryFromDiagnostics()
+            advanceUntilIdle()
+            assertEquals(1, fake.sendTestAlertCallCount)
+        }
+
     private class FakeAlertForwarder(
         initialConfig: AlertForwardingConfig = AlertForwardingConfig(),
     ) : AlertForwarder {
         private val _configFlow = MutableStateFlow(initialConfig)
         override val configFlow: StateFlow<AlertForwardingConfig> = _configFlow.asStateFlow()
+
+        private val _diagnosticsFlow = MutableStateFlow(AlertForwardingDiagnostics())
+        override val diagnosticsFlow: StateFlow<AlertForwardingDiagnostics> = _diagnosticsFlow.asStateFlow()
 
         var verifyResult: Result<TelegramBotProfile> = Result.failure(IllegalStateException("not stubbed"))
         var detectChatsResult: Result<List<TelegramDetectedChat>> = Result.success(emptyList())
@@ -424,6 +522,7 @@ class TelegramBotViewModelTest {
             success = true,
             httpStatus = 200,
         )
+        var sendTestAlertCallCount: Int = 0
 
         val verifyCalls = mutableListOf<Pair<String, String>>()
         val detectChatsCalls = mutableListOf<Pair<String, String>>()
@@ -433,13 +532,36 @@ class TelegramBotViewModelTest {
             _configFlow.value = config
         }
 
+        fun emitDiagnostics(diagnostics: AlertForwardingDiagnostics) {
+            _diagnosticsFlow.value = diagnostics
+        }
+
         override suspend fun updateConfig(transform: (AlertForwardingConfig) -> AlertForwardingConfig) {
             _configFlow.update(transform)
         }
 
+        override suspend fun clearDeliveryDiagnostics(channel: AlertForwardingChannel?) {
+            _diagnosticsFlow.update { current ->
+                if (channel == null) {
+                    AlertForwardingDiagnostics(
+                        telegram = current.telegram.clearedFailure(),
+                        bark = current.bark.clearedFailure(),
+                        webhook = current.webhook.clearedFailure(),
+                    )
+                } else {
+                    current.withChannel(channel, current.forChannel(channel).clearedFailure())
+                }
+            }
+        }
+
         override suspend fun forward(event: ForwardableAlertEvent): List<ChannelDeliveryResult> = emptyList()
 
-        override suspend fun sendTestAlert(): List<ChannelDeliveryResult> = emptyList()
+        override suspend fun sendTestAlert(): List<ChannelDeliveryResult> {
+            sendTestAlertCallCount += 1
+            return listOf(
+                ChannelDeliveryResult(channelName = "Bark", success = true, httpStatus = 200),
+            )
+        }
 
         override suspend fun verifyTelegramBot(
             botToken: String,

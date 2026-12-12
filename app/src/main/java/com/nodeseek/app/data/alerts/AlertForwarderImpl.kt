@@ -1,10 +1,14 @@
 package com.nodeseek.app.data.alerts
 
+import com.nodeseek.app.domain.alerts.AlertErrorSanitizer
 import com.nodeseek.app.domain.alerts.AlertForwarder
+import com.nodeseek.app.domain.alerts.AlertForwardingChannel
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
+import com.nodeseek.app.domain.alerts.AlertForwardingDiagnostics
 import com.nodeseek.app.domain.alerts.AlertHttpRequestSpec
 import com.nodeseek.app.domain.alerts.AlertUrlValidator
 import com.nodeseek.app.domain.alerts.BarkFormatter
+import com.nodeseek.app.domain.alerts.ChannelDeliveryDiagnostic
 import com.nodeseek.app.domain.alerts.ChannelDeliveryResult
 import com.nodeseek.app.domain.alerts.ForwardableAlertEvent
 import com.nodeseek.app.domain.alerts.TelegramBotFormatter
@@ -78,8 +82,17 @@ class AlertForwarderImpl(
     override val configFlow: StateFlow<AlertForwardingConfig>
         get() = store.configFlow
 
+    override val diagnosticsFlow: StateFlow<AlertForwardingDiagnostics>
+        get() = store.diagnosticsFlow
+
+    override suspend fun ensureLoaded(): AlertForwardingConfig = store.ensureLoaded()
+
     override suspend fun updateConfig(transform: (AlertForwardingConfig) -> AlertForwardingConfig) {
         store.updateConfig(transform)
+    }
+
+    override suspend fun clearDeliveryDiagnostics(channel: AlertForwardingChannel?) {
+        store.clearDiagnostics(channel)
     }
 
     override suspend fun forward(event: ForwardableAlertEvent): List<ChannelDeliveryResult> {
@@ -96,13 +109,20 @@ class AlertForwarderImpl(
         if (!includeTelegram && !includeBark && !includeWebhook) {
             return emptyList()
         }
-        return dispatchToChannels(
+        val results = dispatchToChannels(
             config = config,
             event = event,
             includeTelegram = includeTelegram,
             includeBark = includeBark,
             includeWebhook = includeWebhook,
         )
+        recordDeliveryDiagnostics(
+            results = results,
+            event = event,
+            isTest = false,
+            config = config,
+        )
+        return results
     }
 
     override suspend fun sendTestAlert(): List<ChannelDeliveryResult> {
@@ -114,13 +134,20 @@ class AlertForwarderImpl(
             flagEmoji = "🚀",
             occurredAtEpochMillis = clockMillis(),
         )
-        return dispatchToChannels(
+        val results = dispatchToChannels(
             config = config,
             event = testEvent,
             includeTelegram = config.telegram.enabled,
             includeBark = config.bark.enabled,
             includeWebhook = config.webhook.enabled,
         )
+        recordDeliveryDiagnostics(
+            results = results,
+            event = testEvent,
+            isTest = true,
+            config = config,
+        )
+        return results
     }
 
     override suspend fun verifyTelegramBot(
@@ -149,18 +176,24 @@ class AlertForwarderImpl(
                 .get()
                 .build()
             val (status, isSuccessful, bodyStr) = executeRawRequest(request)
+            val tgDraftForRedaction = TelegramForwardConfig(botToken = token, apiBaseUrl = apiBaseUrl)
             if (!isSuccessful) {
-                return@withContext Result.failure(
-                    IOException(extractErrorDetail(bodyStr) ?: "HTTP $status"),
-                )
+                val safeDetail = AlertErrorSanitizer.sanitizeErrorSummary(
+                    rawMessage = extractErrorDetail(bodyStr) ?: "HTTP $status",
+                    extraTelegramConfig = tgDraftForRedaction,
+                ) ?: "HTTP $status"
+                return@withContext Result.failure(IOException(safeDetail))
             }
             val root = runCatching { Json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
                 ?: return@withContext Result.failure(IOException("Telegram getMe 响应格式无效"))
             val ok = root["ok"]?.jsonPrimitive?.booleanOrNull == true
             if (!ok) {
-                val desc = root["description"]?.jsonPrimitive?.contentOrNull
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "Telegram API 返回失败"
+                val desc = AlertErrorSanitizer.sanitizeErrorSummary(
+                    rawMessage = root["description"]?.jsonPrimitive?.contentOrNull
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "Telegram API 返回失败",
+                    extraTelegramConfig = tgDraftForRedaction,
+                ) ?: "Telegram API 返回失败"
                 return@withContext Result.failure(IOException(desc))
             }
             val resultObj = (root["result"] as? JsonObject)
@@ -188,7 +221,11 @@ class AlertForwarderImpl(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            Result.failure(t)
+            val safeMsg = AlertErrorSanitizer.sanitizeErrorSummary(
+                rawMessage = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName,
+                extraTelegramConfig = TelegramForwardConfig(botToken = botToken.trim(), apiBaseUrl = apiBaseUrl),
+            ) ?: t::class.java.simpleName
+            Result.failure(IOException(safeMsg, t))
         }
     }
 
@@ -232,18 +269,24 @@ class AlertForwarderImpl(
                 .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             val (status, isSuccessful, bodyStr) = executeRawRequest(request)
+            val tgDraftForRedaction = TelegramForwardConfig(botToken = token, apiBaseUrl = apiBaseUrl)
             if (!isSuccessful) {
-                return@withContext Result.failure(
-                    IOException(extractErrorDetail(bodyStr) ?: "HTTP $status"),
-                )
+                val safeDetail = AlertErrorSanitizer.sanitizeErrorSummary(
+                    rawMessage = extractErrorDetail(bodyStr) ?: "HTTP $status",
+                    extraTelegramConfig = tgDraftForRedaction,
+                ) ?: "HTTP $status"
+                return@withContext Result.failure(IOException(safeDetail))
             }
             val root = runCatching { Json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
                 ?: return@withContext Result.failure(IOException("Telegram getUpdates 响应格式无效"))
             val ok = root["ok"]?.jsonPrimitive?.booleanOrNull == true
             if (!ok) {
-                val desc = root["description"]?.jsonPrimitive?.contentOrNull
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "Telegram getUpdates 返回失败"
+                val desc = AlertErrorSanitizer.sanitizeErrorSummary(
+                    rawMessage = root["description"]?.jsonPrimitive?.contentOrNull
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "Telegram getUpdates 返回失败",
+                    extraTelegramConfig = tgDraftForRedaction,
+                ) ?: "Telegram getUpdates 返回失败"
                 return@withContext Result.failure(IOException(desc))
             }
             val updates = (root["result"] as? JsonArray) ?: JsonArray(emptyList())
@@ -273,7 +316,11 @@ class AlertForwarderImpl(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            Result.failure(t)
+            val safeMsg = AlertErrorSanitizer.sanitizeErrorSummary(
+                rawMessage = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName,
+                extraTelegramConfig = TelegramForwardConfig(botToken = botToken.trim(), apiBaseUrl = apiBaseUrl),
+            ) ?: t::class.java.simpleName
+            Result.failure(IOException(safeMsg, t))
         }
     }
 
@@ -281,10 +328,8 @@ class AlertForwarderImpl(
         telegramConfig: TelegramForwardConfig?,
         sampleType: TelegramNotificationType?,
     ): ChannelDeliveryResult {
-        val resolvedConfig = (
-            telegramConfig
-                ?: runCatching { store.ensureLoaded() }.getOrElse { store.configFlow.value }.telegram
-            ).copy(enabled = true)
+        val storedConfig = runCatching { store.ensureLoaded() }.getOrElse { store.configFlow.value }
+        val resolvedConfig = (telegramConfig ?: storedConfig.telegram).copy(enabled = true)
         val event = sampleType?.sampleEvent(clockMillis())
             ?: ForwardableAlertEvent.ProbeRecovered(
                 panelName = "Anode 测试通知",
@@ -293,7 +338,19 @@ class AlertForwarderImpl(
                 flagEmoji = "🚀",
                 occurredAtEpochMillis = clockMillis(),
             )
-        return dispatchTelegram(resolvedConfig, event)
+        val result = dispatchTelegram(
+            telegramConfig = resolvedConfig,
+            event = event,
+            activeConfig = storedConfig,
+        )
+        recordDeliveryDiagnostics(
+            results = listOf(result),
+            event = event,
+            isTest = true,
+            config = storedConfig,
+            extraTelegramConfig = resolvedConfig,
+        )
+        return result
     }
 
     private fun parseDetectedChat(
@@ -372,6 +429,7 @@ class AlertForwarderImpl(
     private suspend fun dispatchTelegram(
         telegramConfig: TelegramForwardConfig,
         event: ForwardableAlertEvent,
+        activeConfig: AlertForwardingConfig? = null,
     ): ChannelDeliveryResult {
         val spec = TelegramBotFormatter.buildRequest(
             config = telegramConfig,
@@ -400,7 +458,13 @@ class AlertForwarderImpl(
                 errorMessage = error,
             )
         }
-        return executeJsonPost(CHANNEL_TELEGRAM, spec, validateTelegramOk = true)
+        return executeJsonPost(
+            channelName = CHANNEL_TELEGRAM,
+            spec = spec,
+            validateTelegramOk = true,
+            activeConfig = activeConfig,
+            extraTelegramConfig = telegramConfig,
+        )
     }
 
     private suspend fun dispatchToChannels(
@@ -414,7 +478,11 @@ class AlertForwarderImpl(
             if (includeTelegram) {
                 add(
                     async {
-                        dispatchTelegram(config.telegram, event)
+                        dispatchTelegram(
+                            telegramConfig = config.telegram,
+                            event = event,
+                            activeConfig = config,
+                        )
                     },
                 )
             }
@@ -439,6 +507,7 @@ class AlertForwarderImpl(
                                 spec = spec,
                                 validateTelegramOk = false,
                                 validateBarkOk = true,
+                                activeConfig = config,
                             )
                         }
                     },
@@ -460,13 +529,74 @@ class AlertForwarderImpl(
                                 errorMessage = "Webhook URL 必须是有效的 http/https 地址",
                             )
                         } else {
-                            executeJsonPost(CHANNEL_WEBHOOK, spec, validateTelegramOk = false)
+                            executeJsonPost(
+                                channelName = CHANNEL_WEBHOOK,
+                                spec = spec,
+                                validateTelegramOk = false,
+                                activeConfig = config,
+                            )
                         }
                     },
                 )
             }
         }
         jobs.awaitAll()
+    }
+
+    private suspend fun recordDeliveryDiagnostics(
+        results: List<ChannelDeliveryResult>,
+        event: ForwardableAlertEvent,
+        isTest: Boolean,
+        config: AlertForwardingConfig,
+        extraTelegramConfig: TelegramForwardConfig? = null,
+    ) {
+        if (results.isEmpty()) return
+        val recordedAt = clockMillis().coerceAtLeast(1L)
+        val eventLabel = AlertErrorSanitizer.buildDiagnosticEventLabel(
+            event = event,
+            isTest = isTest,
+        )
+        try {
+            store.updateDiagnostics { current ->
+                var updated = current
+                for (result in results) {
+                    val channel = AlertForwardingChannel.fromChannelName(result.channelName) ?: continue
+                    val existing = updated.forChannel(channel)
+                    val nextDiag = if (result.success) {
+                        ChannelDeliveryDiagnostic(
+                            lastSuccessAtEpochMillis = maxOf(existing.lastSuccessAtEpochMillis, recordedAt),
+                            lastFailureAtEpochMillis = existing.lastFailureAtEpochMillis,
+                            lastErrorSummary = if (recordedAt >= existing.lastFailureAtEpochMillis) {
+                                null
+                            } else {
+                                existing.lastErrorSummary
+                            },
+                            lastEventTitleOrType = eventLabel,
+                        )
+                    } else {
+                        val sanitizedError = AlertErrorSanitizer.sanitizeErrorSummary(
+                            rawMessage = result.errorMessage
+                                ?: result.httpStatus?.let { "HTTP $it" }
+                                ?: "推送失败",
+                            config = config,
+                            extraTelegramConfig = extraTelegramConfig,
+                        ) ?: "推送失败"
+                        ChannelDeliveryDiagnostic(
+                            lastSuccessAtEpochMillis = existing.lastSuccessAtEpochMillis,
+                            lastFailureAtEpochMillis = maxOf(existing.lastFailureAtEpochMillis, recordedAt),
+                            lastErrorSummary = sanitizedError,
+                            lastEventTitleOrType = eventLabel,
+                        )
+                    }
+                    updated = updated.withChannel(channel, nextDiag)
+                }
+                updated
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Persisting delivery diagnostics must never disrupt external alert delivery.
+        }
     }
 
     private suspend fun executeRawRequest(request: Request): Triple<Int, Boolean, String> {
@@ -503,7 +633,14 @@ class AlertForwarderImpl(
         spec: AlertHttpRequestSpec,
         validateTelegramOk: Boolean,
         validateBarkOk: Boolean = false,
+        activeConfig: AlertForwardingConfig? = null,
+        extraTelegramConfig: TelegramForwardConfig? = null,
     ): ChannelDeliveryResult = withContext(ioDispatcher) {
+        fun sanitize(raw: String?): String? = AlertErrorSanitizer.sanitizeErrorSummary(
+            rawMessage = raw,
+            config = activeConfig,
+            extraTelegramConfig = extraTelegramConfig,
+        )
         try {
             val builder = Request.Builder()
                 .url(spec.url)
@@ -517,16 +654,16 @@ class AlertForwarderImpl(
                     channelName = channelName,
                     success = false,
                     httpStatus = status,
-                    errorMessage = extractErrorDetail(bodyStr) ?: "HTTP $status",
+                    errorMessage = sanitize(extractErrorDetail(bodyStr)) ?: "HTTP $status",
                 )
             }
             if (validateTelegramOk && bodyStr.isNotBlank()) {
                 val obj = runCatching { Json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
                 val okFlag = obj?.get("ok")?.jsonPrimitive?.booleanOrNull
                 if (okFlag == false) {
-                    val desc = obj["description"]?.jsonPrimitive?.contentOrNull
-                        ?.takeIf { it.isNotBlank() }
-                        ?: "Telegram API 返回失败"
+                    val desc = sanitize(
+                        obj["description"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                    ) ?: "Telegram API 返回失败"
                     return@withContext ChannelDeliveryResult(
                         channelName = channelName,
                         success = false,
@@ -539,9 +676,9 @@ class AlertForwarderImpl(
                 val obj = runCatching { Json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
                 val barkCode = obj?.get("code")?.jsonPrimitive?.intOrNull
                 if (barkCode != null && barkCode != 200) {
-                    val msg = obj["message"]?.jsonPrimitive?.contentOrNull
-                        ?.takeIf { it.isNotBlank() }
-                        ?: "Bark API 返回错误码 $barkCode"
+                    val msg = sanitize(
+                        obj["message"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                    ) ?: "Bark API 返回错误码 $barkCode"
                     return@withContext ChannelDeliveryResult(
                         channelName = channelName,
                         success = false,
@@ -561,7 +698,7 @@ class AlertForwarderImpl(
             ChannelDeliveryResult(
                 channelName = channelName,
                 success = false,
-                errorMessage = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName,
+                errorMessage = sanitize(t.message?.takeIf { it.isNotBlank() }) ?: t::class.java.simpleName,
             )
         }
     }

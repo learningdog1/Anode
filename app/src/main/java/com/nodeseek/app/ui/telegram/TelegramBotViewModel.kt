@@ -6,7 +6,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.nodeseek.app.di.AppContainer
 import com.nodeseek.app.domain.alerts.AlertForwarder
+import com.nodeseek.app.domain.alerts.AlertForwardingChannel
 import com.nodeseek.app.domain.alerts.AlertForwardingConfig
+import com.nodeseek.app.domain.alerts.AlertForwardingDiagnostics
 import com.nodeseek.app.domain.alerts.AlertUrlValidator
 import com.nodeseek.app.domain.alerts.ChannelDeliveryResult
 import com.nodeseek.app.domain.alerts.TelegramBotFormatter
@@ -236,6 +238,7 @@ data class TelegramBotUiState(
     val isSendingTest: Boolean = false,
     val lastTestResult: ChannelDeliveryResult? = null,
     val lastTestType: TelegramNotificationType? = null,
+    val deliveryDiagnostics: AlertForwardingDiagnostics = AlertForwardingDiagnostics(),
     val cloudState: TgCloudCoordinatorState = TgCloudCoordinatorState(),
     val availableSshServers: List<SshServerProfile> = emptyList(),
     val restockCloudSettings: CloudRestockHostSettings = CloudRestockHostSettings(),
@@ -305,6 +308,14 @@ data class TelegramBotUiState(
             isTelegramBotConfigured = isConfigured,
         )
 
+    val deliveryDiagnosticsCardModel: AlertDeliveryDiagnosticsUiModel
+        get() = buildAlertDeliveryDiagnosticsUiModel(
+            config = config,
+            diagnostics = deliveryDiagnostics,
+            isTelegramReadyForTest = botTokenInput.isNotBlank() && chatIdInput.isNotBlank(),
+            isRetesting = isSendingTest,
+        )
+
     fun executionBadgeFor(type: TelegramNotificationType): TelegramTypeExecutionBadge =
         resolveTelegramTypeExecutionBadge(
             type = type,
@@ -362,6 +373,7 @@ class TelegramBotViewModel(
     private val _uiState = MutableStateFlow(
         createInitialState(
             config = alertForwarder.configFlow.value,
+            deliveryDiagnostics = alertForwarder.diagnosticsFlow.value,
             cloudState = tgCloudCoordinator.stateFlow.value,
             servers = sshVaultRepository?.serversFlow?.value.orEmpty(),
             restockCloudSettings = restockRepository?.settingsFlow?.value?.cloudHost ?: CloudRestockHostSettings(),
@@ -395,8 +407,16 @@ class TelegramBotViewModel(
 
     init {
         viewModelScope.launch {
+            runCatching { alertForwarder.ensureLoaded() }
+        }
+        viewModelScope.launch {
             alertForwarder.configFlow.collect { latestConfig ->
                 syncConfigFromStore(latestConfig)
+            }
+        }
+        viewModelScope.launch {
+            alertForwarder.diagnosticsFlow.collect { latestDiagnostics ->
+                _uiState.update { it.copy(deliveryDiagnostics = latestDiagnostics) }
             }
         }
         viewModelScope.launch {
@@ -834,6 +854,62 @@ class TelegramBotViewModel(
                 _events.trySend("测试发送失败：${result.errorMessage ?: "请检查配置与网络"}")
             }
         }
+    }
+
+    fun clearDeliveryDiagnostics(channel: AlertForwardingChannel? = null) {
+        viewModelScope.launch {
+            try {
+                alertForwarder.clearDeliveryDiagnostics(channel)
+                _events.trySend("已清除推送异常诊断记录")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: "清除诊断记录失败"
+                _events.trySend(msg)
+            }
+        }
+    }
+
+    /**
+     * One-tap verification invoked from the top delivery diagnostics strip:
+     * re-tests Bark/Webhook channels via [AlertForwarder.sendTestAlert] when non-Telegram
+     * channels are actively failing, otherwise runs the Telegram test notification flow.
+     */
+    fun retestDeliveryFromDiagnostics() {
+        val current = _uiState.value
+        if (current.isSendingTest) return
+        val diag = current.deliveryDiagnostics
+        val hasNonTelegramFailure = diag.bark.hasActiveFailure || diag.webhook.hasActiveFailure
+        val hasEnabledNonTelegram = current.config.bark.enabled || current.config.webhook.enabled
+        val telegramDraftReady = current.botTokenInput.isNotBlank() && current.chatIdInput.isNotBlank()
+
+        if ((hasNonTelegramFailure && hasEnabledNonTelegram) || (!telegramDraftReady && hasEnabledNonTelegram)) {
+            viewModelScope.launch {
+                _uiState.update { it.copy(isSendingTest = true) }
+                try {
+                    val results = alertForwarder.sendTestAlert()
+                    when {
+                        results.isEmpty() -> _events.trySend("当前无已启用的外部转发通道")
+                        results.all { it.success } -> _events.trySend("外部转发通道测试重验成功")
+                        else -> {
+                            val failed = results.filter { !it.success }
+                            val detail = failed.joinToString("；") { ch ->
+                                "${ch.channelName}: ${ch.errorMessage ?: "发送失败"}"
+                            }
+                            _events.trySend("部分通道测试失败：$detail")
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    _events.trySend(t.message?.takeIf { it.isNotBlank() } ?: "测试重验失败")
+                } finally {
+                    _uiState.update { it.copy(isSendingTest = false) }
+                }
+            }
+            return
+        }
+        sendTestNotification()
     }
 
     fun toggleNotificationType(type: TelegramNotificationType) {
@@ -1626,6 +1702,7 @@ class TelegramBotViewModel(
     companion object {
         private fun createInitialState(
             config: AlertForwardingConfig,
+            deliveryDiagnostics: AlertForwardingDiagnostics = AlertForwardingDiagnostics(),
             cloudState: TgCloudCoordinatorState = TgCloudCoordinatorState(),
             servers: List<SshServerProfile> = emptyList(),
             restockCloudSettings: CloudRestockHostSettings = CloudRestockHostSettings(),
@@ -1643,6 +1720,7 @@ class TelegramBotViewModel(
                 disableNotification = tg.disableNotification,
                 botUsername = tg.botUsername.removePrefix("@").trim(),
                 chatTitle = tg.chatTitle,
+                deliveryDiagnostics = deliveryDiagnostics,
                 cloudState = cloudState,
                 availableSshServers = servers,
                 restockCloudSettings = restockCloudSettings,

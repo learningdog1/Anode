@@ -571,6 +571,19 @@ class TgCloudCoordinator(
         syncConfigLocked(resetPausedModulesOnSuccess = true)
     }
 
+    /**
+     * Hydrates persisted Telegram Cloud Monitor settings/secrets/snapshots from disk and
+     * synchronizes [stateFlow]. Safe to call from cold-start background workers.
+     */
+    suspend fun ensureLoadedSettings(): TgCloudHostSettings {
+        val hydrated = settingsStore.ensureLoaded()
+        if (hydrated.settings.pendingRemoteSync) {
+            pendingRemoteSync = true
+        }
+        syncPersistedStateToUi(hydrated)
+        return hydrated.settings
+    }
+
     override suspend fun checkHealthNow(force: Boolean): Result<TgCloudHealthCheckResult> {
         if (!executionPort.isAvailable) {
             return Result.failure(UnsupportedOperationException("Telegram 云托管执行端口未接入"))
@@ -807,7 +820,9 @@ class TgCloudCoordinator(
         if (!settings.backgroundMonitorEnabled) return false
         val enabledPanels = panels.filter { it.enabled }
         val hasEnabledPanels = enabledPanels.isNotEmpty()
-        val hasRenewalTargets = assets.any { it.remindDaysBeforeExpiry > 0 || it.autoRenew }
+        val hasRenewalTargets = assets.any {
+            it.remindDaysBeforeExpiry > 0 || it.autoRenew || !it.effectiveTlsHost.isNullOrBlank()
+        }
         if (!hasEnabledPanels && !hasRenewalTargets) return false
 
         val needsOffline = enabledPanels.any { it.notifyOnOffline }
@@ -1260,6 +1275,7 @@ class TgCloudCoordinator(
         }
         lastHealthCheckAttemptEpochMillis = now
 
+        runCatching { sshVaultRepository.ensureLoaded() }
         val serverAlias = resolveServerAlias(serverId, settings.hostedServerAlias)
 
         _stateFlow.update { it.copy(isCheckingHealth = true) }
