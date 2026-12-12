@@ -546,7 +546,11 @@ class S1ToS8ScenarioE2eTest {
                 withTimeout(5_000L) { sshVm.uiState.first { !it.isRunning && it.sessionRuns.size == 1 } }
             }
             sshVm.openBaselineCompareSheet(savedSshBaseline.id)
-            val compareState = sshVm.uiState.value
+            val compareState = withContext(Dispatchers.Default) {
+                withTimeout(5_000L) {
+                    sshVm.uiState.first { it.showBaselineCompareSheet && it.activeBaselineDiff != null }
+                }
+            }
             assertTrue(compareState.showBaselineCompareSheet)
             val diff = compareState.activeBaselineDiff!!
             assertEquals(14L, diff.elapsedDays)

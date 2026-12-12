@@ -378,8 +378,11 @@ class M2PairwiseE2eTest {
                 withTimeout(5_000L) { vm.uiState.first { !it.isRunning && it.sessionRuns.size == 1 } }
             }
             vm.openBaselineCompareSheet()
-
-            val state = vm.uiState.value
+            val state = withContext(Dispatchers.Default) {
+                withTimeout(5_000L) {
+                    vm.uiState.first { it.showBaselineCompareSheet && it.activeBaselineDiff != null }
+                }
+            }
             assertTrue(state.showBaselineCompareSheet)
             val diff = state.activeBaselineDiff!!
             assertEquals(7L, diff.elapsedDays)

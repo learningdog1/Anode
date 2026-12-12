@@ -5,6 +5,7 @@ import com.nodeseek.app.data.fleet.DomainRdapClient
 import com.nodeseek.app.data.fleet.FleetWorkScheduler
 import com.nodeseek.app.data.fleet.JvmTlsCertificateInspector
 import com.nodeseek.app.data.local.BlockedUsersCache
+import com.nodeseek.app.data.local.NoOpBlockedUsersCache
 import com.nodeseek.app.data.netbench.NetBenchHistoryStore
 import com.nodeseek.app.data.network.AvatarCacheCoordinator
 import com.nodeseek.app.data.restock.FlareSolverrClient
@@ -69,6 +70,8 @@ import com.nodeseek.app.domain.widget.NoOpWidgetSnapshotRepository
 import com.nodeseek.app.domain.widget.WidgetSnapshotRepository
 import com.nodeseek.app.notifications.PulseNotificationDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import okhttp3.CookieJar
 import okhttp3.OkHttpClient
 
@@ -144,10 +147,14 @@ interface AppContainer {
         get() = DefaultAvatarCacheCoordinatorHolder.instance
     val multiAccountManager: MultiAccountManager
         get() = NoOpMultiAccountManager
-    val blockedUsersCache: BlockedUsersCache?
-        get() = null
-    val applicationScope: CoroutineScope?
-        get() = null
+    val blockedUsersCache: BlockedUsersCache
+        get() = NoOpBlockedUsersCache
+    val applicationScope: CoroutineScope
+        get() = DefaultAppContainerScopeHolder.instance
+}
+
+private object DefaultAppContainerScopeHolder {
+    val instance: CoroutineScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
 }
 
 private object DefaultAvatarCacheCoordinatorHolder {

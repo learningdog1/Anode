@@ -1,5 +1,6 @@
 package com.nodeseek.app.fleet
 
+import androidx.lifecycle.viewModelScope
 import com.nodeseek.app.data.fleet.DomainRdapClient
 import com.nodeseek.app.data.fleet.FleetAlertNotifier
 import com.nodeseek.app.data.fleet.FleetAlertSink
@@ -37,6 +38,7 @@ import com.nodeseek.app.ui.fleet.MyServersViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +48,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -275,6 +278,10 @@ class OpsFleetStabilizationRegressionTest {
         }
         healthyServer.start()
         brokenServer.start()
+        val fxHttpClient = OkHttpClient.Builder()
+            .addInterceptor { throw IOException("offline test") }
+            .build()
+        var vm: MyServersViewModel? = null
         try {
             val storeFile = File(tempFolder.root, "backoff_fleet_store.json")
             val repo = FleetRepositoryImpl(
@@ -288,17 +295,19 @@ class OpsFleetStabilizationRegressionTest {
             )
             val fxRepo = ExchangeRateRepository(
                 cacheFile = File(tempFolder.root, "fx.json"),
+                httpClient = fxHttpClient,
                 endpointUrl = "http://127.0.0.1:1/fx",
                 ioDispatcher = testDispatcher,
             )
             // Construct ViewModel while panels are empty so init loads persisted state cleanly
             // without kicking off an uncounted initial refresh before tick 1.
-            val vm = MyServersViewModel(
+            val createdVm = MyServersViewModel(
                 fleetRepository = repo,
                 exchangeRateRepository = fxRepo,
                 computationDispatcher = testDispatcher,
                 nowMillisProvider = nowMillis::get,
             )
+            vm = createdVm
             testDispatcher.scheduler.advanceUntilIdle()
 
             repo.upsertPanel(
@@ -319,43 +328,47 @@ class OpsFleetStabilizationRegressionTest {
             )
 
             // Tick 1 at t=0: both A and B polled; B fails -> backoff 6s
-            vm.refreshProbesSilently()
+            createdVm.refreshProbesSilently()
             assertEquals(1, panelAHits.get())
             assertEquals(1, panelBHits.get())
-            assertEquals(1, vm.currentPanelBackoffConsecutiveFailuresForTest("panel-b"))
+            assertEquals(1, createdVm.currentPanelBackoffConsecutiveFailuresForTest("panel-b"))
 
             // Tick 2 at t+2s & Tick 3 at t+4s: A keeps polling, B is skipped
             nowMillis.addAndGet(2_000L)
-            vm.refreshProbesSilently()
+            createdVm.refreshProbesSilently()
             nowMillis.addAndGet(2_000L)
-            vm.refreshProbesSilently()
+            createdVm.refreshProbesSilently()
             assertEquals(3, panelAHits.get())
             assertEquals("Failing panel B must be skipped during 6s backoff", 1, panelBHits.get())
 
             // Tick 4 at t+6s: B eligible again -> fails #2 -> backoff 15s
             nowMillis.addAndGet(2_000L)
-            vm.refreshProbesSilently()
+            createdVm.refreshProbesSilently()
             assertEquals(4, panelAHits.get())
             assertEquals(2, panelBHits.get())
-            assertEquals(2, vm.currentPanelBackoffConsecutiveFailuresForTest("panel-b"))
+            assertEquals(2, createdVm.currentPanelBackoffConsecutiveFailuresForTest("panel-b"))
 
             // At t+16s (only +10s after 2nd failure < 15s): B still skipped
             nowMillis.addAndGet(10_000L)
-            vm.refreshProbesSilently()
+            createdVm.refreshProbesSilently()
             assertEquals(5, panelAHits.get())
             assertEquals("Panel B must stay backed off for 15s after 2nd failure", 2, panelBHits.get())
 
             // Manual refreshAllProbes resets backoff immediately
-            vm.refreshAllProbes()
+            createdVm.refreshAllProbes()
             val manualDeadline = System.currentTimeMillis() + 3_000L
-            while ((panelBHits.get() < 3 || vm.uiState.value.isRefreshing) && System.currentTimeMillis() < manualDeadline) {
+            while ((panelBHits.get() < 3 || createdVm.uiState.value.isRefreshing) && System.currentTimeMillis() < manualDeadline) {
                 testDispatcher.scheduler.advanceUntilIdle()
                 delay(15L)
             }
             testDispatcher.scheduler.advanceUntilIdle()
-            assertEquals(0, vm.currentPanelBackoffConsecutiveFailuresForTest("panel-b"))
+            assertEquals(0, createdVm.currentPanelBackoffConsecutiveFailuresForTest("panel-b"))
             assertEquals(3, panelBHits.get())
         } finally {
+            vm?.viewModelScope?.cancel()
+            fxHttpClient.dispatcher.cancelAll()
+            fxHttpClient.dispatcher.executorService.shutdown()
+            fxHttpClient.dispatcher.executorService.awaitTermination(2, TimeUnit.SECONDS)
             healthyServer.shutdown()
             brokenServer.shutdown()
         }
@@ -551,8 +564,12 @@ class OpsFleetStabilizationRegressionTest {
     fun `DomainAssetsViewModel runs batch refresh with bounded parallelism and MyServersViewModel shares nickname update logic`() = runBlocking {
         val storeFile = File(tempFolder.root, "domain_parallel_store.json")
         val repo = FleetRepositoryImpl(storeFile = storeFile, ioDispatcher = testDispatcher)
+        val fxHttpClient = OkHttpClient.Builder()
+            .addInterceptor { throw IOException("offline test") }
+            .build()
         val fxRepo = ExchangeRateRepository(
             cacheFile = File(tempFolder.root, "fx_dom.json"),
+            httpClient = fxHttpClient,
             endpointUrl = "http://127.0.0.1:1/fx",
             ioDispatcher = testDispatcher,
         )
@@ -575,6 +592,7 @@ class OpsFleetStabilizationRegressionTest {
 
         val activeConcurrency = AtomicInteger(0)
         val peakConcurrency = AtomicInteger(0)
+        val completedLookups = AtomicInteger(0)
         val fakeRdap = object : DomainRdapClient(
             primaryEndpointTemplate = "http://127.0.0.1:1/domain/{domain}",
             ianaBootstrapUrl = null,
@@ -587,6 +605,7 @@ class OpsFleetStabilizationRegressionTest {
                 peakConcurrency.accumulateAndGet(cur, ::maxOf)
                 delay(60L)
                 activeConcurrency.decrementAndGet()
+                completedLookups.incrementAndGet()
                 return Result.success(
                     DomainRdapResult(
                         domainName = rawDomain,
@@ -627,38 +646,51 @@ class OpsFleetStabilizationRegressionTest {
             domainRdapClient = fakeRdap,
             tlsCertificateInspector = fakeTls,
         )
-        testDispatcher.scheduler.advanceUntilIdle()
-        domainVm.refreshAllDomainsAndTls()
-        val refreshDeadline = System.currentTimeMillis() + 5_000L
-        while (domainVm.uiState.value.isRefreshingAll && System.currentTimeMillis() < refreshDeadline) {
+        var serversVm: MyServersViewModel? = null
+        try {
             testDispatcher.scheduler.advanceUntilIdle()
-            delay(15L)
+            domainVm.refreshAllDomainsAndTls()
+            val refreshDeadline = System.currentTimeMillis() + 5_000L
+            while ((completedLookups.get() < 6 || domainVm.uiState.value.isRefreshingAll) &&
+                System.currentTimeMillis() < refreshDeadline
+            ) {
+                testDispatcher.scheduler.advanceUntilIdle()
+                delay(15L)
+            }
+            testDispatcher.scheduler.advanceUntilIdle()
+
+            assertEquals(6, completedLookups.get())
+            assertFalse(domainVm.uiState.value.isRefreshingAll)
+            assertTrue("Expected concurrent domain refreshes (>1), peak=${peakConcurrency.get()}", peakConcurrency.get() > 1)
+            assertTrue(
+                "Peak concurrency must not exceed ${DomainAssetsViewModel.BATCH_REFRESH_CONCURRENCY}, got ${peakConcurrency.get()}",
+                peakConcurrency.get() <= DomainAssetsViewModel.BATCH_REFRESH_CONCURRENCY,
+            )
+
+            // Shared helper keeps MyServersViewModel nickname synced when switching domains in draft
+            val createdServersVm = MyServersViewModel(
+                fleetRepository = repo,
+                exchangeRateRepository = fxRepo,
+                computationDispatcher = testDispatcher,
+                domainRdapClient = fakeRdap,
+                tlsCertificateInspector = fakeTls,
+            )
+            serversVm = createdServersVm
+            testDispatcher.scheduler.advanceUntilIdle()
+            createdServersVm.openAddDomainAssetSheet()
+            createdServersVm.lookupDomainRdapForDraft("first.example")
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertEquals("first.example", createdServersVm.uiState.value.assetEditorDraft?.nickname)
+            createdServersVm.lookupDomainRdapForDraft("second.example")
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertEquals("second.example", createdServersVm.uiState.value.assetEditorDraft?.nickname)
+        } finally {
+            domainVm.viewModelScope.cancel()
+            serversVm?.viewModelScope?.cancel()
+            fxHttpClient.dispatcher.cancelAll()
+            fxHttpClient.dispatcher.executorService.shutdown()
+            fxHttpClient.dispatcher.executorService.awaitTermination(2, TimeUnit.SECONDS)
         }
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        assertFalse(domainVm.uiState.value.isRefreshingAll)
-        assertTrue("Expected concurrent domain refreshes (>1), peak=${peakConcurrency.get()}", peakConcurrency.get() > 1)
-        assertTrue(
-            "Peak concurrency must not exceed ${DomainAssetsViewModel.BATCH_REFRESH_CONCURRENCY}, got ${peakConcurrency.get()}",
-            peakConcurrency.get() <= DomainAssetsViewModel.BATCH_REFRESH_CONCURRENCY,
-        )
-
-        // Shared helper keeps MyServersViewModel nickname synced when switching domains in draft
-        val serversVm = MyServersViewModel(
-            fleetRepository = repo,
-            exchangeRateRepository = fxRepo,
-            computationDispatcher = testDispatcher,
-            domainRdapClient = fakeRdap,
-            tlsCertificateInspector = fakeTls,
-        )
-        testDispatcher.scheduler.advanceUntilIdle()
-        serversVm.openAddDomainAssetSheet()
-        serversVm.lookupDomainRdapForDraft("first.example")
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals("first.example", serversVm.uiState.value.assetEditorDraft?.nickname)
-        serversVm.lookupDomainRdapForDraft("second.example")
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals("second.example", serversVm.uiState.value.assetEditorDraft?.nickname)
     }
 
     @Test

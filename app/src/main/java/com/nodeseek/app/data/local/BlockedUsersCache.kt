@@ -51,6 +51,14 @@ interface BlockedUsersCache {
     }
 }
 
+object NoOpBlockedUsersCache : BlockedUsersCache {
+    override suspend fun getBlockedUsers(): List<FloorAuthor> = emptyList()
+    override suspend fun replaceAll(users: List<FloorAuthor>) = Unit
+    override suspend fun mergeAll(users: List<FloorAuthor>) = Unit
+    override suspend fun recordBlockedByName(username: String) = Unit
+    override suspend fun removeByUid(uid: Long) = Unit
+}
+
 class DataStoreBlockedUsersCache(
     private val dataStore: DataStore<Preferences>,
     private val accountUidProvider: () -> Long = { 0L },

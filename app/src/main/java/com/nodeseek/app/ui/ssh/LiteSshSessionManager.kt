@@ -1817,7 +1817,7 @@ class LiteSshSessionManager(
             it.copy(
                 savedBaselines = all,
                 selectedBaselineIdForCompare = chosen.id,
-                showBaselineCompareSheet = true,
+                activeBaselineDiff = null,
             )
         }
         baselineCompareJob = externalScope.launch {

@@ -588,6 +588,9 @@ class DefaultAppContainer(
             notificationDispatcher = notificationDispatcher,
             watermarkStore = radarPreferencesStore,
             alertForwarder = alertForwarder,
+            isTypeActivelyCloudHosted = { type ->
+                tgCloudCoordinatorImpl.isTypeActivelyCloudHosted(type)
+            },
         )
     }
 
@@ -840,6 +843,9 @@ class DefaultAppContainer(
             notificationDispatcher = notificationDispatcher,
             scope = applicationScope,
             alertForwarder = alertForwarder,
+            isTypeActivelyCloudHosted = { type ->
+                tgCloudCoordinatorImpl.isTypeActivelyCloudHosted(type)
+            },
         )
     }
 

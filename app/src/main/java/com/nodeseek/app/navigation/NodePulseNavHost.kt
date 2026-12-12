@@ -2276,7 +2276,7 @@ fun NodePulseNavHost(
                     navController.currentBackStackEntry
                         ?.savedStateHandle
                         ?.set(EDITED_TOPIC_REFRESH_KEY, System.currentTimeMillis())
-                    val persistentScope = container.applicationScope ?: appScope
+                    val persistentScope = container.applicationScope
                     persistentScope.launch {
                         val updatedSession = container.sessionRepository.onWebViewDismissed().getOrNull()
                         if (updatedSession != null) {
@@ -2304,7 +2304,7 @@ fun NodePulseNavHost(
                     navController.currentBackStackEntry
                         ?.savedStateHandle
                         ?.set(EDITED_TOPIC_REFRESH_KEY, System.currentTimeMillis())
-                    val persistentScope = container.applicationScope ?: appScope
+                    val persistentScope = container.applicationScope
                     persistentScope.launch {
                         val refreshedSession = container.sessionRepository.onWebViewAuthCompleted().getOrNull()
                         container.forumRepository.refreshCategories(force = false)
