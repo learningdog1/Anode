@@ -7,6 +7,8 @@ import com.nodeseek.app.data.overseas.OverseasApiSecretVault
 import com.nodeseek.app.data.overseas.OverseasIntelApiClient
 import com.nodeseek.app.data.overseas.OverseasIntelRepositoryImpl
 import kotlinx.coroutines.test.runTest
+import okhttp3.CertificatePinner
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -40,7 +42,15 @@ class OverseasApiCryptoAndClientTest {
 
         val cert = OverseasApiSecretVault.resolvePinnedCertificate()
         assertNotNull(cert)
+        val targetHost = baseUrl.toHttpUrl().host
         assertTrue(cert.subjectX500Principal.name.contains("NodeSeek-Intel-API"))
+        assertTrue(cert.subjectX500Principal.name.contains("CN=$targetHost"))
+        val ipSans = cert.subjectAlternativeNames
+            .orEmpty()
+            .filter { it.size >= 2 && it[0] == 7 }
+            .map { it[1].toString() }
+        assertTrue("Expected certificate IP SAN to contain $targetHost, got $ipSans", targetHost in ipSans)
+        assertEquals(spkiPin, CertificatePinner.pin(cert))
 
         val masterSecret = OverseasApiSecretVault.resolveMasterSecret()
         assertEquals(32, masterSecret.size)
@@ -397,13 +407,18 @@ class OverseasApiCryptoAndClientTest {
         val primaryCert = OverseasApiSecretVault.resolvePinnedCertificate()
         val expectedPrimaryPin = OverseasApiSecretVault.resolveSpkiPin()
         assertEquals(expectedPrimaryPin, OverseasApiSecretVault.computeSpkiPin(primaryCert))
+        assertEquals(expectedPrimaryPin, CertificatePinner.pin(primaryCert))
 
         // Passing explicit backup SPKI pins registers both primary & backup pins on the OkHttp CertificatePinner
         val backupPin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         val client = OverseasApiSecretVault.buildPinnedHttpClient(
             backupSpkiPins = listOf(backupPin),
         )
-        val registeredPins = client.certificatePinner.pins.map { pin -> "${pin.hashAlgorithm}/${pin.hash.base64()}" }.toSet()
+        val targetHost = OverseasApiSecretVault.resolveBaseUrl().toHttpUrl().host
+        val registeredPins = client.certificatePinner.pins
+            .filter { it.pattern == targetHost }
+            .map { pin -> "${pin.hashAlgorithm}/${pin.hash.base64()}" }
+            .toSet()
         assertTrue("Expected primary SPKI pin in pinner", expectedPrimaryPin in registeredPins)
         assertTrue("Expected backup SPKI pin in pinner", backupPin in registeredPins)
     }
