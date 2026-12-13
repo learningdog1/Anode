@@ -6,7 +6,7 @@
 
 面向 [NodeSeek](https://www.nodeseek.com) 主机与开发者社区的原生 Android 客户端
 
-[![Release](https://img.shields.io/badge/Release-v3.2.1-2D637E?style=for-the-badge)](https://github.com/learningdog1/Anode/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v3.2.2-2D637E?style=for-the-badge)](https://github.com/learningdog1/Anode/releases/latest)
 [![Android](https://img.shields.io/badge/Android-8.0%2B-0B7A75?style=for-the-badge&logo=android&logoColor=white)](https://github.com/learningdog1/Anode/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-C86D00?style=for-the-badge)](LICENSE)
 
@@ -29,9 +29,10 @@
 ## 下载与安装
 
 > [!TIP]
-> 前往 [**GitHub Releases (`v3.2.1`)**](https://github.com/learningdog1/Anode/releases/latest) 下载已签名正式版 `Anode-v3.2.1-release.apk` 直接安装，后续支持在应用内检查与更新。
+> 前往 [**GitHub Releases (`v3.2.2`)**](https://github.com/learningdog1/Anode/releases/latest) 下载已签名正式版 `Anode-v3.2.2-release.apk` 直接安装，后续支持在应用内检查与更新。
 
-- **包名与版本**：`com.nodeseek.app` · 当前正式版 `v3.2.1`（`versionCode = 40`）
+- **包名与版本**：`com.nodeseek.app` · 当前正式版 `v3.2.2`（`versionCode = 41`）
+- **近期更新（`v3.2.2`）**：海外情报服务端迁移至全新高可用节点并升级 RSS 条件轮询与防限流熔断架构，恢复实时海外促销同步与历史情报覆盖（同步更新客户端内置 TLS 证书绑定）。
 - **系统要求**：Android 8.0+（`minSdk = 26`，`targetSdk = 36`），适配手机、平板与折叠屏双栏浏览
 
 ---
@@ -167,7 +168,7 @@
 - **脉搏雷达与多通道告警转发**：支持按版块配置关键词 / 正则表达式与排除词规则、任意帖子一键追更、可调前后台轮询与免打扰时段；除 Telegram Bot 外，亦可按需联动 **Bark / Webhook** 外部告警转发，并提供**外部推送最近投递脱敏诊断状态卡**直观展示各通道投递健康与脱敏错误原因。
 - **VPS 补货监控与云端 7×24 秒级托管（Beta / 实验性）**：自动识别 WHMCS / SolusVM / HostBill / VirtFusion / Shopify / WooCommerce 商品链接，本机 `StockPageAnalyzer` 与云端 Python 守护 `v4` 采用**双端对齐的可见 DOM 解析与反误报引擎**（隔离隐藏节点/关联推荐与否定词、WHMCS 会话 Cookie 追踪、GBK 编码与千分位价格/余量提取），支持手机本机后台 `缺货 → 有货` 波次去重巡检，并支持通过内置主机保险库（兼容**直连 SSH 与哪吒 v1 / Komari 探针终端免密一键部署托管**）在自有 VPS 上**一键部署零依赖 Python 3 `v4` 守护进程**（`systemd` / `cron` 双栈保活与 `Linger` 校验、并发巡检、**零公网入站端口**）实现云端 7×24 秒级托管；内置 `30s` 秒级随机抖动与 `429/403` 指数退避防封，支持本地回环 `127.0.0.1:8191` 一键 Docker 部署 **FlareSolverr** 解盾、并发串行保护与借道实测；支持为灵车小鸡配置 Android Keystore 加密隔离的独立推送凭据（Telegram / Bark / Webhook 云端直推与退避重试，事务化部署与热迁移），并联动探针状态与心跳检测，托管机失联时自动切换本机 `WorkManager` 兜底巡检，点击提醒直跳下单或一键录入资产账本。*注：当前补货监控与云端托管仍处于 Beta 实验性阶段，受各商家页面模板差异与 Cloudflare / Turnstile 反爬升级影响，可能出现误判、漏报或解盾超时，建议先使用「测试检测」核验并为关键商品配置自定义关键词，请勿作为唯一抢购依据。*
 - **社区活动与 drand 公平抽奖**：聚合社区抽奖与福利活动（二级状态筛选与可选新活动通知），内置 **drand 链上随机信标开奖与验奖工具**，支持一键生成抽奖链接与核验中奖结果。
-- **海外情报聚合**：接入 LowEndTalk 实时促销监控，内置可配置质量去噪过滤（屏蔽低质推广与非 VPS 帖）、后台新促销通知与一键中文搬运发帖。
+- **海外情报聚合**：接入 LowEndTalk 实时促销监控（高可用节点配合 RSS 条件轮询与防限流熔断架构，支持实时促销同步与历史情报覆盖），内置可配置质量去噪过滤（屏蔽低质推广与非 VPS 帖）、后台新促销通知与一键中文搬运发帖。
 
 </td>
 </tr>
